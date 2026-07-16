@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Questionnaire Voice-to-n8n",
+  "version": "1.2",
+  "description": "Active un questionnaire vocal et envoie les données à n8n",
+  "permissions": ["storage", "activeTab", "scripting"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "pop.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "css": ["style.css"]
+    }
+  ],
+  "commands": {
+    "open-questionnaire": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+Y",
+        "mac": "Command+Shift+Y"
+      },
+      "description": "Ouvrir le questionnaire"
+    }
+  },
+
+  "icons": {
+    "32": "icons/p.png",
+    "48": "icons/p.png",
+    "128": "icons/p.png"
+  }
+}
