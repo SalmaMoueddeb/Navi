@@ -8,8 +8,15 @@
 //    question "Comment pouvons-nous vous aider aujourd'hui ?" — c'est le
 //    workflow "Router" qui classe l'intention (CREATE_ACCOUNT, BROWSER_ACTION,
 //    SEARCH_DOCTOR, WEBSITE_ASSISTANT...) et déclenche le bon sous-workflow.
+// 3) SIMPLIFY_WEBHOOK_URL : appelé UNIQUEMENT quand le Router classe la
+//    demande comme WEBSITE_ASSISTANT. Contrairement aux autres, ce n'est PAS
+//    le Router qui l'appelle (il n'a pas accès au DOM de l'onglet actif) :
+//    c'est content.js qui envoie directement le HTML de la page courante à
+//    l'agent "Page Simplifier", qui renvoie une adaptation (résumé simplifié
+//    + CSS + sélecteurs à masquer) appliquée immédiatement sur la page.
 const PROFILE_WEBHOOK_URL = 'https://molka123.app.n8n.cloud/webhook/profile';
 const ROUTER_WEBHOOK_URL = 'https://molka123.app.n8n.cloud/webhook/voice';
+const SIMPLIFY_WEBHOOK_URL = 'https://molka123.app.n8n.cloud/webhook/simplify-page';
 
 let currentStep = 0;
 let responses = {};
@@ -451,13 +458,22 @@ function showHelpPrompt(existingOverlay) {
     overlay.innerHTML = `
         <div class="quest-container assistant-container" role="dialog" aria-modal="true" aria-labelledby="assistant-title" tabindex="-1">
             <button id="assistant-close" class="assistant-close" aria-label="Fermer">✕</button>
-            <div id="profile-badge" class="profile-badge">♿ ${describeProfile(userProfile.type)}</div>
-            <h3 id="assistant-title" class="assistant-title">💬 ${helpQuestion.text}</h3>
-            <div id="assistant-chat" class="assistant-chat"></div>
-            <div class="assistant-input-row">
-                <input type="text" id="assistant-input" class="quest-input assistant-input" placeholder="Écrivez votre demande ici...">
-                <button id="assistant-mic" class="btn-mic ${interactionMode === 'voice' ? '' : 'hidden'}" title="Parler">🎙️</button>
-                <button id="assistant-send" class="btn-next assistant-send" title="Envoyer">➤</button>
+            <div class="card-header">
+                <div class="img-avatar" aria-hidden="true">♿</div>
+                <div>
+                    <div id="assistant-title" class="text-chat">Assistant</div>
+                    <div id="profile-badge" class="profile-badge">${describeProfile(userProfile.type)}</div>
+                </div>
+            </div>
+            <div class="card-body">
+                <div id="assistant-chat" class="assistant-chat"></div>
+                <div class="message-input">
+                    <div class="assistant-input-row">
+                        <textarea id="assistant-input" class="quest-input assistant-input" placeholder="Écrivez votre demande ici..." rows="1"></textarea>
+                        <button id="assistant-mic" class="btn-mic ${interactionMode === 'voice' ? '' : 'hidden'}" title="Parler">🎙️</button>
+                        <button id="assistant-send" class="btn-next assistant-send" title="Envoyer">Envoyer</button>
+                    </div>
+                </div>
             </div>
         </div>
     `;
@@ -493,6 +509,41 @@ function showHelpPrompt(existingOverlay) {
         readText(`Bonjour. ${helpQuestion.text}`);
     }
 
+    async function handleWebsiteAssistant(userRequestText) {
+        const typing = addTypingIndicator();
+        try {
+            const html = document.documentElement.outerHTML;
+            const res = await fetch(SIMPLIFY_WEBHOOK_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    url: window.location.href,
+                    html,
+                    profile: userProfile,
+                    request: userRequestText
+                })
+            });
+            typing.remove();
+
+            if (!res.ok) throw new Error('simplify-page error');
+            const data = await res.json();
+            const adaptation = data.adaptation || data;
+            applyPageAdaptation(adaptation);
+
+            const reply = adaptation.simplifiedSummary
+                ? `${adaptation.simplifiedSummary}\n\n✅ J'ai aussi simplifié l'affichage de cette page pour vous.`
+                : "✅ J'ai simplifié l'affichage de cette page pour vous.";
+            addBubble(reply, 'bot');
+            if (interactionMode === 'voice') readText(reply);
+        } catch (e) {
+            typing.remove();
+            const reply = "Désolé, je n'arrive pas à analyser cette page pour le moment. Réessayez dans un instant.";
+            addBubble(reply, 'bot');
+            if (interactionMode === 'voice') readText(reply);
+            console.warn('Erreur Page Simplifier n8n', e);
+        }
+    }
+
     async function sendMessage() {
         const text = input.value.trim();
         if (!text) return;
@@ -518,11 +569,19 @@ function showHelpPrompt(existingOverlay) {
             if (!res.ok) throw new Error('router error');
             const data = await res.json();
             const output = data.output || data;
-            const reply = output.task
-                ? `D'accord : ${output.task}`
-                : "C'est noté, je m'en occupe.";
-            addBubble(reply, 'bot');
-            if (interactionMode === 'voice') readText(reply);
+
+            if (output.intent === 'WEBSITE_ASSISTANT') {
+                // Le Router a déjà répondu avec l'intention ; c'est ici, côté
+                // extension, qu'on envoie le HTML réel de la page active à
+                // l'agent "Page Simplifier" (le Router n'y a pas accès).
+                await handleWebsiteAssistant(text);
+            } else {
+                const reply = output.task
+                    ? `D'accord : ${output.task}`
+                    : "C'est noté, je m'en occupe.";
+                addBubble(reply, 'bot');
+                if (interactionMode === 'voice') readText(reply);
+            }
         } catch (e) {
             typing.remove();
             const reply = "Désolé, je n'arrive pas à joindre l'assistant pour le moment. Réessayez dans un instant.";
@@ -536,7 +595,12 @@ function showHelpPrompt(existingOverlay) {
     }
 
     sendBtn.onclick = sendMessage;
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendMessage(); });
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            sendMessage();
+        }
+    });
     micBtn.onclick = async () => {
         micBtn.classList.add('listening');
         try {
