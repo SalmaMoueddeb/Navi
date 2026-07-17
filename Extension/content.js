@@ -1,21 +1,4 @@
-// ============================================================================
-// CONFIGURATION — URLs des workflows n8n
-// ============================================================================
-// 1) PROFILE_WEBHOOK_URL : appelé UNE SEULE FOIS, à la fin du questionnaire,
-//    pour qu'un agent IA (Mistral) transforme les réponses en profil
-//    d'accessibilité structuré (JSON), ensuite sauvegardé dans le navigateur.
-// 2) ROUTER_WEBHOOK_URL : appelé à CHAQUE FOIS que l'utilisateur répond à la
-//    question "Comment pouvons-nous vous aider aujourd'hui ?". On envoie en
-//    UN SEUL appel : le prompt + le profil + le HTML/CSS de la page active
-//    (voir page-extraction.js). Le workflow "Router" classe l'intention
-//    (CREATE_ACCOUNT, BROWSER_ACTION, SEARCH_DOCTOR, WEBSITE_ASSISTANT...) ;
-//    si c'est WEBSITE_ASSISTANT, Router transmet lui-même le HTML/CSS reçu
-//    au sous-workflow "Page Simplifier" et renvoie directement l'adaptation
-//    (résumé simplifié + CSS + sélecteurs à masquer) dans la même réponse.
-// 3) SIMPLIFY_WEBHOOK_URL : conservé uniquement comme FILET DE SÉCURITÉ, au
-//    cas où la réponse du Router ne contiendrait pas d'adaptation (ex.
-//    ancienne version du workflow encore active). Dans le flux normal, ce
-//    n'est plus utilisé.
+
 const PROFILE_WEBHOOK_URL = 'https://molka123.app.n8n.cloud/webhook/profile';
 const ROUTER_WEBHOOK_URL = 'https://molka123.app.n8n.cloud/webhook/voice';
 const SIMPLIFY_WEBHOOK_URL = 'https://molka123.app.n8n.cloud/webhook/simplify-page';
@@ -30,10 +13,14 @@ body.aui-high-contrast label, body.aui-high-contrast td, body.aui-high-contrast 
 body.aui-high-contrast a { color: #ffd600 !important; text-decoration: underline !important; }
 body.aui-high-contrast button, body.aui-high-contrast input,
 body.aui-high-contrast select, body.aui-high-contrast textarea { background: #fff !important; color: #000 !important; border: 2px solid #000 !important; }
-body.aui-dyslexia, body.aui-dyslexia * { font-family: Verdana, Tahoma, Arial, sans-serif !important; line-height: 1.8 !important; letter-spacing: .05em !important; word-spacing: .12em !important; }
+body.aui-dyslexia *:not(#voice-quest-overlay *) { font-family: Verdana, Tahoma, Arial, sans-serif !important; line-height: 1.8 !important; letter-spacing: .05em !important; word-spacing: .12em !important; }
 body.aui-large-targets a, body.aui-large-targets button, body.aui-large-targets input,
 body.aui-large-targets select, body.aui-large-targets [role="button"] { min-height: 44px !important; min-width: 44px !important; }
 `;
+
+// Déclarations des fonctions externes attendues (filet de sécurité pour éviter les crashs)
+const getPageHtmlAndCss = window.getPageHtmlAndCss || (() => ({ html: document.documentElement.outerHTML, css: "" }));
+const applyPageAdaptation = window.applyPageAdaptation || ((adaptation) => console.log("Adaptation reçue :", adaptation));
 
 function ensureBaseStyle() {
     if (!document.head || document.getElementById('aui-base-style')) return;
@@ -120,15 +107,11 @@ const profilingQuestions = [
 
 const nameQuestion = { id: 'name', text: 'Quel est votre nom complet ?' };
 
-// Le questionnaire de PROFILAGE seul (sans la question d'aide, qui a son
-// propre écran, affiché après — que le profil vienne d'être créé ou qu'il
-// soit déjà connu).
 const standardQuestions = [
     ...profilingQuestions,
     nameQuestion
 ];
 
-// La question d'aide vit désormais dans son propre mini-écran de type "chat".
 const helpQuestion = {
     id: 'message',
     text: "Comment pouvons-nous vous aider aujourd'hui ?"
@@ -160,7 +143,7 @@ function styleModal() {
     const overlay = document.getElementById('voice-quest-overlay');
     if (!overlay) return;
     const container = overlay.querySelector('.quest-container');
-    container.style.fontSize = userProfile.fontSize;
+    if (container) container.style.fontSize = userProfile.fontSize;
     overlay.classList.toggle('high-contrast', !!userProfile.highContrast);
     overlay.classList.toggle('dyslexia-mode', userProfile.type === 'dyslexia');
 }
@@ -177,10 +160,11 @@ function applyGlobalAdaptation(profile) {
 
 // --- Voix : synthèse et reconnaissance (natif, gratuit) -------------------
 function readText(text, onEnd) {
+    if (!window.speechSynthesis) return;
     window.speechSynthesis.cancel();
     const utterance = new SpeechSynthesisUtterance(text);
     utterance.lang = 'fr-FR';
-    utterance.rate = userProfile.voiceSpeed;
+    utterance.rate = userProfile.voiceSpeed || 1.0;
     if (onEnd) utterance.onend = onEnd;
     window.speechSynthesis.speak(utterance);
 }
@@ -288,6 +272,7 @@ function createUI() {
 
     async function commitCurrentAnswer(rawValue, autoAdvance = false) {
         const q = questions[currentStep];
+        if (!q) return false;
         const value = String(rawValue || '').trim();
 
         if (!value) {
@@ -327,7 +312,12 @@ function createUI() {
                 btn.className = 'choice-btn';
                 btn.innerText = opt;
                 if (responses[q.id] === opt) btn.classList.add('selected');
-                btn.onclick = () => { input.value = opt; highlightChoice(opt); nextBtn.click(); };
+                btn.onclick = () => { 
+                    input.value = opt; 
+                    highlightChoice(opt); 
+                    // Sécurisation de l'avancement automatique
+                    commitCurrentAnswer(opt, true);
+                };
                 choicesEl.appendChild(btn);
             });
         } else {
@@ -374,7 +364,7 @@ function createUI() {
 
     container.addEventListener('keydown', (e) => {
         const q = questions[currentStep];
-        if (q.type !== 'choice' || choicesEl.classList.contains('hidden')) return;
+        if (!q || q.type !== 'choice' || choicesEl.classList.contains('hidden')) return;
 
         const key = e.key.toLowerCase();
         let index = -1;
@@ -408,6 +398,7 @@ function describeProfile(type) {
 // --- Fin du questionnaire : un AGENT IA (via n8n /profile) construit le profil
 async function finishQuestionnaire() {
     const overlay = document.getElementById('voice-quest-overlay');
+    if (!overlay) return;
     const textEl = document.getElementById('quest-text');
 
     const missingIndex = getFirstMissingQuestionIndex();
@@ -419,9 +410,13 @@ async function finishQuestionnaire() {
     }
 
     textEl.innerText = "Analyse de votre profil en cours...";
-    overlay.querySelector('.quest-buttons').style.display = 'none';
-    overlay.querySelector('#quest-input').style.display = 'none';
-    overlay.querySelector('#quest-choices').style.display = 'none';
+    const buttons = overlay.querySelector('.quest-buttons');
+    if (buttons) buttons.style.display = 'none';
+    const input = overlay.querySelector('#quest-input');
+    if (input) input.style.display = 'none';
+    const choices = overlay.querySelector('#quest-choices');
+    if (choices) choices.style.display = 'none';
+    
     showSpinner(overlay.querySelector('.quest-container'));
 
     const payload = {
@@ -460,18 +455,11 @@ async function finishQuestionnaire() {
     textEl.innerText = `✅ ${summary}`;
     if (interactionMode === 'voice') readText(summary);
 
-    // Une fois le profil créé, on enchaîne directement sur l'écran d'aide —
-    // pas besoin de refermer puis rouvrir la fenêtre.
     setTimeout(() => showHelpPrompt(overlay), 1400);
 }
 
 // ============================================================================
 // ÉCRAN D'ASSISTANCE — "Comment pouvons-nous vous aider aujourd'hui ?"
-// Affiché : (a) juste après la création d'un nouveau profil, ou
-//           (b) immédiatement si un profil existait déjà (pas de questionnaire).
-// Chaque message envoyé est routé via le workflow n8n "Router" (/webhook/voice)
-// qui détermine l'intention (CREATE_ACCOUNT, BROWSER_ACTION, SEARCH_DOCTOR,
-// WEBSITE_ASSISTANT, UNKNOWN) et déclenche le sous-workflow correspondant.
 // ============================================================================
 function showHelpPrompt(existingOverlay) {
     let overlay = existingOverlay || document.getElementById('voice-quest-overlay');
@@ -535,10 +523,6 @@ function showHelpPrompt(existingOverlay) {
         readText(`Bonjour. ${helpQuestion.text}`);
     }
 
-    // Filet de sécurité : appelé UNIQUEMENT si la réponse du Router ne
-    // contient pas déjà une adaptation (voir sendMessage ci-dessous). Dans le
-    // flux normal, Router transmet lui-même le HTML/CSS à Page Simplifier et
-    // cette fonction n'est jamais déclenchée.
     async function handleWebsiteAssistant(userRequestText) {
         const typing = addTypingIndicator();
         try {
@@ -567,7 +551,7 @@ function showHelpPrompt(existingOverlay) {
             addBubble(reply, 'bot');
             if (interactionMode === 'voice') readText(reply);
         } catch (e) {
-            typing.remove();
+            if (typing && typing.parentNode) typing.remove();
             const reply = "Désolé, je n'arrive pas à analyser cette page pour le moment. Réessayez dans un instant.";
             addBubble(reply, 'bot');
             if (interactionMode === 'voice') readText(reply);
@@ -606,9 +590,6 @@ function showHelpPrompt(existingOverlay) {
 
             if (output.intent === 'WEBSITE_ASSISTANT') {
                 if (output.adaptation) {
-                    // Router a transmis le HTML/CSS à Page Simplifier et
-                    // renvoie directement l'adaptation dans cette même
-                    // réponse : on l'applique tout de suite, sans second appel.
                     applyPageAdaptation(output.adaptation);
                     const reply = output.adaptation.simplifiedSummary
                         ? `${output.adaptation.simplifiedSummary}\n\n✅ J'ai aussi simplifié l'affichage de cette page pour vous.`
@@ -616,7 +597,6 @@ function showHelpPrompt(existingOverlay) {
                     addBubble(reply, 'bot');
                     if (interactionMode === 'voice') readText(reply);
                 } else {
-                    // Filet de sécurité si le Router ne renvoie pas d'adaptation.
                     await handleWebsiteAssistant(text);
                 }
             } else {
@@ -627,7 +607,7 @@ function showHelpPrompt(existingOverlay) {
                 if (interactionMode === 'voice') readText(reply);
             }
         } catch (e) {
-            typing.remove();
+            if (typing && typing.parentNode) typing.remove();
             const reply = "Désolé, je n'arrive pas à joindre l'assistant pour le moment. Réessayez dans un instant.";
             addBubble(reply, 'bot');
             if (interactionMode === 'voice') readText(reply);
@@ -664,18 +644,20 @@ function showHelpPrompt(existingOverlay) {
 
 function closeOverlay(overlay) {
     if (!overlay) return;
+    if (window.speechSynthesis) window.speechSynthesis.cancel(); // Stoppe la synthèse vocale immédiatement
     overlay.classList.add('closing');
     setTimeout(() => overlay.remove(), 250);
 }
 
 function showSpinner(container) {
-    if (container.querySelector('.aui-spinner')) return;
+    if (!container || container.querySelector('.aui-spinner')) return;
     const spinner = document.createElement('div');
     spinner.className = 'aui-spinner';
     container.appendChild(spinner);
 }
 
 function hideSpinner(container) {
+    if (!container) return;
     const spinner = container.querySelector('.aui-spinner');
     if (spinner) spinner.remove();
 }
@@ -698,11 +680,11 @@ function showKnownProfileToast(profile) {
         toast.remove();
         window.dispatchEvent(new CustomEvent('START_VOICE_QUEST'));
     };
-    setTimeout(() => toast.remove(), 6000);
+    setTimeout(() => { if (toast.parentNode) toast.remove(); }, 6000);
 }
 
-// --- Point d'entrée : applique le profil connu sans rouvrir le questionnaire
-(async function init() {
+// --- Point d'entrée sécurisé par le chargement du DOM ---------------------
+async function init() {
     const stored = await chrome.storage.local.get(['aui_profile', 'aui_interactionMode', 'aui_name']);
     if (stored.aui_profile) {
         userProfile = stored.aui_profile;
@@ -711,15 +693,19 @@ function showKnownProfileToast(profile) {
         applyGlobalAdaptation(userProfile);
         showKnownProfileToast(userProfile);
     }
-})();
+}
+
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+} else {
+    init();
+}
 
 // --- Déclenché par le clic sur "Lancer le Questionnaire" dans le popup ----
 async function startQuestionnaire() {
     const stored = await chrome.storage.local.get(['aui_profile', 'aui_interactionMode', 'aui_name']);
 
     if (stored.aui_profile) {
-        // Profil déjà connu : on saute le questionnaire et on va directement
-        // à l'écran "Comment pouvons-nous vous aider aujourd'hui ?".
         userProfile = stored.aui_profile;
         interactionMode = stored.aui_interactionMode || 'text';
         responses.name = stored.aui_name || undefined;
@@ -748,6 +734,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 console.error('Erreur lors du lancement du questionnaire', err);
                 sendResponse({ ok: false, error: err?.message || String(err) });
             });
-        return true;
+        return true; // Nécessaire pour autoriser sendResponse de façon asynchrone
     }
 });
