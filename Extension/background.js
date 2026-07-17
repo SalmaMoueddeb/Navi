@@ -2,18 +2,14 @@ async function getActiveTab() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   return tab;
 }
-
 async function startQuestionnaireOnActiveTab() {
   const tab = await getActiveTab();
-
   if (!tab) {
     throw new Error('Aucun onglet actif trouvé.');
   }
-
   if (tab.url.startsWith('chrome://') || tab.url.startsWith('edge://')) {
     throw new Error("L'extension ne peut pas fonctionner sur cette page.");
   }
-
   try {
     await chrome.tabs.sendMessage(tab.id, { action: 'START_VOICE_QUEST' });
   } catch (err) {
@@ -24,7 +20,7 @@ async function startQuestionnaireOnActiveTab() {
       });
       await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        files: ['content.js']
+        files: ['page-extraction.js', 'page-adaptation.js', 'content.js']
       });
       await chrome.tabs.sendMessage(tab.id, { action: 'START_VOICE_QUEST' });
     } catch (injectErr) {
@@ -32,13 +28,11 @@ async function startQuestionnaireOnActiveTab() {
     }
   }
 }
-
 chrome.commands.onCommand.addListener(async (command) => {
   if (command === 'open-questionnaire') {
     await startQuestionnaireOnActiveTab();
   }
 });
-
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.action === 'START_VOICE_QUEST') {
     startQuestionnaireOnActiveTab()
