@@ -1,14 +1,10 @@
-import NaviLanding from '@/components/navi-landing';
+import NaviLanding from "../components/navi-landing"; // Adjust path to where your Source 2 component lives
 
 export const metadata = {
-  title: 'Navi — Adaptive AI Assistant',
-  description: 'A soft, minimalistic AI companion designed to simplify and guide your web navigation.',
+  title: "Navi — AI Accessibility Companion",
+  description: "Accessibility powered by AI. Designed for everyone.",
 };
 
-export default function HomePage() {
-  return (
-    <main className="min-h-screen bg-[var(--navi-bg)] text-[var(--text-main)] antialiased">
-      <NaviLanding />
-    </main>
-  );
+export default function Page() {
+  return <NaviLanding />;
 }
