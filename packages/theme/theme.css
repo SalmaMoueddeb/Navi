@@ -1,0 +1,21 @@
+/* Navi Design System Tokens */
+:root {
+  /* Brand Palette */
+  --navi-primary: #7C8CFF;
+  --navi-secondary: #B993FF;
+  --navi-accent: #74D8FF;
+  --navi-highlight: #FFD6F7;
+  --navi-bg: #F8F8FC;
+
+  /* Typography */
+  --navi-font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+
+  /* Glassmorphism Surfaces */
+  --surface-glass-default: rgba(255, 255, 255, 0.75);
+  --surface-glass-dense: rgba(255, 255, 255, 0.90);
+  --border-glass: 1px solid rgba(255, 255, 255, 0.85);
+
+  /* Gradients & Shadows */
+  --gradient-aura-primary: linear-gradient(135deg, #7C8CFF 0%, #B993FF 50%, #FFD6F7 100%);
+  --shadow-aura-glow: 0 10px 30px -5px rgba(185, 147, 255, 0.25);
+}

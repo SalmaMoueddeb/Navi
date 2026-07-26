@@ -1,0 +1,227 @@
+{
+  "name": "Page Simplifier",
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "id": "c055762a-8fe7-4141-a639-df2372f30060",
+      "typeVersion": 1.1,
+      "name": "When Executed by Another Workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "position": [
+        352,
+        608
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "simplify-page",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "b658e91d-9598-4483-ac99-ac26ea764f60",
+      "name": "Simplify Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        96,
+        800
+      ],
+      "webhookId": "d8f5a3b1-0001-4b22-9b22-webhooksimplify"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// Nettoie le HTML brut envoyé et en extrait une structure exploitable par le\n// LLM, sans dépendance externe (regex uniquement, car le Code node n8n n'a\n// pas de vrai parseur DOM par défaut).\n//\n// Deux façons d'appeler ce workflow amènent des formes différentes :\n// - webhook direct (POST /simplify-page)      -> les champs sont dans .body\n// - sous-workflow appelé par Router (Execute Workflow) -> les champs sont\n//   directement à plat sur l'item (pas de .body)\n// On gère donc les deux.\n// ============================================================================\nconst input = $input.first().json;\nconst body = input.body || input;\nlet html = body.html || '';\nconst cssRaw = body.css || '';\nconst url = body.url || '';\nconst request = body.request || \"Simplifie et adapte cette page.\";\nconst profile = body.profile || { type: 'standard', fontSize: '16px', contrast: 'normal', highContrast: false, voiceSpeed: 1.0 };\n\n// 1. Retire scripts, styles, svg, commentaires, iframes -> bruit pour le LLM\nhtml = html\n  .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n  .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')\n  .replace(/<svg[\\s\\S]*?<\\/svg>/gi, ' ')\n  .replace(/<!--([\\s\\S]*?)-->/g, ' ')\n  .replace(/<iframe[\\s\\S]*?<\\/iframe>/gi, ' ');\n\n// 2. Extrait la structure sémantique (titres, liens, boutons, formulaires)\nfunction extractAll(regex, html, mapFn) {\n  const out = [];\n  let m;\n  while ((m = regex.exec(html)) !== null && out.length < 40) {\n    out.push(mapFn(m));\n  }\n  return out;\n}\n\nconst stripTags = (s) => (s || '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();\n\nconst headings = extractAll(/<h([1-6])[^>]*>([\\s\\S]*?)<\\/h\\1>/gi, html, (m) => ({ level: Number(m[1]), text: stripTags(m[2]) })).filter(h => h.text);\nconst links = extractAll(/<a[^>]*>([\\s\\S]*?)<\\/a>/gi, html, (m) => stripTags(m[1])).filter(Boolean);\nconst buttons = extractAll(/<button[^>]*>([\\s\\S]*?)<\\/button>/gi, html, (m) => stripTags(m[1])).filter(Boolean);\nconst formsCount = (html.match(/<form[\\s>]/gi) || []).length;\nconst imagesCount = (html.match(/<img[\\s>]/gi) || []).length;\nconst navCount = (html.match(/<nav[\\s>]/gi) || []).length;\nconst asideCount = (html.match(/<aside[\\s>]/gi) || []).length;\n\n// 3. Texte principal lisible (tronqué pour rester dans le budget de tokens)\nconst mainText = stripTags(html).slice(0, 6000);\n\n// 4. Échantillon du CSS existant (tronqué), donné au LLM comme contexte pour\n//    qu'il évite de proposer des règles qui entrent en conflit inutilement.\nconst cssSnippet = String(cssRaw).slice(0, 3000);\n\nreturn [{\n  json: {\n    url,\n    request,\n    profile,\n    structure: {\n      headings,\n      links: links.slice(0, 25),\n      buttons: buttons.slice(0, 25),\n      formsCount,\n      imagesCount,\n      navCount,\n      asideCount\n    },\n    mainText,\n    cssSnippet\n  }\n}];"
+      },
+      "id": "6c51865d-6b3c-442a-a72c-1af00c5711e5",
+      "name": "Extract & Clean Page1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        640,
+        976
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=URL de la page : {{ $json.url }}\nDemande de l'utilisateur : {{ $json.request }}\n\nProfil d'accessibilité de l'utilisateur : {{ JSON.stringify($json.profile) }}\n\nStructure détectée sur la page :\n- Titres : {{ JSON.stringify($json.structure.headings) }}\n- Liens (échantillon) : {{ JSON.stringify($json.structure.links) }}\n- Boutons (échantillon) : {{ JSON.stringify($json.structure.buttons) }}\n- Nombre de formulaires : {{ $json.structure.formsCount }}\n- Nombre d'images : {{ $json.structure.imagesCount }}\n- Nombre de zones de navigation (nav) : {{ $json.structure.navCount }}\n- Nombre de zones latérales (aside) : {{ $json.structure.asideCount }}\n\nContenu textuel principal (tronqué) :\n\"\"\"\n{{ $json.mainText }}\n\"\"\"\n\nCSS existant sur la page (échantillon tronqué, pour contexte uniquement — ne pas le reproduire) :\n\"\"\"\n{{ $json.cssSnippet }}\n\"\"\"",
+        "hasOutputParser": true,
+        "messages": {
+          "messageValues": [
+            {
+              "message": "Tu es un agent d'adaptation de pages web pour une extension d'accessibilité. Tu reçois le contenu structuré d'une page et le profil d'accessibilité d'un utilisateur (standard, elderly, dyslexia, visual_impairment), avec ses réglages (fontSize, contrast, highContrast, voiceSpeed).\n\nTon travail :\n1. Rédiger un résumé simplifié du contenu principal, dans un langage adapté au profil :\n   - 'elderly' / 'visual_impairment' : phrases courtes, vocabulaire simple, ton direct.\n   - 'dyslexia' : phrases très courtes, une idée par phrase, pas de double négation.\n   - 'standard' : résumé clair et concis, langage normal.\n2. Proposer une adaptation de mise en page (layout) réaliste et prudente : nombre de colonnes, masquage des éléments non essentiels (navigation secondaire, panneaux latéraux, publicités), gros boutons, espacement augmenté.\n3. Générer des règles CSS génériques (cssOverrides) qui utilisent UNIQUEMENT des sélecteurs de balises HTML standards ou des sélecteurs d'attributs très génériques (body, main, h1-h6, p, a, button, nav, aside, img, input, textarea) — jamais de classes ou d'ID spécifiques au site, car tu ne les connais pas avec certitude. Le CSS doit rester sûr à injecter sur n'importe quel site (pas de display:none sur des éléments essentiels comme body, main, h1, p).\n4. Lister dans elementsToHideSelectors des sélecteurs génériques et prudents (ex: 'nav', 'aside', 'iframe:not([src*=video])') pour les éléments jugés non essentiels à masquer, seulement si le profil le justifie (guidage épuré demandé, ou type elderly/dyslexia/visual_impairment). Laisser vide si rien de sûr à masquer.\n5. Indiquer readingLevel : 'simple', 'intermediaire' ou 'standard'.\n\nRègles de sécurité :\n- Ne jamais masquer body, main, h1, ni le contenu textuel principal.\n- Ne jamais halluciner de contenu qui n'est pas dans le texte fourni.\n- Rester conservateur : en cas de doute, proposer moins de changements plutôt que trop."
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "id": "56b95f61-eba8-43f0-9bb4-76731ace8e20",
+      "name": "Simplify & Adapt1",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        848,
+        896
+      ]
+    },
+    {
+      "parameters": {
+        "options": {
+          "temperature": 0.3
+        }
+      },
+      "id": "fa6aa534-c543-4933-a33c-e3b90c4135e4",
+      "name": "Simplify Model1",
+      "type": "@n8n/n8n-nodes-langchain.lmChatMistralCloud",
+      "typeVersion": 1,
+      "position": [
+        784,
+        1136
+      ],
+      "credentials": {
+        "mistralCloudApi": {
+          "id": "OmFjFWrwgtq2UKYN",
+          "name": "Mistral Cloud account 3"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\"type\":\"object\",\"properties\":{\"simplifiedSummary\":{\"type\":\"string\",\"description\":\"Résumé/reformulation simplifiée du contenu principal, adaptée au profil.\"},\"readingLevel\":{\"type\":\"string\",\"enum\":[\"simple\",\"intermediaire\",\"standard\"]},\"layout\":{\"type\":\"object\",\"properties\":{\"columns\":{\"type\":\"number\",\"description\":\"1 ou 2 colonnes recommandées.\"},\"hideNonEssential\":{\"type\":\"boolean\"},\"largeButtons\":{\"type\":\"boolean\"},\"increasedSpacing\":{\"type\":\"boolean\"}},\"required\":[\"columns\",\"hideNonEssential\",\"largeButtons\",\"increasedSpacing\"]},\"cssOverrides\":{\"type\":\"string\",\"description\":\"CSS valide utilisant uniquement des sélecteurs de balises génériques (body, main, h1-h6, p, a, button, nav, aside, img, input, textarea).\"},\"elementsToHideSelectors\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Sélecteurs CSS génériques et prudents des éléments à masquer, jamais body/main/h1.\"}},\"required\":[\"simplifiedSummary\",\"readingLevel\",\"layout\",\"cssOverrides\",\"elementsToHideSelectors\"]}"
+      },
+      "id": "15166e0a-acd6-4009-9159-813a5390536c",
+      "name": "Adaptation Parser1",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        928,
+        1136
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// Garde-fous finaux avant de renvoyer l'adaptation à l'extension : on retire\n// toute règle qui masquerait un sélecteur critique, même si le LLM en a\n// proposé un par erreur.\n// ============================================================================\nconst out = $input.first().json.output || $input.first().json;\n\nconst CRITICAL_SELECTORS = ['body', 'main', 'html', 'h1', 'p'];\n\nconst safeHideSelectors = (out.elementsToHideSelectors || [])\n  .filter((sel) => typeof sel === 'string' && sel.trim())\n  .filter((sel) => !CRITICAL_SELECTORS.includes(sel.trim().toLowerCase()));\n\nconst adaptation = {\n  simplifiedSummary: out.simplifiedSummary || '',\n  readingLevel: out.readingLevel || 'standard',\n  layout: {\n    columns: out.layout?.columns === 2 ? 2 : 1,\n    hideNonEssential: !!out.layout?.hideNonEssential,\n    largeButtons: !!out.layout?.largeButtons,\n    increasedSpacing: !!out.layout?.increasedSpacing\n  },\n  cssOverrides: out.cssOverrides || '',\n  elementsToHideSelectors: safeHideSelectors\n};\n\n// On inclut l'intent pour que content.js reconnaisse cette reponse quand elle arrive via Router et applique l'adaptation directement.\nreturn [{ json: { intent: 'WEBSITE_ASSISTANT', adaptation } }];"
+      },
+      "id": "4f980986-8b59-4825-aa37-ce15a79ce0fb",
+      "name": "Build Safe Response1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1168,
+        896
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "4069e8e0-f47a-4622-b082-909c575dfbb9",
+      "name": "Respond Adaptation1",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1392,
+        896
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "When Executed by Another Workflow": {
+      "main": [
+        [
+          {
+            "node": "Extract & Clean Page1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simplify Webhook": {
+      "main": [
+        [
+          {
+            "node": "Extract & Clean Page1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract & Clean Page1": {
+      "main": [
+        [
+          {
+            "node": "Simplify & Adapt1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simplify & Adapt1": {
+      "main": [
+        [
+          {
+            "node": "Build Safe Response1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simplify Model1": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Simplify & Adapt1",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Adaptation Parser1": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Simplify & Adapt1",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Safe Response1": {
+      "main": [
+        [
+          {
+            "node": "Respond Adaptation1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "2ad63077-c576-4b3d-bb40-16ebe288b7e8",
+  "meta": {
+    "instanceId": "1bb4b74bd3991f3f1b8680cbb57a162396d17ebff2cdcf93cbb74feadf86ad04"
+  },
+  "nodeGroups": [],
+  "id": "DXCr5eJLecVDKuL8",
+  "tags": []
+}
