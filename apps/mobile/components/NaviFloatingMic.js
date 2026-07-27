@@ -1,14 +1,14 @@
-import React, { useRef, useEffect, useState } from 'react';
-import {
-  View, TouchableOpacity, StyleSheet, Animated, Easing,
-  Platform, Text,
-} from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Animated, Easing,
+  Platform,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
 import naviVoice from './NaviVoice';
-
-// ── Bouton micro flottant ──────────────────
-// Visible sur tous les écrans
-// Appuie = Navi écoute ta voix
 
 export default function NaviFloatingMic({ onVoiceResult, style }) {
   const [isListening, setIsListening] = useState(false);
@@ -16,8 +16,8 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const hintAnim = useRef(new Animated.Value(1)).current;
 
+  // 1. Hide hint message after 5s
   useEffect(() => {
-    // Cacher le hint après 5 secondes
     const timer = setTimeout(() => {
       Animated.timing(hintAnim, { toValue: 0, duration: 500, useNativeDriver: true }).start(() => {
         setShowHint(false);
@@ -26,6 +26,7 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
     return () => clearTimeout(timer);
   }, []);
 
+  // 2. Pulse animation while listening
   useEffect(() => {
     if (isListening) {
       Animated.loop(
@@ -39,9 +40,22 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
     }
   }, [isListening]);
 
+  // 3. Auto-start wake word listener ("Hey Navi") on mount
+  useEffect(() => {
+    naviVoice.startWakeWordListener((transcript) => {
+      setIsListening(true);
+      naviVoice.speak("Je t'écoute !");
+      onVoiceResult?.(transcript);
+    });
+
+    return () => {
+      naviVoice.stopWakeWordListener();
+    };
+  }, []);
+
+  // 4. Manual Tap Handler (Pure logic, no hooks inside)
   const onPress = async () => {
     if (isListening) {
-      // Arrêter l'écoute
       setIsListening(false);
       naviVoice.speak("D'accord, je t'écoute plus.");
       return;
@@ -50,18 +64,7 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
     setIsListening(true);
     naviVoice.speak("Je t'écoute !");
 
-    // TODO: Avec dev build, remplacer par expo-speech-recognition
-    // Pour l'instant on simule avec un timeout
-    // En dev build ce sera :
-    //
-    // import { ExpoSpeechRecognitionModule } from 'expo-speech-recognition';
-    // ExpoSpeechRecognitionModule.start({ lang: 'fr-FR' });
-    // ExpoSpeechRecognitionModule.addListener('result', (event) => {
-    //   const text = event.results[0]?.transcript;
-    //   if (text) onVoiceResult?.(text);
-    // });
-
-    // Simulation : arrêter après 5 secondes
+    // Timeout fallback for Expo Go
     setTimeout(() => {
       setIsListening(false);
     }, 5000);
@@ -69,7 +72,7 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
 
   return (
     <View style={[s.container, style]}>
-      {/* Hint bulle */}
+      {/* Hint bubble */}
       {showHint && (
         <Animated.View style={[s.hint, { opacity: hintAnim }]}>
           <Text style={s.hintText}>Dis "Hey Navi" ou appuie ici</Text>
@@ -77,12 +80,12 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
         </Animated.View>
       )}
 
-      {/* Cercle pulse */}
+      {/* Pulse circle */}
       {isListening && (
         <Animated.View style={[s.pulse, { transform: [{ scale: pulseAnim }] }]} />
       )}
 
-      {/* Bouton */}
+      {/* Button */}
       <TouchableOpacity
         style={[s.btn, isListening && s.btnActive]}
         onPress={onPress}

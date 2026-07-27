@@ -1,5 +1,5 @@
 import NaviIntakeScreen from '@/components/NaviIntakeScreen';
 
-export default function NaviTab() {
+export default function NaviTabScreen() {
   return <NaviIntakeScreen />;
 }

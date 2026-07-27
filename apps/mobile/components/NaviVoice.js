@@ -1,28 +1,31 @@
 import * as Speech from 'expo-speech';
 
-// ── Navi Voice Service ─────────────────────
-// Gère le Text-to-Speech de Navi
-// Navi parle avec une voix française
+// Safe require for Expo Go
+let ExpoSpeechRecognitionModule = null;
+try {
+  ExpoSpeechRecognitionModule = require('expo-speech-recognition').ExpoSpeechRecognitionModule;
+} catch (e) {
+  console.warn("Native Speech Recognition module not available in Expo Go.");
+}
 
 const VOICE_CONFIG = {
   language: 'fr-FR',
-  pitch: 1.1,      // légèrement aigu = plus friendly
-  rate: 0.95,       // pas trop rapide
+  pitch: 1.1,      // friendly pitch
+  rate: 0.95,       // natural pace
 };
 
 class NaviVoiceService {
   constructor() {
     this.isSpeaking = false;
     this.isEnabled = true;
+    this.subscription = null;
     this.onSpeakStart = null;
     this.onSpeakEnd = null;
   }
 
-  // ── Parler ───────────────────────────────
+  // ── Parler (TTS Core) ────────────────────
   async speak(text, options = {}) {
-    if (!this.isEnabled) return;
-
-    // Arrêter si déjà en train de parler
+    if (!this.isEnabled || !text) return;
     await this.stop();
 
     this.isSpeaking = true;
@@ -64,14 +67,14 @@ class NaviVoiceService {
     }
   }
 
-  // ── Activer / désactiver ─────────────────
+  // ── Activer / Désactiver ─────────────────
   toggle() {
     this.isEnabled = !this.isEnabled;
     if (!this.isEnabled) this.stop();
     return this.isEnabled;
   }
 
-  // ── Phrases contextuelles ────────────────
+  // ── Contextual Helpers (Used by Screens) ─
 
   welcomeGreeting() {
     return this.speak("Salut ! Moi c'est Navi, ton assistant personnel. Je suis là pour t'aider à naviguer sur le web. Appuie sur C'est parti pour commencer !");
@@ -98,7 +101,6 @@ class NaviVoiceService {
   }
 
   chatResponse(text) {
-    // Nettoyer le texte pour le TTS (enlever les emojis et le markdown)
     const cleaned = text
       .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
       .replace(/[*_#`]/g, '')
@@ -110,8 +112,47 @@ class NaviVoiceService {
   readScreen(text) {
     return this.speak(text);
   }
+
+  // ── Wake Word Listener ───────────────────
+  async startWakeWordListener(onDetected) {
+    if (!ExpoSpeechRecognitionModule) {
+      console.log("Expo Go mode: Wake-word recognition disabled (requires Development Build).");
+      return;
+    }
+
+    try {
+      const result = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
+      if (!result.granted) return;
+
+      this.subscription?.remove();
+      this.subscription = ExpoSpeechRecognitionModule.addListener("result", (event) => {
+        const transcript = event.results[0]?.transcript?.toLowerCase() || "";
+        if (transcript.includes("hey navi") || transcript.includes("navi")) {
+          this.stopWakeWordListener();
+          onDetected?.(transcript);
+        }
+      });
+
+      ExpoSpeechRecognitionModule.start({
+        lang: "fr-FR",
+        interimResults: true,
+        continuous: true,
+      });
+    } catch (err) {
+      console.warn("Speech recognition error:", err);
+    }
+  }
+
+  stopWakeWordListener() {
+    this.subscription?.remove();
+    if (ExpoSpeechRecognitionModule) {
+      try {
+        ExpoSpeechRecognitionModule.stop();
+      } catch (e) {}
+    }
+  }
 }
 
-// Singleton
+// Default export singleton
 const naviVoice = new NaviVoiceService();
 export default naviVoice;
