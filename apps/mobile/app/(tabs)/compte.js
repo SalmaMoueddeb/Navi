@@ -1,14 +1,47 @@
 import NaviMascot from '@/components/NaviMascot';
+import { supabase } from '@/lib/supabase';
 import { Ionicons } from '@expo/vector-icons';
+import { useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
-  Platform, ScrollView,
+  Platform,
+  ScrollView,
   StyleSheet,
-  Text, TouchableOpacity,
+  Text,
+  TouchableOpacity,
   View,
 } from 'react-native';
 
 export default function CompteScreen() {
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  // Fetch current user from Supabase
+  useEffect(() => {
+    async function loadUserData() {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        setUser(user);
+      } catch (error) {
+        console.error('Error loading user profile:', error);
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    loadUserData();
+  }, []);
+
+  // Handle Logout
+  const handleSignOut = async () => {
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
+    } catch (error) {
+      Alert.alert('Erreur', 'Impossible de se déconnecter pour le moment.');
+    }
+  };
 
   const sections = [
     {
@@ -31,15 +64,25 @@ export default function CompteScreen() {
     },
   ];
 
+  // Derive dynamic user details
+  const userName = user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'Utilisateur';
+  const userEmail = user?.email || 'Non renseigné';
+
   return (
     <ScrollView style={s.container} contentContainerStyle={s.content}>
       {/* Profil */}
       <View style={s.profileCard}>
         <NaviMascot size={70} mood="happy" bounce={false} style={{}} />
-        <View style={s.profileInfo}>
-          <Text style={s.profileName}>Molka</Text>
-          <Text style={s.profileEmail}>molka@navi.com</Text>
-        </View>
+        {loading ? (
+          <View style={[s.profileInfo, { justifyContent: 'center' }]}>
+            <ActivityIndicator color="#8B5CF6" />
+          </View>
+        ) : (
+          <View style={s.profileInfo}>
+            <Text style={s.profileName}>{userName}</Text>
+            <Text style={s.profileEmail}>{userEmail}</Text>
+          </View>
+        )}
         <TouchableOpacity style={s.editBtn}>
           <Ionicons name="pencil-outline" size={16} color="#8B5CF6" />
         </TouchableOpacity>
@@ -69,7 +112,7 @@ export default function CompteScreen() {
         style={s.logoutBtn}
         onPress={() => Alert.alert('Déconnexion', 'Tu veux te déconnecter ?', [
           { text: 'Annuler', style: 'cancel' },
-          { text: 'Déconnexion', style: 'destructive', onPress: () => {} },
+          { text: 'Déconnexion', style: 'destructive', onPress: handleSignOut },
         ])}
       >
         <Ionicons name="log-out-outline" size={20} color="#EF4444" />
