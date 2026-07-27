@@ -1,10 +1,15 @@
-import React, { useState, useRef, useEffect } from 'react';
-import {
-  View, Text, TextInput, TouchableOpacity, StyleSheet, Animated,
-  Easing, KeyboardAvoidingView, Platform, ScrollView, StatusBar,
-} from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
+import { useEffect, useRef, useState } from 'react';
+import {
+  ActivityIndicator, Alert,
+  Animated,
+  KeyboardAvoidingView, Platform, ScrollView, StatusBar,
+  StyleSheet,
+  Text, TextInput, TouchableOpacity,
+  View
+} from 'react-native';
+import { supabase } from '../lib/supabase'; // 👈 Import Supabase client
 import NaviMascot from './NaviMascot';
 import naviVoice from './NaviVoice';
 
@@ -16,6 +21,7 @@ export default function NaviAuthScreen({ onLogin }) {
   const [showPassword, setShowPassword] = useState(false);
   const [mood, setMood] = useState('happy');
   const [naviMessage, setNaviMessage] = useState('');
+  const [loading, setLoading] = useState(false); // 👈 Loading state
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const mascotScale = useRef(new Animated.Value(1)).current;
@@ -23,7 +29,6 @@ export default function NaviAuthScreen({ onLogin }) {
   useEffect(() => {
     Animated.timing(fadeAnim, { toValue: 1, duration: 800, useNativeDriver: true }).start();
     updateNaviMessage();
-    // Navi parle au chargement
     const timer = setTimeout(() => {
       naviVoice.authGreeting(mode);
     }, 500);
@@ -72,11 +77,54 @@ export default function NaviAuthScreen({ onLogin }) {
     updateNaviMessage();
   };
 
-  const onSubmit = () => {
-    setMood('love');
-    setNaviMessage("Bienvenue dans l'aventure ! 💜");
-    naviVoice.authSuccess();
-    setTimeout(() => onLogin?.(), 1500);
+  // 👈 Integrated real Supabase auth logic
+  const onSubmit = async () => {
+    if (!email || !password || (mode === 'register' && !name)) {
+      Alert.alert("Oups", "Remplis tous les champs s'il te plaît !");
+      return;
+    }
+
+    setLoading(true);
+
+    try {
+      if (mode === 'register') {
+        const { data, error } = await supabase.auth.signUp({
+          email,
+          password,
+          options: {
+            data: { full_name: name },
+          },
+        });
+
+        if (error) throw error;
+
+        setMood('love');
+        setNaviMessage("Compte créé ! Vérifie tes emails ✉️");
+        naviVoice.authSuccess();
+        
+        if (data?.session) {
+          setTimeout(() => onLogin?.(), 1500);
+        }
+      } else {
+        const { data, error } = await supabase.auth.signInWithPassword({
+          email,
+          password,
+        });
+
+        if (error) throw error;
+
+        setMood('love');
+        setNaviMessage("Bienvenue dans l'aventure ! 💜");
+        naviVoice.authSuccess();
+        setTimeout(() => onLogin?.(), 1500);
+      }
+    } catch (error) {
+      setMood('sleep');
+      setNaviMessage("Oups, une erreur est survenue...");
+      Alert.alert("Erreur d'authentification", error.message);
+    } finally {
+      setLoading(false);
+    }
   };
 
   const switchMode = (newMode) => {
@@ -134,9 +182,13 @@ export default function NaviAuthScreen({ onLogin }) {
               <TouchableOpacity style={s.forgotBtn}><Text style={s.forgotText}>Mot de passe oublié ?</Text></TouchableOpacity>
             )}
 
-            <TouchableOpacity onPress={onSubmit} activeOpacity={0.85} style={{ marginTop: 8 }}>
+            <TouchableOpacity onPress={onSubmit} activeOpacity={0.85} disabled={loading} style={{ marginTop: 8 }}>
               <LinearGradient colors={['#7C3AED', '#8B5CF6', '#A78BFA']} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.submitBtn}>
-                <Text style={s.submitText}>{mode === 'login' ? 'Se connecter' : 'Créer mon compte'}</Text>
+                {loading ? (
+                  <ActivityIndicator color="#fff" />
+                ) : (
+                  <Text style={s.submitText}>{mode === 'login' ? 'Se connecter' : 'Créer mon compte'}</Text>
+                )}
               </LinearGradient>
             </TouchableOpacity>
 
