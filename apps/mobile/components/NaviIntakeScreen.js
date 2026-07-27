@@ -19,7 +19,7 @@ import naviVoice from './NaviVoice';
 // ── Config API Mistral ─────────────────────
 const API_URL = 'https://api.mistral.ai/v1/chat/completions';
 const API_KEY = 'i3TJsxCR15YUBByyjlelaSKwJQpaconF';
-const MODEL = 'pixtral-large-latest';
+const MODEL = 'mistral-large-latest';
 
 const SYSTEM_PROMPT = "Tu es Navi, un assistant IA sympathique et serviable. Tu réponds en français par défaut. Tu es chaleureux, utilises des emojis de temps en temps, et tu aides sur tous les sujets : code, rédaction, maths, traduction, analyse d'images, etc. Tu gardes tes réponses concises mais complètes.";
 

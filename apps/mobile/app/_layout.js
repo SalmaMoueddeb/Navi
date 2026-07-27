@@ -1,4 +1,5 @@
 import NaviAuthScreen from '@/components/NaviAuthScreen';
+import NaviEyeTrackingBackground from '@/components/NaviEyeTrackingBackground';
 import NaviFloatingMic from '@/components/NaviFloatingMic';
 import naviVoice from '@/components/NaviVoice';
 import NaviWelcomeScreen from '@/components/NaviWelcomeScreen';
@@ -27,6 +28,7 @@ export default function RootLayout() {
           naviVoice.speak("Tu as dit : " + text);
         }}
       />
+      <NaviEyeTrackingBackground />
     </>
   );
 }
