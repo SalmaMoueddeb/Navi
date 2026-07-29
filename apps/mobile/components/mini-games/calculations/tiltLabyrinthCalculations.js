@@ -19,6 +19,12 @@ function average(values) {
  * and only the fast residual oscillation is scored. Amplitude comes from the RMS
  * of that residual; frequency from its zero-crossing rate.
  *
+ * Also returns the detrended `residual` series it scored, so callers can run
+ * further tests on the same band-passed signal (correlating two sensors against
+ * each other, or measuring how much slow motion was removed) without
+ * recomputing the detrend. The too-short guard below deliberately omits it: a
+ * measurement that never happened has no residual to report.
+ *
  * @param {number[]} samples tilt angle readings in degrees
  * @param {number} sampleRateHz rate the samples were captured at
  */
@@ -57,6 +63,7 @@ function computeSteadinessMetrics(samples, sampleRateHz) {
     tremorDetected,
     tremorAmplitude: Math.round(tremorAmplitude * 1000) / 1000,
     tremorFrequencyHz: Math.round(tremorFrequencyHz * 10) / 10,
+    residual,
   };
 }
 

@@ -1,20 +1,36 @@
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActionSheetIOS,
   Alert,
   Animated, Easing,
   Image,
-  KeyboardAvoidingView, Platform,
+  KeyboardAvoidingView, PanResponder, Platform,
   ScrollView,
   StatusBar,
   StyleSheet,
   Text, TextInput, TouchableOpacity,
   View,
 } from 'react-native';
+import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import NaviMascot, { NaviMini } from './NaviMascot';
 import naviVoice from './NaviVoice';
+
+// ── Pinch-to-zoom for the conversation ─────
+// Scaling the TEXT rather than transform-scaling the view: a transform would
+// magnify the bubbles and push them off-screen sideways, forcing horizontal
+// panning to read a line. Re-flowing at a larger font keeps every line readable
+// at the same width, which is the point of zooming a conversation.
+const TEXT_ZOOM_MIN = 1;
+const TEXT_ZOOM_MAX = 2.2;
+const BASE_BUBBLE_FONT = 15;
+const BASE_BUBBLE_LINE = 22;
+
+function touchDistance(touches) {
+  const [a, b] = touches;
+  return Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
+}
 
 // ── Config API Mistral ─────────────────────
 const API_URL = 'https://api.mistral.ai/v1/chat/completions';
@@ -30,10 +46,62 @@ export default function NaviIntakeScreen() {
   const [isTyping, setIsTyping] = useState(false);
   const [mood, setMood] = useState('idle');
   const [attachedImage, setAttachedImage] = useState(null);
+  const [textZoom, setTextZoom] = useState(1);
   const scrollRef = useRef(null);
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(40)).current;
   const pulseAnim = useRef(new Animated.Value(0)).current;
+  const textZoomRef = useRef(1);
+  const pinchStartRef = useRef(null);
+
+  // Two fingers zoom, one finger still scrolls. Claiming the responder only when
+  // a second finger lands is what keeps ordinary scrolling untouched — the
+  // ScrollView never sees the gesture taken away from it.
+  const pinchResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (evt) => evt.nativeEvent.touches.length === 2,
+        onPanResponderGrant: (evt) => {
+          const touches = evt.nativeEvent.touches;
+          if (touches.length !== 2) return;
+          pinchStartRef.current = { distance: touchDistance(touches), zoom: textZoomRef.current };
+        },
+        onPanResponderMove: (evt) => {
+          const touches = evt.nativeEvent.touches;
+          const start = pinchStartRef.current;
+          if (touches.length !== 2 || !start || start.distance <= 0) return;
+          const ratio = touchDistance(touches) / start.distance;
+          const next = Math.max(TEXT_ZOOM_MIN, Math.min(TEXT_ZOOM_MAX, start.zoom * ratio));
+          textZoomRef.current = next;
+          setTextZoom(next);
+        },
+        onPanResponderRelease: () => {
+          pinchStartRef.current = null;
+          // Same signal the browser reports, tagged with its own surface so the
+          // profiling agent can tell in-app magnification from web magnification.
+          try {
+            getSharedNaviUserStateAgent()?.recordZoom(textZoomRef.current, 'chat');
+          } catch {
+            // Never let telemetry break the gesture.
+          }
+        },
+        onPanResponderTerminate: () => {
+          pinchStartRef.current = null;
+        },
+      }),
+    []
+  );
+
+  const resetTextZoom = () => {
+    textZoomRef.current = 1;
+    setTextZoom(1);
+    try {
+      getSharedNaviUserStateAgent()?.recordZoom(1, 'chat');
+    } catch {
+      // ignored
+    }
+  };
 
   useEffect(() => {
     Animated.parallel([
@@ -194,7 +262,15 @@ export default function NaviIntakeScreen() {
           {msg.image && (
             <Image source={{ uri: msg.image }} style={s.msgImage} resizeMode="cover" />
           )}
-          <Text style={[s.bubbleText, isNavi ? s.naviText : s.userText]}>{msg.text}</Text>
+          <Text
+            style={[
+              s.bubbleText,
+              isNavi ? s.naviText : s.userText,
+              { fontSize: BASE_BUBBLE_FONT * textZoom, lineHeight: BASE_BUBBLE_LINE * textZoom },
+            ]}
+          >
+            {msg.text}
+          </Text>
           {isNavi && (
             <TouchableOpacity style={s.speakBtn} onPress={() => naviVoice.chatResponse(msg.text)}>
               <Ionicons name="volume-medium-outline" size={16} color="#8B5CF6" />
@@ -233,8 +309,24 @@ export default function NaviIntakeScreen() {
         </View>
       </View>
 
+      {/* Zoom level, shown only once the user has actually zoomed. Tap to reset —
+          otherwise pinching back down to exactly 1x is fiddly. */}
+      {textZoom > 1.01 && (
+        <TouchableOpacity style={s.zoomPill} onPress={resetTextZoom} activeOpacity={0.8}>
+          <Ionicons name="text" size={13} color="#6D28D9" />
+          <Text style={s.zoomPillText}>{Math.round(textZoom * 100)}%</Text>
+          <Ionicons name="close" size={13} color="#6D28D9" />
+        </TouchableOpacity>
+      )}
+
       {/* Body */}
-      <ScrollView ref={scrollRef} style={s.body} contentContainerStyle={s.bodyC} showsVerticalScrollIndicator={false}>
+      <ScrollView
+        ref={scrollRef}
+        style={s.body}
+        contentContainerStyle={s.bodyC}
+        showsVerticalScrollIndicator={false}
+        {...pinchResponder.panHandlers}
+      >
         {messages.length === 0 && (
           <Animated.View style={[s.hero, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
             <NaviMascot size={160} mood={mood} style={{}} />
@@ -340,6 +432,22 @@ const s = StyleSheet.create({
   soundBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#EDE9FE', justifyContent: 'center', alignItems: 'center' },
   newBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#EDE9FE', justifyContent: 'center', alignItems: 'center' },
   body: { flex: 1 },
+  zoomPill: {
+    position: 'absolute',
+    top: Platform.OS === 'ios' ? 108 : 88,
+    alignSelf: 'center',
+    zIndex: 20,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: '#EDE9FE',
+    borderWidth: 1,
+    borderColor: '#DDD6FE',
+  },
+  zoomPillText: { fontSize: 12, fontWeight: '700', color: '#6D28D9' },
   bodyC: { padding: 16, paddingBottom: 20 },
   hero: { alignItems: 'center', paddingTop: 10 },
   heroTitle: { fontSize: 22, fontWeight: '700', color: '#1E1B4B', marginTop: 8 },

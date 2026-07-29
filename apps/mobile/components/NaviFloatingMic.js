@@ -8,6 +8,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import naviVoice from './NaviVoice';
 
 export default function NaviFloatingMic({ onVoiceResult, style }) {
@@ -45,6 +46,7 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
     naviVoice.startWakeWordListener((transcript) => {
       setIsListening(true);
       naviVoice.speak("Je t'écoute !");
+      getSharedNaviUserStateAgent().recordVoiceUsage();
       onVoiceResult?.(transcript);
     });
 
@@ -61,6 +63,10 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
       return;
     }
 
+    // Choosing to speak instead of tap is the user telling us directly that the
+    // touch interface is not working for them.
+    getSharedNaviUserStateAgent().recordVoiceUsage();
+
     setIsListening(true);
     naviVoice.speak("Je t'écoute !");
 
@@ -68,6 +74,18 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
     setTimeout(() => {
       setIsListening(false);
     }, 5000);
+  };
+
+  // Dev affordance: the quickest way to read what detection has accumulated,
+  // without needing a settings screen that does not exist yet.
+  const onLongPress = async () => {
+    if (typeof __DEV__ !== 'undefined' && !__DEV__) return;
+    try {
+      await getSharedNaviUserStateAgent().flush();
+      await getSharedNaviUserStateAgent().getStore().exportProfileSnapshot();
+    } catch (error) {
+      console.warn('[UserState] snapshot export failed:', error.message);
+    }
   };
 
   return (
@@ -89,6 +107,8 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
       <TouchableOpacity
         style={[s.btn, isListening && s.btnActive]}
         onPress={onPress}
+        onLongPress={onLongPress}
+        delayLongPress={800}
         activeOpacity={0.8}
       >
         <Ionicons

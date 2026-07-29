@@ -2,10 +2,14 @@ import MiniGamesOnboarding from '@/components/mini-games/MiniGamesOnboarding';
 import NaviAuthScreen from '@/components/NaviAuthScreen';
 import NaviEyeTrackingBackground from '@/components/NaviEyeTrackingBackground';
 import NaviFloatingMic from '@/components/NaviFloatingMic';
+import NaviTouchCapture from '@/components/NaviTouchCapture';
+import NaviUserStateBackground from '@/components/NaviUserStateBackground';
 import naviVoice from '@/components/NaviVoice';
 import NaviWelcomeScreen from '@/components/NaviWelcomeScreen';
 import { supabase } from '@/lib/supabase';
 import { createMiniGamesSessionStore } from '@/services/MiniGamesSessionStore';
+import { saveResultsLocally } from '@/services/MiniGamesResultsService';
+import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Stack } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
@@ -71,7 +75,14 @@ export default function RootLayout() {
     return (
       <MiniGamesOnboarding
         userId={userIdRef.current}
-        onSessionFinished={async () => {
+        onSessionFinished={async (aggregate) => {
+          // The aggregate was previously discarded here: it was logged and POSTed
+          // but never kept, so the controlled-test baseline that trend detection
+          // compares against was lost on every relaunch.
+          if (aggregate) {
+            await saveResultsLocally(aggregate, AsyncStorage);
+            await getSharedNaviUserStateAgent().getStore().saveBaselineFromMiniGames(aggregate);
+          }
           await AsyncStorage.setItem(ONBOARDING_DONE_KEY, 'true');
           setStep('app');
         }}
@@ -81,9 +92,13 @@ export default function RootLayout() {
 
   return (
     <>
-      <Stack screenOptions={{ headerShown: false }}>
-        <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-      </Stack>
+      {/* Observes touches across every native screen in the capture phase, so
+          rates have an honest denominator on tabs with no WebView. */}
+      <NaviTouchCapture>
+        <Stack screenOptions={{ headerShown: false }}>
+          <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+        </Stack>
+      </NaviTouchCapture>
       <NaviFloatingMic
         style={{}}
         onVoiceResult={(text) => {
@@ -91,6 +106,7 @@ export default function RootLayout() {
         }}
       />
       <NaviEyeTrackingBackground />
+      <NaviUserStateBackground />
     </>
   );
 }

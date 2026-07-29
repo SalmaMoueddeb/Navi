@@ -24,6 +24,8 @@ import {
     View,
 } from 'react-native';
 import { WebView } from 'react-native-webview';
+import { BROWSER_INJECTED_SCRIPT } from '@/components/webview/naviInjectedScripts';
+import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import NaviMascot from './NaviMascot';
 
 // ── Constants ──────────────────────────────
@@ -76,28 +78,6 @@ function parseInput(input) {
   // Otherwise treat as search phrase
   return SEARCH_ENGINE + encodeURIComponent(trimmed);
 }
-
-// ── DOM Cleaner Script ─────────────────────
-
-const DOM_CLEANER_SCRIPT = `
-(function() {
-  var selectorsToRemove = [
-    '[class*="cookie"]','[id*="cookie"]',
-    '[class*="popup"]','[id*="popup"]',
-    '[class*="modal"]','[id*="modal"]',
-    '[class*="overlay"]','[id*="overlay"]',
-    '[class*="banner"]','[id*="banner"]',
-    'iframe[src*="ads"]','iframe[src*="doubleclick"]',
-    '[class*="advert"]','[id*="advert"]'
-  ];
-  selectorsToRemove.forEach(function(sel) {
-    document.querySelectorAll(sel).forEach(function(el) { el.remove(); });
-  });
-  document.body.style.overflow = 'auto';
-  document.documentElement.style.overflow = 'auto';
-})();
-true;
-`;
 
 // ── Main Component ─────────────────────────
 
@@ -202,6 +182,9 @@ export default function BrowserScreen() {
     setCanGoBack(navState.canGoBack);
     setCanGoForward(navState.canGoForward);
     setCurrentUrl(navState.url);
+    // Returning to a page already visited in this window is the churn signal:
+    // it usually means the user did not find what they came for.
+    getSharedNaviUserStateAgent().recordNavigation(navState.url);
   }, []);
 
   const onError = useCallback((syntheticEvent) => {
@@ -234,6 +217,22 @@ export default function BrowserScreen() {
 
   const onShouldStartLoadWithRequest = useCallback((request) => {
     return true;
+  }, []);
+
+  /**
+   * Route the injected profiling script's messages to the user-state agent.
+   *
+   * The WebView consumes its own touches natively, so the app-wide root touch
+   * capture never sees them — this handler is the only path by which anything the
+   * user does inside a page becomes visible.
+   */
+  const onMessage = useCallback((event) => {
+    try {
+      const payload = JSON.parse(event.nativeEvent.data);
+      getSharedNaviUserStateAgent().handleWebViewMessage(payload);
+    } catch (e) {
+      console.debug('BrowserScreen message parse error:', e.message);
+    }
   }, []);
 
   // ── URL display helper ─────────────────────
@@ -430,9 +429,17 @@ export default function BrowserScreen() {
         onError={onError}
         onHttpError={onHttpError}
         onShouldStartLoadWithRequest={onShouldStartLoadWithRequest}
-        injectedJavaScript={DOM_CLEANER_SCRIPT}
+        onMessage={onMessage}
+        injectedJavaScript={BROWSER_INJECTED_SCRIPT}
         startInLoadingState
         allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
+        // Pinch-zoom. iOS (WKWebView) takes its cue from the page viewport, which
+        // ZOOM_ENABLER_SCRIPT rewrites; Android needs these switched on natively
+        // as well, or the gesture is swallowed before the page ever sees it.
+        // Zoom controls are enabled but the legacy +/- overlay stays hidden.
+        setBuiltInZoomControls
+        setDisplayZoomControls={false}
+        scalesPageToFit
         userAgent="Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1 NaviAssistant/1.0"
       />
 

@@ -13,100 +13,7 @@ import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator } from 'rea
 import { WebView } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
 
-// ── Script de nettoyage DOM ────────────────
-
-const DOM_CLEANER_SCRIPT = `
-(function() {
-  var selectorsToRemove = [
-    '[class*="cookie"]','[id*="cookie"]',
-    '[class*="popup"]','[id*="popup"]',
-    '[class*="modal"]','[id*="modal"]',
-    '[class*="overlay"]','[id*="overlay"]',
-    '[class*="banner"]','[id*="banner"]',
-    'iframe[src*="ads"]','iframe[src*="doubleclick"]',
-    '[class*="advert"]','[id*="advert"]'
-  ];
-  selectorsToRemove.forEach(function(sel) {
-    document.querySelectorAll(sel).forEach(function(el) { el.remove(); });
-  });
-  document.body.style.overflow = 'auto';
-  document.documentElement.style.overflow = 'auto';
-
-  function extractCleanDom(el, depth) {
-    if (depth > 5 || !el || el.nodeType !== 1) return null;
-    var tag = el.tagName.toLowerCase();
-    if (['script','style','noscript','svg','path'].indexOf(tag) !== -1) return null;
-    var node = {
-      tag: tag,
-      id: el.id || undefined,
-      classes: el.className && typeof el.className === 'string'
-        ? el.className.split(' ').filter(function(c){return c;}).slice(0,3) : [],
-      text: el.children.length === 0 ? (el.textContent||'').trim().substring(0,80) : undefined,
-      role: el.getAttribute('role') || undefined,
-      children: []
-    };
-    for (var i = 0; i < el.children.length; i++) {
-      var child = extractCleanDom(el.children[i], depth + 1);
-      if (child) node.children.push(child);
-    }
-    return node;
-  }
-
-  var cleaned = extractCleanDom(document.body, 0);
-  window.ReactNativeWebView.postMessage(JSON.stringify({
-    channel: 'dom_ready',
-    data: JSON.stringify(cleaned)
-  }));
-})();
-true;
-`;
-
-// ── Script de profiling JS (tâche 4) ───────
-
-const PROFILING_SCRIPT = `
-(function() {
-  if (window._naviProfilingActive) return;
-  window._naviProfilingActive = true;
-
-  var lastClickTime = 0, lastClickX = 0, lastClickY = 0;
-  var scrollTimer = null;
-
-  document.addEventListener('click', function(e) {
-    var now = Date.now();
-    var dx = e.clientX - lastClickX, dy = e.clientY - lastClickY;
-    var dist = Math.sqrt(dx*dx + dy*dy);
-    var dt = now - lastClickTime;
-
-    if (dt < 600 && dist > 30 && dist < 150) {
-      send('tapMiss', { distance: Math.round(dist), interval_ms: dt, x: e.clientX, y: e.clientY });
-    }
-    if (dt < 400 && dist < 50) {
-      send('rapidDoubleTap', { interval_ms: dt, x: e.clientX, y: e.clientY });
-    }
-    lastClickTime = now; lastClickX = e.clientX; lastClickY = e.clientY;
-  }, true);
-
-  window.addEventListener('scroll', function() {
-    if (scrollTimer) {
-      var pause = Date.now() - scrollTimer;
-      if (pause > 800 && pause < 5000) {
-        send('scrollHesitation', { pause_ms: pause });
-      }
-    }
-    clearTimeout(scrollTimer);
-    scrollTimer = setTimeout(function() { scrollTimer = Date.now(); }, 100);
-  }, { passive: true });
-
-  function send(type, details) {
-    try {
-      window.ReactNativeWebView.postMessage(JSON.stringify({
-        channel: 'user_struggle', data: { type: type, details: details }
-      }));
-    } catch(e) {}
-  }
-})();
-true;
-`;
+import { ADAPTIVE_INJECTED_SCRIPT } from '@/components/webview/naviInjectedScripts';
 
 // ── Générateur JS pour les adaptations ─────
 
@@ -261,7 +168,7 @@ const NaviWebView = forwardRef(({
         onNavigationStateChange={onNavigationStateChange}
         onLoadStart={() => setIsLoading(true)}
         onLoadEnd={onLoadEnd}
-        injectedJavaScript={DOM_CLEANER_SCRIPT + PROFILING_SCRIPT}
+        injectedJavaScript={ADAPTIVE_INJECTED_SCRIPT}
         userAgent="NaviAssistant/1.0"
       />
 
