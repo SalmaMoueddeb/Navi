@@ -25,27 +25,28 @@
       "output": "static",
       "favicon": "./assets/images/favicon.png"
     },
-      "plugins": [
-        "expo-router",
-        [
-          "expo-splash-screen",
-          {
-            "image": "./assets/images/splash-icon.png",
-            "imageWidth": 200,
-            "resizeMode": "contain",
-            "backgroundColor": "#ffffff",
-            "dark": {
-              "backgroundColor": "#000000"
-            }
+    "plugins": [
+      "expo-router",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/images/splash-icon.png",
+          "imageWidth": 200,
+          "resizeMode": "contain",
+          "backgroundColor": "#ffffff",
+          "dark": {
+            "backgroundColor": "#000000"
           }
-        ],
-        [
-          "expo-speech-recognition",
-          {
-            "microphonePermission": "Navi a besoin de ton micro pour écouter 'Hey Navi'."
-          }
-        ]
+        }
       ],
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Navi a besoin de ton micro pour écouter 'Hey Navi'."
+        }
+      ],
+      "expo-asset"
+    ],
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true

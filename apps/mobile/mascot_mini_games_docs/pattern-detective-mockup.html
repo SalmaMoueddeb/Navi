@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Pattern Detective — EFT Mockup (Hard)</title>
+<style>
+  :root { --c1:#cfe8ff; --c2:#8b9cf0; --c3:#b98fe8; --c4:#f3a6cf; --bg:#d9c9ee; --ink:#2b2540; --line:#5a4d78; }
+  html, body { margin:0; min-height:100%; background: radial-gradient(circle at 30% 20%, #e7dcf7, var(--bg) 70%); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display:flex; align-items:center; justify-content:center; padding:24px; }
+  .phone { width:320px; background: rgba(255,255,255,0.55); backdrop-filter: blur(6px); border-radius:32px; padding:18px; box-shadow: 0 20px 50px rgba(90,70,160,0.25); }
+  .topbar { display:flex; justify-content:space-between; align-items:center; padding:4px 6px 2px; }
+  .topbar span.label { font-size:13px; color:var(--ink); font-weight:600; opacity:0.7; }
+  .subtitle { font-size:10.5px; color:var(--ink); opacity:0.5; padding:0 6px 12px; line-height:1.4; }
+  .timer { font-size:13px; font-weight:700; color:white; background: linear-gradient(135deg, var(--c2), var(--c3)); padding:4px 12px; border-radius:999px; min-width:44px; text-align:center; }
+
+  .arena { position:relative; height: 320px; border-radius: 22px;
+    background: radial-gradient(circle at 20% 15%, rgba(255,255,255,0.6), transparent 40%), linear-gradient(160deg, #f3ecfb, #e3d8f5);
+    overflow: hidden; box-shadow: inset 0 2px 10px rgba(120,100,200,0.12);
+    display:flex; align-items:center; justify-content:center; }
+
+  .round-pill { position:absolute; top:12px; left:14px; font-size:11px; font-weight:700; color:var(--ink); opacity:0.55; letter-spacing:0.03em; text-transform:uppercase; }
+  .miss-pill { position:absolute; top:12px; right:14px; font-size:11px; font-weight:700; color:var(--ink); opacity:0.55; }
+
+  .prompt { position:absolute; bottom:10px; left:0; right:0; text-align:center; font-size:11.5px; color:var(--ink); opacity:0.6; padding:0 18px; line-height:1.4; }
+
+  .cue { animation: pulse 1.1s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:0.3; } }
+
+  .reveal { stroke: var(--c3) !important; stroke-width:4.5 !important; animation: pulse 0.9s ease-in-out infinite; }
+  .decoy-reveal { stroke: #d9607a !important; stroke-width:3.5 !important; opacity:1 !important; }
+
+  .hit-flash { position:absolute; width:34px; height:34px; border-radius:50%; pointer-events:none; transform:translate(-50%,-50%); }
+  .hit-flash.good { border:2px solid #4fae76; }
+  .hit-flash.bad { border:2px solid #d9607a; }
+
+  .footer { display:flex; justify-content:space-between; align-items:center; padding:16px 6px 4px; }
+  .score-label { font-size:12px; color:var(--ink); opacity:0.6; }
+  .score-value { font-size:20px; font-weight:700; color:var(--ink); }
+
+  .results { position:absolute; inset:0; z-index:20; background: linear-gradient(160deg, #f3ecfb, #e3d8f5);
+    padding:20px; box-sizing:border-box; display:flex; flex-direction:column; gap:8px; justify-content:center; }
+  .metric-row { display:flex; justify-content:space-between; align-items:baseline; padding:8px 12px; background: rgba(255,255,255,0.55); border-radius:12px; }
+  .metric-label { font-size:12px; color:var(--ink); opacity:0.65; }
+  .metric-value { font-size:15px; color:var(--ink); font-weight:700; }
+  .note { font-size:12px; color:var(--ink); opacity:0.7; line-height:1.5; margin-top:2px; text-align:center; }
+  .btn { border:none; cursor:pointer; font-family:inherit; font-weight:700; font-size:14px; color:white;
+    background: linear-gradient(135deg, var(--c2), var(--c3)); padding:10px 20px; border-radius:999px;
+    box-shadow: 0 8px 18px rgba(139,156,240,0.35); align-self:center; margin-top:4px; }
+  .btn:active { transform: scale(0.96); }
+</style>
+</head>
+<body>
+<div class="phone">
+  <div class="topbar"><span class="label">Pattern detective</span><span class="timer" id="timer">0.0s</span></div>
+  <div class="subtitle">Modeled on the Embedded Figures Test (EFT): the shape is a real part of the larger figure's lines, never a separate overlay. Hard mode — dense figures, tight timers, and look-alike decoys.</div>
+  <div class="arena" id="arena"></div>
+  <div class="footer"><span class="score-label" id="footerLabel">Round</span><span class="score-value" id="footerValue">1/4</span></div>
+</div>
+
+<script>
+// --- Round data -------------------------------------------------------
+// targetVerts: a CLOSED simple polygon whose edges are drawn as part of one
+// continuous line network together with distractorLines (true embedding,
+// not an overlay). decoyVerts (optional): a look-alike shape elsewhere that
+// is NOT the answer — tapping it counts as a miss, raising difficulty.
+
+const rounds = [
+  {
+    label: "Round 1 — find the triangle",
+    timeLimit: 20,
+    tolerance: 7,
+    targetVerts: [{x:90,y:70}, {x:160,y:90}, {x:120,y:150}],
+    distractorLines: [
+      [{x:90,y:70},{x:130,y:40}], [{x:130,y:40},{x:160,y:90}],
+      [{x:120,y:150},{x:60,y:140}], [{x:60,y:140},{x:90,y:70}],
+      [{x:160,y:90},{x:190,y:150}], [{x:190,y:150},{x:120,y:150}],
+      [{x:130,y:40},{x:190,y:150}], [{x:60,y:140},{x:190,y:150}]
+    ],
+    decoyVerts: null
+  },
+  {
+    label: "Round 2 — find the parallelogram",
+    timeLimit: 18,
+    tolerance: 6,
+    targetVerts: [{x:90,y:90}, {x:160,y:80}, {x:180,y:150}, {x:110,y:160}],
+    distractorLines: [
+      [{x:90,y:90},{x:50,y:50}], [{x:50,y:50},{x:160,y:80}],
+      [{x:160,y:80},{x:210,y:60}], [{x:210,y:60},{x:180,y:150}],
+      [{x:180,y:150},{x:220,y:190}], [{x:220,y:190},{x:110,y:160}],
+      [{x:110,y:160},{x:40,y:190}], [{x:40,y:190},{x:90,y:90}],
+      [{x:90,y:90},{x:180,y:150}], [{x:160,y:80},{x:110,y:160}],
+      [{x:135,y:40},{x:90,y:90}], [{x:135,y:40},{x:180,y:150}]
+    ],
+    decoyVerts: [{x:35,y:200},{x:65,y:190},{x:78,y:225},{x:45,y:240}]
+  },
+  {
+    label: "Round 3 — find the star",
+    timeLimit: 16,
+    tolerance: 6,
+    targetVerts: [
+      {x:135,y:105},{x:143,y:125},{x:165,y:125},{x:148,y:138},{x:154,y:159},
+      {x:135,y:146},{x:116,y:159},{x:122,y:138},{x:105,y:125},{x:127,y:125}
+    ],
+    distractorLines: [
+      [{x:70,y:60},{x:200,y:60}], [{x:200,y:60},{x:220,y:150}],
+      [{x:220,y:150},{x:200,y:230}], [{x:200,y:230},{x:70,y:230}],
+      [{x:70,y:230},{x:50,y:150}], [{x:50,y:150},{x:70,y:60}],
+      [{x:135,y:105},{x:200,y:60}], [{x:165,y:125},{x:220,y:150}],
+      [{x:154,y:159},{x:200,y:230}], [{x:116,y:159},{x:70,y:230}],
+      [{x:105,y:125},{x:50,y:150}], [{x:127,y:125},{x:70,y:60}],
+      [{x:70,y:60},{x:200,y:230}], [{x:200,y:60},{x:70,y:230}]
+    ],
+    decoyVerts: null
+  },
+  {
+    label: "Round 4 — find the pentagon",
+    timeLimit: 14,
+    tolerance: 5,
+    targetVerts: [{x:100,y:60},{x:160,y:70},{x:175,y:130},{x:130,y:165},{x:75,y:140}],
+    distractorLines: [
+      [{x:100,y:60},{x:60,y:30}], [{x:60,y:30},{x:160,y:70}],
+      [{x:160,y:70},{x:220,y:50}], [{x:220,y:50},{x:175,y:130}],
+      [{x:175,y:130},{x:230,y:170}], [{x:230,y:170},{x:130,y:165}],
+      [{x:130,y:165},{x:110,y:225}], [{x:110,y:225},{x:75,y:140}],
+      [{x:75,y:140},{x:20,y:120}], [{x:20,y:120},{x:100,y:60}],
+      [{x:100,y:60},{x:175,y:130}], [{x:160,y:70},{x:75,y:140}],
+      [{x:60,y:30},{x:230,y:170}], [{x:20,y:120},{x:220,y:50}]
+    ],
+    decoyVerts: [{x:190,y:200},{x:225,y:210},{x:230,y:240},{x:200,y:250},{x:175,y:225}]
+  }
+];
+
+let roundIndex = 0;
+let misses = 0;
+let roundStart = 0;
+let cutoffTimer = null;
+let liveTimerId = null;
+let sessionResults = [];
+
+const arena = document.getElementById('arena');
+const timerEl = document.getElementById('timer');
+const footerLabel = document.getElementById('footerLabel');
+const footerValue = document.getElementById('footerValue');
+
+function pointInPolygon(x, y, poly){
+  let inside = false;
+  for (let i=0, j=poly.length-1; i<poly.length; j=i++){
+    const xi=poly[i].x, yi=poly[i].y, xj=poly[j].x, yj=poly[j].y;
+    const denom = (yj - yi) || 1e-9;
+    const intersect = ((yi>y) !== (yj>y)) && (x < (xj-xi)*(y-yi)/denom + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+function distToSegment(px,py, ax,ay, bx,by){
+  const dx=bx-ax, dy=by-ay;
+  const len2 = dx*dx+dy*dy || 1e-9;
+  let t = ((px-ax)*dx + (py-ay)*dy) / len2;
+  t = Math.max(0, Math.min(1, t));
+  const cx = ax + t*dx, cy = ay + t*dy;
+  return Math.hypot(px-cx, py-cy);
+}
+function nearestEdgeDist(x,y, poly){
+  let best = Infinity;
+  for (let i=0;i<poly.length;i++){
+    const a = poly[i], b = poly[(i+1)%poly.length];
+    best = Math.min(best, distToSegment(x,y,a.x,a.y,b.x,b.y));
+  }
+  return best;
+}
+
+function startLiveTimer(){
+  stopLiveTimer();
+  liveTimerId = setInterval(() => {
+    timerEl.textContent = ((performance.now() - roundStart)/1000).toFixed(1) + 's';
+  }, 80);
+}
+function stopLiveTimer(){ if (liveTimerId) clearInterval(liveTimerId); liveTimerId = null; }
+function clearCutoff(){ if (cutoffTimer) clearTimeout(cutoffTimer); cutoffTimer = null; }
+
+function pathD(verts){
+  return 'M' + verts.map(p => `${p.x},${p.y}`).join(' L') + ' Z';
+}
+
+function renderPreview(){
+  const r = rounds[roundIndex];
+  footerLabel.textContent = 'Round';
+  footerValue.textContent = `${roundIndex+1}/${rounds.length}`;
+  timerEl.textContent = '0.0s';
+  arena.innerHTML = `
+    <svg width="260" height="260" viewBox="0 0 260 260">
+      <path class="cue" d="${pathD(r.targetVerts)}" fill="none" stroke="var(--line)" stroke-width="4" stroke-linejoin="round"/>
+    </svg>
+    <div class="prompt">Remember this shape. Next, it's woven into a denser figure — its lines are really there, shared with others. Watch for look-alikes too.</div>
+  `;
+  setTimeout(renderSearch, 1300);
+}
+
+function renderSearch(){
+  const r = rounds[roundIndex];
+  misses = 0;
+  roundStart = performance.now();
+  startLiveTimer();
+
+  const targetSvg = `<path id="targetPath" d="${pathD(r.targetVerts)}" fill="none" stroke="var(--line)" stroke-width="2.5" stroke-linejoin="round" opacity="0.85"/>`;
+  const distractorSvg = r.distractorLines.map(([a,b]) =>
+    `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="var(--line)" stroke-width="2.5" opacity="0.85"/>`
+  ).join('');
+  const decoySvg = r.decoyVerts ? `<path id="decoyPath" d="${pathD(r.decoyVerts)}" fill="none" stroke="var(--line)" stroke-width="2.5" stroke-linejoin="round" opacity="0.85"/>` : '';
+
+  arena.innerHTML = `
+    <div class="round-pill">${r.label}</div>
+    <div class="miss-pill" id="missPill">Misses: 0</div>
+    <svg width="260" height="260" viewBox="0 0 260 260" id="svgArena" style="cursor:pointer;">
+      ${distractorSvg}
+      ${decoySvg}
+      ${targetSvg}
+    </svg>
+    <div class="prompt">Tap where the shape from before is hiding in this figure.</div>
+  `;
+  document.getElementById('svgArena').addEventListener('click', onTap);
+
+  clearCutoff();
+  cutoffTimer = setTimeout(() => onTimeout(), r.timeLimit * 1000);
+}
+
+function onTimeout(){
+  const r = rounds[roundIndex];
+  stopLiveTimer();
+  clearCutoff();
+  sessionResults.push({ findTime: r.timeLimit, misses, found:false });
+  const svg = document.getElementById('svgArena');
+  if (svg) {
+    const p = document.getElementById('targetPath');
+    if (p) p.classList.add('reveal');
+    const promptEl = arena.querySelector('.prompt');
+    if (promptEl) promptEl.textContent = "Time's up — here's where it was.";
+  }
+  setTimeout(nextRound, 1300);
+}
+
+function onTap(e){
+  const r = rounds[roundIndex];
+  const svg = e.currentTarget;
+  const rect = svg.getBoundingClientRect();
+  const scaleX = 260 / rect.width;
+  const scaleY = 260 / rect.height;
+  const x = (e.clientX - rect.left) * scaleX;
+  const y = (e.clientY - rect.top) * scaleY;
+
+  const inside = pointInPolygon(x, y, r.targetVerts);
+  const nearEdge = nearestEdgeDist(x, y, r.targetVerts) < r.tolerance;
+  const found = inside || nearEdge;
+
+  // tapping the decoy shape counts as a miss even though it "looks" right
+  const hitDecoy = r.decoyVerts && (pointInPolygon(x, y, r.decoyVerts) || nearestEdgeDist(x, y, r.decoyVerts) < r.tolerance);
+
+  const flash = document.createElement('div');
+  flash.className = 'hit-flash ' + (found ? 'good' : 'bad');
+  flash.style.left = (e.clientX - rect.left) + 'px';
+  flash.style.top = (e.clientY - rect.top) + 'px';
+  arena.appendChild(flash);
+  setTimeout(() => flash.remove(), 500);
+
+  if (found) {
+    stopLiveTimer();
+    clearCutoff();
+    const findTime = (performance.now() - roundStart)/1000;
+    sessionResults.push({ findTime, misses, found:true });
+    const p = document.getElementById('targetPath');
+    if (p) p.classList.add('reveal');
+    setTimeout(nextRound, 500);
+  } else {
+    misses++;
+    if (hitDecoy) {
+      const dp = document.getElementById('decoyPath');
+      if (dp) { dp.classList.add('decoy-reveal'); setTimeout(() => dp.classList.remove('decoy-reveal'), 400); }
+    }
+    document.getElementById('missPill').textContent = 'Misses: ' + misses;
+  }
+}
+
+function nextRound(){
+  roundIndex++;
+  if (roundIndex < rounds.length) {
+    renderPreview();
+  } else {
+    renderResults();
+  }
+}
+
+function renderResults(){
+  stopLiveTimer();
+  clearCutoff();
+  footerLabel.textContent = 'Session';
+  footerValue.textContent = 'Complete';
+  timerEl.textContent = 'Done';
+
+  const found = sessionResults.filter(r => r.found);
+  const avgTime = found.length ? found.reduce((s,r) => s + r.findTime, 0) / found.length : null;
+  const totalMisses = sessionResults.reduce((s,r) => s + r.misses, 0);
+  const foundCount = found.length;
+
+  let note;
+  if (foundCount === rounds.length && avgTime < 5 && totalMisses <= 2) {
+    note = "Fast, accurate embedded-figure detection even in dense, decoy-laden figures — a real strength pattern. This UI can offer denser layouts and more visual detail rather than only simplifying.";
+  } else if (foundCount < rounds.length || avgTime > 10 || totalMisses >= 8) {
+    note = "Detection took longer or timed out under harder conditions — a cleaner, less cluttered layout may be more comfortable.";
+  } else {
+    note = "Solid detection speed with some misses under pressure — standard layout density should work well.";
+  }
+
+  arena.innerHTML = `
+    <div class="results">
+      <div class="round-pill" style="position:static;">Results</div>
+      <div class="metric-row"><span class="metric-label">Found</span><span class="metric-value">${foundCount}/${rounds.length}</span></div>
+      <div class="metric-row"><span class="metric-label">Avg. time to find</span><span class="metric-value">${avgTime !== null ? avgTime.toFixed(1)+'s' : '—'}</span></div>
+      <div class="metric-row"><span class="metric-label">Total misses</span><span class="metric-value">${totalMisses}</span></div>
+      <div class="note">${note}</div>
+      <button class="btn" id="restartBtn">Play again</button>
+    </div>
+  `;
+  document.getElementById('restartBtn').onclick = () => {
+    roundIndex = 0; sessionResults = [];
+    renderPreview();
+  };
+}
+
+renderPreview();
+</script>
+</body>
+</html>

@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Follow the Path — Mockup</title>
+<style>
+  :root { --c1:#cfe8ff; --c2:#8b9cf0; --c3:#b98fe8; --c4:#f3a6cf; --bg:#d9c9ee; --ink:#2b2540; }
+  html, body { margin:0; min-height:100%; background: radial-gradient(circle at 30% 20%, #e7dcf7, var(--bg) 70%); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display:flex; align-items:center; justify-content:center; padding:24px; }
+  .phone { width:320px; background: rgba(255,255,255,0.55); backdrop-filter: blur(6px); border-radius:32px; padding:18px; box-shadow: 0 20px 50px rgba(90,70,160,0.25); }
+  .topbar { display:flex; justify-content:space-between; align-items:center; padding:4px 6px 14px; }
+  .topbar span.label { font-size:13px; color:var(--ink); font-weight:600; opacity:0.7; }
+  .timer { font-size:13px; font-weight:700; color:white; background: linear-gradient(135deg, var(--c2), var(--c3)); padding:4px 12px; border-radius:999px; min-width:44px; text-align:center; }
+
+  .arena { position:relative; height: 320px; border-radius: 22px;
+    background: radial-gradient(circle at 20% 15%, rgba(255,255,255,0.6), transparent 40%), linear-gradient(160deg, #f3ecfb, #e3d8f5);
+    overflow: hidden; box-shadow: inset 0 2px 10px rgba(120,100,200,0.12); touch-action:none; }
+
+  .flag { position:absolute; font-size: 11px; color: var(--ink); opacity: 0.6; font-weight: 600; pointer-events:none; }
+  .flag.start { top: 40px; left: 24px; }
+  .flag.finish { bottom: 40px; right: 30px; }
+
+  .marker-start, .marker-finish { position:absolute; width: 14px; height: 14px; border-radius: 50%; background: var(--c3); pointer-events:none; }
+  .marker-start { top: 58px; left: 20px; }
+  .marker-finish { bottom: 20px; right: 26px; box-shadow: 0 0 0 6px rgba(139,156,240,0.25); }
+
+  .runner {
+    position:absolute; width: 40px; height: 40px; border-radius: 50%;
+    background: radial-gradient(circle at 32% 28%, rgba(255,255,255,0.9), rgba(255,255,255,0) 35%), linear-gradient(150deg, var(--c2), var(--c3) 55%, var(--c4));
+    box-shadow: inset -3px -4px 8px rgba(60,30,90,0.2), inset 2px 3px 6px rgba(255,255,255,0.4), 0 6px 14px rgba(90,70,160,0.3);
+    top: 140px; left: 130px; pointer-events:none; z-index:5;
+  }
+
+  .prompt { position:absolute; bottom:8px; left:0; right:0; text-align:center; font-size:11px; color:var(--ink); opacity:0.55; pointer-events:none; }
+
+  .footer { display:flex; justify-content:space-between; align-items:center; padding:16px 6px 4px; }
+  .score-label { font-size:12px; color:var(--ink); opacity:0.6; }
+  .score-value { font-size:20px; font-weight:700; color:var(--ink); }
+
+  .results { position:absolute; inset:0; z-index:20; background: linear-gradient(160deg, #f3ecfb, #e3d8f5);
+    padding:20px; box-sizing:border-box; display:flex; flex-direction:column; gap:8px; justify-content:center; }
+  .metric-row { display:flex; justify-content:space-between; align-items:baseline; padding:8px 12px; background: rgba(255,255,255,0.55); border-radius:12px; }
+  .metric-label { font-size:12px; color:var(--ink); opacity:0.65; }
+  .metric-value { font-size:15px; color:var(--ink); font-weight:700; }
+  .note { font-size:12px; color:var(--ink); opacity:0.7; line-height:1.5; margin-top:2px; text-align:center;}
+  .btn { border:none; cursor:pointer; font-family:inherit; font-weight:700; font-size:14px; color:white;
+    background: linear-gradient(135deg, var(--c2), var(--c3)); padding:10px 20px; border-radius:999px;
+    box-shadow: 0 8px 18px rgba(139,156,240,0.35); align-self:center; margin-top:4px; }
+  .btn:active { transform: scale(0.96); }
+</style>
+</head>
+<body>
+<div class="phone">
+  <div class="topbar"><span class="label">Follow the path</span><span class="timer" id="timer">0:00</span></div>
+  <div class="arena" id="arena">
+    <svg width="100%" height="100%" viewBox="0 0 284 320" style="position:absolute; top:0; left:0; pointer-events:none;">
+      <path id="guidePath" d="M 20 65 C 100 65, 60 160, 130 155 C 220 150, 190 260, 258 275"
+            stroke="url(#pathGrad)" stroke-width="6" fill="none" stroke-linecap="round" stroke-dasharray="2 14"/>
+      <defs>
+        <linearGradient id="pathGrad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="#b98fe8"/>
+          <stop offset="100%" stop-color="#f3a6cf"/>
+        </linearGradient>
+      </defs>
+    </svg>
+    <span class="flag start">Start</span>
+    <span class="flag finish">Finish</span>
+    <div class="marker-start"></div>
+    <div class="marker-finish"></div>
+    <div class="runner" id="runner"></div>
+    <div class="prompt" id="prompt">Press and drag the dot from Start, tracing the line to Finish.</div>
+  </div>
+  <div class="footer"><span class="score-label" id="footerLabel">On track</span><span class="score-value" id="footerValue">—</span></div>
+</div>
+
+<script>
+const arena = document.getElementById('arena');
+const runner = document.getElementById('runner');
+const timerEl = document.getElementById('timer');
+const footerLabel = document.getElementById('footerLabel');
+const footerValue = document.getElementById('footerValue');
+const promptEl = document.getElementById('prompt');
+const pathEl = document.getElementById('guidePath');
+
+// viewBox 284x320, arena rendered box may differ in actual px -> convert on the fly
+const VB_W = 284, VB_H = 320;
+const START = {x:20, y:65};
+const FINISH = {x:258, y:275};
+const FINISH_RADIUS = 26;
+
+// sample path for nearest-distance lookups
+const pathLen = pathEl.getTotalLength();
+const SAMPLES = 200;
+const samplePts = [];
+for (let i=0;i<=SAMPLES;i++){
+  const p = pathEl.getPointAtLength(pathLen * i/SAMPLES);
+  samplePts.push({x:p.x, y:p.y});
+}
+function nearestDist(x,y){
+  let best = Infinity;
+  for (const p of samplePts){
+    const d = Math.hypot(p.x-x, p.y-y);
+    if (d<best) best = d;
+  }
+  return best;
+}
+
+let dragging = false;
+let startTs = 0;
+let liveTimer = null;
+let deviations = [];
+let lastPt = null;
+let lastDist = 0;
+let onTrackBand = 16; // px, "on track" threshold in viewBox units
+let corrections = 0;
+let wasOffTrack = false;
+let angleSamples = [];
+let lastAngle = null;
+let finished = false;
+
+function toViewBox(clientX, clientY){
+  const rect = arena.getBoundingClientRect();
+  const x = (clientX - rect.left) / rect.width * VB_W;
+  const y = (clientY - rect.top) / rect.height * VB_H;
+  return {x,y};
+}
+
+function toPixels(vx, vy){
+  const rect = arena.getBoundingClientRect();
+  return { x: vx / VB_W * rect.width, y: vy / VB_H * rect.height };
+}
+
+function placeRunner(vx, vy){
+  const px = toPixels(vx, vy);
+  runner.style.left = (px.x - 20) + 'px';
+  runner.style.top = (px.y - 20) + 'px';
+}
+
+function startLiveTimer(){
+  stopLiveTimer();
+  liveTimer = setInterval(() => {
+    const s = (performance.now() - startTs) / 1000;
+    timerEl.textContent = s.toFixed(1) + 's';
+  }, 80);
+}
+function stopLiveTimer(){ if (liveTimer) clearInterval(liveTimer); liveTimer = null; }
+
+function onPointerDown(e){
+  if (finished) return;
+  const v = toViewBox(e.clientX, e.clientY);
+  const dStart = Math.hypot(v.x - START.x, v.y - START.y);
+  if (dStart > 34) return; // must grab near the start dot
+  dragging = true;
+  arena.setPointerCapture(e.pointerId);
+  startTs = performance.now();
+  deviations = [];
+  corrections = 0;
+  wasOffTrack = false;
+  lastAngle = null;
+  angleSamples = [];
+  lastPt = v;
+  promptEl.style.display = 'none';
+  footerLabel.textContent = 'On track';
+  footerValue.textContent = '100%';
+  startLiveTimer();
+  placeRunner(v.x, v.y);
+}
+
+function onPointerMove(e){
+  if (!dragging || finished) return;
+  const v = toViewBox(e.clientX, e.clientY);
+  placeRunner(v.x, v.y);
+
+  const dist = nearestDist(v.x, v.y);
+  deviations.push(dist);
+
+  const offTrack = dist > onTrackBand;
+  if (offTrack && !wasOffTrack) {
+    // just went off track
+  }
+  if (!offTrack && wasOffTrack) {
+    corrections++; // came back on track = one correction
+  }
+  wasOffTrack = offTrack;
+
+  if (lastPt) {
+    const angle = Math.atan2(v.y - lastPt.y, v.x - lastPt.x);
+    if (lastAngle !== null) {
+      let delta = Math.abs(angle - lastAngle);
+      if (delta > Math.PI) delta = 2*Math.PI - delta;
+      angleSamples.push(delta);
+    }
+    lastAngle = angle;
+  }
+  lastPt = v;
+
+  const avgDevSoFar = deviations.reduce((a,b)=>a+b,0)/deviations.length;
+  const onTrackPct = Math.max(0, Math.round(100 - avgDevSoFar * 2.2));
+  footerValue.textContent = onTrackPct + '%';
+
+  const dFinish = Math.hypot(v.x - FINISH.x, v.y - FINISH.y);
+  if (dFinish < FINISH_RADIUS) {
+    finishRound();
+  }
+}
+
+function onPointerUp(){
+  if (!dragging || finished) return;
+  dragging = false;
+  stopLiveTimer();
+  // if released before reaching finish, just let them re-grab the start to retry
+  if (!finished) {
+    promptEl.textContent = 'Released early — press Start again to retry.';
+    promptEl.style.display = 'block';
+  }
+}
+
+function finishRound(){
+  finished = true;
+  dragging = false;
+  stopLiveTimer();
+  const elapsed = (performance.now() - startTs)/1000;
+  const avgDev = deviations.reduce((a,b)=>a+b,0)/deviations.length;
+  const jitter = angleSamples.length ? angleSamples.reduce((a,b)=>a+b,0)/angleSamples.length : 0;
+  const smoothness = Math.max(0, Math.round(100 - (jitter * 40)));
+
+  let note;
+  if (avgDev < 10 && corrections <= 2) {
+    note = "Steady, precise tracing — default touch targets and gestures should work well.";
+  } else if (avgDev > 22 || corrections >= 6) {
+    note = "Path deviation and corrections suggest sustained precision is harder here — larger touch targets and fewer fine-precision gestures may help.";
+  } else {
+    note = "Some drift detected — slightly larger touch targets may make interactions easier.";
+  }
+
+  footerLabel.textContent = 'Result';
+  footerValue.textContent = elapsed.toFixed(1) + 's';
+
+  const arenaResults = document.createElement('div');
+  arenaResults.className = 'results';
+  arenaResults.innerHTML = `
+    <div class="metric-row"><span class="metric-label">Avg. deviation from path</span><span class="metric-value">${avgDev.toFixed(1)}px</span></div>
+    <div class="metric-row"><span class="metric-label">Corrections</span><span class="metric-value">${corrections}</span></div>
+    <div class="metric-row"><span class="metric-label">Smoothness</span><span class="metric-value">${smoothness}/100</span></div>
+    <div class="note">${note}</div>
+    <button class="btn" id="retryBtn">Try again</button>
+  `;
+  arena.appendChild(arenaResults);
+  document.getElementById('retryBtn').onclick = () => {
+    arenaResults.remove();
+    finished = false;
+    promptEl.textContent = 'Press and drag the dot from Start, tracing the line to Finish.';
+    promptEl.style.display = 'block';
+    footerLabel.textContent = 'On track';
+    footerValue.textContent = '—';
+    timerEl.textContent = '0:00';
+    placeRunner(130, 140 / 320 * VB_H); // roughly original spot, will be recalced
+    runner.style.left = '130px';
+    runner.style.top = '140px';
+  };
+}
+
+arena.addEventListener('pointerdown', onPointerDown);
+arena.addEventListener('pointermove', onPointerMove);
+arena.addEventListener('pointerup', onPointerUp);
+arena.addEventListener('pointercancel', onPointerUp);
+</script>
+</body>
+</html>

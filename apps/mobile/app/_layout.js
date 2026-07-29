@@ -1,22 +1,40 @@
+import MiniGamesOnboarding from '@/components/mini-games/MiniGamesOnboarding';
 import NaviAuthScreen from '@/components/NaviAuthScreen';
 import NaviEyeTrackingBackground from '@/components/NaviEyeTrackingBackground';
 import NaviFloatingMic from '@/components/NaviFloatingMic';
 import naviVoice from '@/components/NaviVoice';
 import NaviWelcomeScreen from '@/components/NaviWelcomeScreen';
 import { supabase } from '@/lib/supabase';
+import { createMiniGamesSessionStore } from '@/services/MiniGamesSessionStore';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Stack } from 'expo-router';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
+
+const ONBOARDING_DONE_KEY = '@navi/mini_games_onboarding_done';
+// TEMP (test mode): replay the mini-games after every sign-in, even once they
+// have already been completed. Flip to false to restore the normal
+// run-once-per-user onboarding.
+const ALWAYS_REPLAY_MINI_GAMES = true;
+const sessionStore = createMiniGamesSessionStore(AsyncStorage);
 
 export default function RootLayout() {
   const [step, setStep] = useState('welcome');
   const [initializing, setInitializing] = useState(true);
+  const userIdRef = useRef(null);
 
   useEffect(() => {
+    async function goToPostAuthStep(session) {
+      userIdRef.current = session?.user?.id || 'anonymous';
+      await sessionStore.finalizeAbandonedSessionIfAny();
+      const done = await AsyncStorage.getItem(ONBOARDING_DONE_KEY);
+      setStep(!ALWAYS_REPLAY_MINI_GAMES && done === 'true' ? 'app' : 'miniGames');
+    }
+
     // Check existing Supabase session on app launch
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session) {
-        setStep('app');
+        goToPostAuthStep(session);
       }
       setInitializing(false);
     });
@@ -24,7 +42,7 @@ export default function RootLayout() {
     // Listen for auth state changes
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       if (session) {
-        setStep('app');
+        goToPostAuthStep(session);
       } else {
         setStep('auth');
       }
@@ -46,7 +64,19 @@ export default function RootLayout() {
   }
 
   if (step === 'auth') {
-    return <NaviAuthScreen onLogin={() => setStep('app')} />;
+    return <NaviAuthScreen onLogin={() => {}} />;
+  }
+
+  if (step === 'miniGames') {
+    return (
+      <MiniGamesOnboarding
+        userId={userIdRef.current}
+        onSessionFinished={async () => {
+          await AsyncStorage.setItem(ONBOARDING_DONE_KEY, 'true');
+          setStep('app');
+        }}
+      />
+    );
   }
 
   return (
