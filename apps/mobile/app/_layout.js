@@ -1,6 +1,5 @@
 import MiniGamesOnboarding from '@/components/mini-games/MiniGamesOnboarding';
 import NaviAuthScreen from '@/components/NaviAuthScreen';
-import NaviEyeTrackingBackground from '@/components/NaviEyeTrackingBackground';
 import NaviFloatingMic from '@/components/NaviFloatingMic';
 import NaviTouchCapture from '@/components/NaviTouchCapture';
 import NaviUserStateBackground from '@/components/NaviUserStateBackground';
@@ -105,7 +104,9 @@ export default function RootLayout() {
           naviVoice.speak("Tu as dit : " + text);
         }}
       />
-      <NaviEyeTrackingBackground />
+      {/* Eye tracking is off: it held the front camera open for the whole
+          session and streamed frames to a hardcoded LAN websocket. Re-mount
+          <NaviEyeTrackingBackground /> here to turn it back on. */}
       <NaviUserStateBackground />
     </>
   );
