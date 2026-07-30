@@ -5,19 +5,26 @@ import {
   Platform,
   StyleSheet,
   Text,
-  TouchableOpacity,
   View,
+  PanResponder,
+  Dimensions,
 } from 'react-native';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import naviVoice from './NaviVoice';
+
+const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
 export default function NaviFloatingMic({ onVoiceResult, style }) {
   const [isListening, setIsListening] = useState(false);
   const [showHint, setShowHint] = useState(true);
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const hintAnim = useRef(new Animated.Value(1)).current;
+  
+  // Position it exactly in the middle of the bottom navigation bar area
+  const startY = Platform.OS === 'ios' ? SCREEN_HEIGHT - 100 : SCREEN_HEIGHT - 90;
+  const startX = (SCREEN_WIDTH / 2) - 28;
+  const pan = useRef(new Animated.ValueXY({ x: startX, y: startY })).current;
 
-  // 1. Hide hint message after 5s
   useEffect(() => {
     const timer = setTimeout(() => {
       Animated.timing(hintAnim, { toValue: 0, duration: 500, useNativeDriver: true }).start(() => {
@@ -27,7 +34,6 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
     return () => clearTimeout(timer);
   }, []);
 
-  // 2. Pulse animation while listening
   useEffect(() => {
     if (isListening) {
       Animated.loop(
@@ -41,7 +47,6 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
     }
   }, [isListening]);
 
-  // 3. Auto-start wake word listener ("Hey Navi") on mount
   useEffect(() => {
     naviVoice.startWakeWordListener((transcript) => {
       setIsListening(true);
@@ -49,96 +54,106 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
       getSharedNaviUserStateAgent().recordVoiceUsage();
       onVoiceResult?.(transcript);
     });
-
     return () => {
       naviVoice.stopWakeWordListener();
     };
   }, []);
 
-  // 4. Manual Tap Handler (Pure logic, no hooks inside)
-  const onPress = async () => {
+  const handlePress = async () => {
     if (isListening) {
       setIsListening(false);
       naviVoice.speak("D'accord, je t'écoute plus.");
       return;
     }
-
-    // Choosing to speak instead of tap is the user telling us directly that the
-    // touch interface is not working for them.
     getSharedNaviUserStateAgent().recordVoiceUsage();
-
     setIsListening(true);
     naviVoice.speak("Je t'écoute !");
-
-    // Timeout fallback for Expo Go
-    setTimeout(() => {
-      setIsListening(false);
-    }, 5000);
+    setTimeout(() => setIsListening(false), 5000);
   };
 
-  // Dev affordance: the quickest way to read what detection has accumulated,
-  // without needing a settings screen that does not exist yet.
-  const onLongPress = async () => {
-    if (typeof __DEV__ !== 'undefined' && !__DEV__) return;
-    try {
-      await getSharedNaviUserStateAgent().flush();
-      await getSharedNaviUserStateAgent().getStore().exportProfileSnapshot();
-    } catch (error) {
-      console.warn('[UserState] snapshot export failed:', error.message);
-    }
-  };
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: (_, gestureState) => {
+        return Math.abs(gestureState.dx) > 2 || Math.abs(gestureState.dy) > 2;
+      },
+      onPanResponderGrant: () => {
+        pan.setOffset({
+          x: pan.x._value,
+          y: pan.y._value
+        });
+        pan.setValue({ x: 0, y: 0 });
+      },
+      onPanResponderMove: Animated.event(
+        [null, { dx: pan.x, dy: pan.y }],
+        { useNativeDriver: false }
+      ),
+      onPanResponderRelease: (e, gesture) => {
+        pan.flattenOffset();
+        if (Math.abs(gesture.dx) < 5 && Math.abs(gesture.dy) < 5) {
+           handlePress(); // Tap
+        } else {
+           // Snap to left or right edge if moved
+           const isLeft = pan.x._value < SCREEN_WIDTH / 2 - 28;
+           Animated.spring(pan, {
+             toValue: {
+               x: isLeft ? 10 : SCREEN_WIDTH - 66,
+               y: Math.max(50, Math.min(pan.y._value, SCREEN_HEIGHT - 120))
+             },
+             useNativeDriver: false,
+             friction: 5,
+             tension: 40
+           }).start();
+        }
+      }
+    })
+  ).current;
 
   return (
-    <View style={[s.container, style]}>
-      {/* Hint bubble */}
+    <Animated.View
+      style={[
+        s.container,
+        style,
+        { transform: [{ translateX: pan.x }, { translateY: pan.y }] }
+      ]}
+      {...panResponder.panHandlers}
+    >
       {showHint && (
         <Animated.View style={[s.hint, { opacity: hintAnim }]}>
-          <Text style={s.hintText}>Dis "Hey Navi" ou appuie ici</Text>
+          <Text style={s.hintText}>Dis "Hey Navi" ou appuie</Text>
           <View style={s.hintArrow} />
         </Animated.View>
       )}
-
-      {/* Pulse circle */}
-      {isListening && (
-        <Animated.View style={[s.pulse, { transform: [{ scale: pulseAnim }] }]} />
-      )}
-
-      {/* Button */}
-      <TouchableOpacity
-        style={[s.btn, isListening && s.btnActive]}
-        onPress={onPress}
-        onLongPress={onLongPress}
-        delayLongPress={800}
-        activeOpacity={0.8}
-      >
-        <Ionicons
-          name={isListening ? 'radio-outline' : 'mic'}
-          size={24}
-          color="#fff"
-        />
-      </TouchableOpacity>
-    </View>
+      {isListening && <Animated.View style={[s.pulse, { transform: [{ scale: pulseAnim }] }]} />}
+      <View style={[s.btn, isListening && s.btnActive]}>
+        <Ionicons name={isListening ? 'radio-outline' : 'mic'} size={24} color="#fff" />
+      </View>
+    </Animated.View>
   );
 }
 
 const s = StyleSheet.create({
   container: {
     position: 'absolute',
-    bottom: Platform.OS === 'ios' ? 100 : 80,
-    right: 20,
-    zIndex: 999,
+    top: 0, left: 0,
+    zIndex: 9999,
     alignItems: 'center',
+    justifyContent: 'center',
+    width: 56, height: 56,
   },
   hint: {
+    position: 'absolute',
+    top: -45,
     backgroundColor: '#1E1B4B',
-    paddingHorizontal: 14,
-    paddingVertical: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
     borderRadius: 12,
-    marginBottom: 10,
+    width: 170,
+    alignItems: 'center',
   },
   hintText: { color: '#fff', fontSize: 12, fontWeight: '500' },
   hintArrow: {
-    position: 'absolute', bottom: -6, right: 24,
+    position: 'absolute', bottom: -6, alignSelf: 'center',
     width: 0, height: 0,
     borderLeftWidth: 6, borderRightWidth: 6, borderTopWidth: 6,
     borderLeftColor: 'transparent', borderRightColor: 'transparent',
@@ -151,9 +166,9 @@ const s = StyleSheet.create({
   },
   btn: {
     width: 56, height: 56, borderRadius: 28,
-    backgroundColor: '#8B5CF6',
+    backgroundColor: '#1877F2',
     justifyContent: 'center', alignItems: 'center',
-    shadowColor: '#7C3AED', shadowOpacity: 0.4,
+    shadowColor: '#1877F2', shadowOpacity: 0.4,
     shadowRadius: 12, shadowOffset: { width: 0, height: 4 },
     elevation: 8,
   },

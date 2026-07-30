@@ -12,16 +12,16 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-    ActivityIndicator,
-    Keyboard,
-    KeyboardAvoidingView,
-    Platform,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TextInput,
-    TouchableOpacity,
-    View,
+  ActivityIndicator,
+  Keyboard,
+  KeyboardAvoidingView,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { BROWSER_INJECTED_SCRIPT } from '@/components/webview/naviInjectedScripts';
@@ -203,7 +203,7 @@ export default function BrowserScreen() {
   const onHttpError = useCallback((syntheticEvent) => {
     const { nativeEvent } = syntheticEvent;
     console.warn('HTTP error:', nativeEvent);
-    
+
     // Only show error UI for 4xx/5xx codes
     if (nativeEvent.statusCode >= 400) {
       setHasError(true);
@@ -251,11 +251,11 @@ export default function BrowserScreen() {
 
   if (!currentUrl && !hasError) {
     return (
-      <KeyboardAvoidingView 
-        style={s.container} 
+      <KeyboardAvoidingView
+        style={s.container}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        <ScrollView 
+        <ScrollView
           style={s.homeContainer}
           contentContainerStyle={s.homeContent}
           keyboardShouldPersistTaps="handled"
@@ -298,7 +298,7 @@ export default function BrowserScreen() {
                     style={s.suggestionItem}
                     onPress={() => handleSearch(suggestion)}
                   >
-                    <Ionicons name="search-outline" size={16} color="#8B5CF6" />
+                    <Ionicons name="search-outline" size={16} color="#1877F2" />
                     <Text style={s.suggestionText}>{suggestion}</Text>
                     <Ionicons name="arrow-forward" size={14} color="#D4D4D8" />
                   </TouchableOpacity>
@@ -337,23 +337,23 @@ export default function BrowserScreen() {
     return (
       <View style={s.container}>
         <View style={s.errorContainer}>
-          <Ionicons 
-            name={errorInfo.type === 'http' ? 'cloud-offline-outline' : 'warning-outline'} 
-            size={64} 
-            color="#EF4444" 
+          <Ionicons
+            name={errorInfo.type === 'http' ? 'cloud-offline-outline' : 'warning-outline'}
+            size={64}
+            color="#EF4444"
           />
           <Text style={s.errorTitle}>
-            {errorInfo.type === 'http' 
-              ? `Erreur ${errorInfo.code}` 
+            {errorInfo.type === 'http'
+              ? `Erreur ${errorInfo.code}`
               : 'Impossible de se connecter'}
           </Text>
           <Text style={s.errorMessage}>
             {errorInfo.description || 'Vérifie ta connexion internet ou réessaie.'}
           </Text>
-          
+
           <View style={s.errorActions}>
             <TouchableOpacity style={s.errorBtn} onPress={handleReload}>
-              <Ionicons name="refresh-outline" size={20} color="#8B5CF6" />
+              <Ionicons name="refresh-outline" size={20} color="#1877F2" />
               <Text style={s.errorBtnText}>Réessayer</Text>
             </TouchableOpacity>
             <TouchableOpacity style={[s.errorBtn, s.errorBtnSecondary]} onPress={handleHome}>
@@ -366,13 +366,13 @@ export default function BrowserScreen() {
         {/* Bottom nav bar */}
         <View style={s.navBar}>
           <TouchableOpacity onPress={handleGoBack} disabled={!canGoBack} style={s.navBtn}>
-            <Ionicons name="chevron-back" size={24} color={canGoBack ? '#1E1B4B' : '#D4D4D8'} />
+            <Ionicons name="chevron-back" size={24} color={canGoBack ? "#1877F2" : '#D4D4D8'} />
           </TouchableOpacity>
           <TouchableOpacity onPress={handleHome} style={s.navBtn}>
-            <Ionicons name="home-outline" size={22} color="#8B5CF6" />
+            <Ionicons name="home-outline" size={22} color="#1877F2" />
           </TouchableOpacity>
           <TouchableOpacity onPress={handleReload} style={s.navBtn}>
-            <Ionicons name="refresh" size={22} color="#8B5CF6" />
+            <Ionicons name="refresh" size={22} color="#1877F2" />
           </TouchableOpacity>
         </View>
       </View>
@@ -393,20 +393,20 @@ export default function BrowserScreen() {
       {/* Mini address bar when browsing */}
       <View style={s.miniAddressBar}>
         <TouchableOpacity onPress={handleHome} style={s.homeBtn}>
-          <Ionicons name="search-outline" size={20} color="#8B5CF6" />
+          <Ionicons name="search-outline" size={20} color="#1877F2" />
         </TouchableOpacity>
         <View style={s.miniUrlDisplay}>
-          <Ionicons 
-            name={currentUrl?.startsWith('https') ? 'lock-closed' : 'globe-outline'} 
-            size={14} 
-            color={currentUrl?.startsWith('https') ? '#22C55E' : '#71717A'} 
+          <Ionicons
+            name={currentUrl?.startsWith('https') ? 'lock-closed' : 'globe-outline'}
+            size={14}
+            color={currentUrl?.startsWith('https') ? '#22C55E' : '#71717A'}
           />
           <Text style={s.miniUrlText} numberOfLines={1}>
             {getDisplayUrl(currentUrl)}
           </Text>
         </View>
         {isLoading && (
-          <ActivityIndicator size="small" color="#8B5CF6" />
+          <ActivityIndicator size="small" color="#1877F2" />
         )}
       </View>
 
@@ -445,32 +445,32 @@ export default function BrowserScreen() {
 
       {/* Bottom navigation bar */}
       <View style={s.navBar}>
-        <TouchableOpacity 
-          onPress={handleGoBack} 
-          disabled={!canGoBack} 
+        <TouchableOpacity
+          onPress={handleGoBack}
+          disabled={!canGoBack}
           style={s.navBtn}
         >
-          <Ionicons 
-            name="chevron-back" 
-            size={24} 
-            color={canGoBack ? '#1E1B4B' : '#D4D4D8'} 
+          <Ionicons
+            name="chevron-back"
+            size={24}
+            color={canGoBack ? "#1877F2" : '#D4D4D8'}
           />
         </TouchableOpacity>
 
-        <TouchableOpacity 
-          onPress={handleGoForward} 
-          disabled={!canGoForward} 
+        <TouchableOpacity
+          onPress={handleGoForward}
+          disabled={!canGoForward}
           style={s.navBtn}
         >
-          <Ionicons 
-            name="chevron-forward" 
-            size={24} 
-            color={canGoForward ? '#1E1B4B' : '#D4D4D8'} 
+          <Ionicons
+            name="chevron-forward"
+            size={24}
+            color={canGoForward ? "#1877F2" : '#D4D4D8'}
           />
         </TouchableOpacity>
 
         <TouchableOpacity onPress={handleHome} style={s.navBtn}>
-          <Ionicons name="home-outline" size={22} color="#8B5CF6" />
+          <Ionicons name="home-outline" size={22} color="#1877F2" />
         </TouchableOpacity>
 
         {isLoading ? (
@@ -479,7 +479,7 @@ export default function BrowserScreen() {
           </TouchableOpacity>
         ) : (
           <TouchableOpacity onPress={handleReload} style={s.navBtn}>
-            <Ionicons name="refresh" size={22} color="#8B5CF6" />
+            <Ionicons name="refresh" size={22} color="#1877F2" />
           </TouchableOpacity>
         )}
       </View>
@@ -528,7 +528,7 @@ const s = StyleSheet.create({
     paddingVertical: 14,
     borderWidth: 2,
     borderColor: '#F4F4F5',
-    shadowColor: '#8B5CF6',
+    shadowColor: "#1877F2",
     shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.05,
     shadowRadius: 8,
@@ -604,7 +604,7 @@ const s = StyleSheet.create({
     color: '#71717A',
     textAlign: 'center',
   },
-  
+
   // Progress bar
   progressBar: {
     height: 3,
@@ -616,7 +616,7 @@ const s = StyleSheet.create({
   },
   progressFill: {
     height: '100%',
-    backgroundColor: '#8B5CF6',
+    backgroundColor: "#1877F2",
     borderRadius: 2,
   },
 

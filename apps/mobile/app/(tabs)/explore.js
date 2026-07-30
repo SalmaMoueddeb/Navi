@@ -84,7 +84,7 @@ export default function OcrScreen() {
     return (
       <View style={s.container}>
         <View style={s.header}>
-          <Text style={s.headerTitle}>OCR Scanner</Text>
+          <Text style={s.headerTitle}>Paper Scanner</Text>
           <Text style={s.headerSub}>Extraire du texte depuis une image</Text>
         </View>
 
@@ -172,7 +172,7 @@ export default function OcrScreen() {
     <ScrollView style={s.container} contentContainerStyle={s.resultContent}>
       <View style={s.resultHeader}>
         <TouchableOpacity onPress={reset} style={s.backBtn}>
-          <Ionicons name="arrow-back" size={22} color="#8B5CF6" />
+          <Ionicons name="arrow-back" size={22} color="#1877F2" />
         </TouchableOpacity>
         <Text style={s.resultTitle}>Résultat OCR</Text>
         <View style={{ width: 36 }} />
@@ -186,7 +186,7 @@ export default function OcrScreen() {
 
       <View style={s.textCard}>
         <View style={s.textCardHeader}>
-          <Ionicons name="document-text-outline" size={18} color="#8B5CF6" />
+          <Ionicons name="document-text-outline" size={18} color="#1877F2" />
           <Text style={s.textCardTitle}>Texte reconnu</Text>
         </View>
         {loading ? (

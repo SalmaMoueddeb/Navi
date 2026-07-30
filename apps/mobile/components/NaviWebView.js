@@ -178,19 +178,19 @@ const NaviWebView = forwardRef(({
             onPress={() => webViewRef.current?.goBack()}
             disabled={!canGoBack}
           >
-            <Ionicons name="chevron-back" size={22} color={canGoBack ? '#1A1A1A' : '#D1D5DB'} />
+            <Ionicons name="chevron-back" size={22} color={canGoBack ? "#1877F2" : '#D1D5DB'} />
           </TouchableOpacity>
           <TouchableOpacity
             onPress={() => webViewRef.current?.goForward()}
             disabled={!canGoForward}
           >
-            <Ionicons name="chevron-forward" size={22} color={canGoForward ? '#1A1A1A' : '#D1D5DB'} />
+            <Ionicons name="chevron-forward" size={22} color={canGoForward ? "#1877F2" : '#D1D5DB'} />
           </TouchableOpacity>
           <View style={s.urlBar}>
             <Text style={s.urlText} numberOfLines={1}>{shortenUrl(currentUrl)}</Text>
           </View>
           <TouchableOpacity onPress={() => webViewRef.current?.reload()}>
-            <Ionicons name="refresh" size={20} color="#1A1A1A" />
+            <Ionicons name="refresh" size={20} color="#1877F2" />
           </TouchableOpacity>
         </View>
       )}

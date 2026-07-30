@@ -75,7 +75,7 @@ export default function CompteScreen() {
         <NaviMascot size={70} mood="happy" bounce={false} style={{}} />
         {loading ? (
           <View style={[s.profileInfo, { justifyContent: 'center' }]}>
-            <ActivityIndicator color="#8B5CF6" />
+            <ActivityIndicator color="#1877F2" />
           </View>
         ) : (
           <View style={s.profileInfo}>
@@ -84,7 +84,7 @@ export default function CompteScreen() {
           </View>
         )}
         <TouchableOpacity style={s.editBtn}>
-          <Ionicons name="pencil-outline" size={16} color="#8B5CF6" />
+          <Ionicons name="pencil-outline" size={16} color="#1877F2" />
         </TouchableOpacity>
       </View>
 
@@ -95,7 +95,7 @@ export default function CompteScreen() {
           <View style={s.card}>
             {section.items.map((item, i) => (
               <TouchableOpacity key={i} style={[s.row, i < section.items.length - 1 && s.rowBorder]}>
-                <Ionicons name={item.icon} size={20} color="#8B5CF6" />
+                <Ionicons name={item.icon} size={20} color="#1877F2" />
                 <Text style={s.rowLabel}>{item.label}</Text>
                 <View style={s.rowRight}>
                   {item.value && <Text style={s.rowValue}>{item.value}</Text>}

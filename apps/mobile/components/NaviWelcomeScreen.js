@@ -50,7 +50,7 @@ export default function NaviWelcomeScreen({ onGetStarted }) {
           if (enabled) naviVoice.speak("Le son est activé !");
         }}
       >
-        <Ionicons name={naviVoice.isEnabled ? 'volume-high-outline' : 'volume-mute-outline'} size={22} color="#8B5CF6" />
+        <Ionicons name={naviVoice.isEnabled ? 'volume-high-outline' : 'volume-mute-outline'} size={22} color="#1877F2" />
       </TouchableOpacity>
 
       <View style={s.deco1} />
@@ -84,7 +84,7 @@ export default function NaviWelcomeScreen({ onGetStarted }) {
       <Animated.View style={[s.bottomSection, { opacity: btnAnim }]}>
         <TouchableOpacity onPress={handleGetStarted} activeOpacity={0.85}>
           <LinearGradient
-            colors={['#7C3AED', '#8B5CF6', '#A78BFA']}
+            colors={['#CC94E7', '#702DED', '#1877F2']}
             start={{ x: 0, y: 0 }}
             end={{ x: 1, y: 0 }}
             style={s.btn}
@@ -109,7 +109,7 @@ const s = StyleSheet.create({
   },
   deco1: { position: 'absolute', top: -40, right: -40, width: 160, height: 160, borderRadius: 80, backgroundColor: '#DDD6FE', opacity: 0.3 },
   deco2: { position: 'absolute', bottom: 100, left: -60, width: 200, height: 200, borderRadius: 100, backgroundColor: '#F5D0FE', opacity: 0.2 },
-  deco3: { position: 'absolute', top: 120, left: -30, width: 80, height: 80, borderRadius: 40, backgroundColor: '#C4B5FD', opacity: 0.15 },
+  deco3: { position: 'absolute', top: 120, left: -30, width: 80, height: 80, borderRadius: 40, backgroundColor: '#b5d9fdff', opacity: 0.15 },
   title: { fontSize: 28, fontWeight: '700', color: '#1E1B4B', marginTop: 16, textAlign: 'center' },
   subtitle: { fontSize: 16, color: '#6B7280', textAlign: 'center', lineHeight: 24, marginTop: 10 },
   features: { marginTop: 32, gap: 14 },

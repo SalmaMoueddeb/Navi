@@ -3,7 +3,7 @@ import { Tabs } from 'expo-router';
 
 export default function TabLayout() {
   return (
-    <Tabs screenOptions={{ headerShown: false, tabBarActiveTintColor: '#8B5CF6' }}>
+    <Tabs screenOptions={{ headerShown: false, tabBarActiveTintColor: '#1877F2' }}>
       <Tabs.Screen
         name="index"
         options={{
@@ -21,7 +21,7 @@ export default function TabLayout() {
       <Tabs.Screen
         name="explore"
         options={{
-          title: 'OCR',
+          title: 'Scanner',
           tabBarIcon: ({ color }) => <Ionicons name="scan" size={24} color={color} />,
         }}
       />
