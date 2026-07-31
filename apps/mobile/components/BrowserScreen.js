@@ -24,13 +24,27 @@ import {
   View,
 } from 'react-native';
 import { WebView } from 'react-native-webview';
+import {
+  ACTION_RESULT_CHANNEL,
+  NAVI_AGENT_SCRIPT,
+  SNAPSHOT_CHANNEL,
+  requestSnapshotJs,
+} from '@/components/webview/naviAgentScripts';
 import { BROWSER_INJECTED_SCRIPT } from '@/components/webview/naviInjectedScripts';
+import { analyzePage } from '@/services/NaviPageAnalysis';
+import { NaviBrowserAgent } from '@/services/NaviBrowserAgent';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
+import { subscribePendingTask, takePendingTask } from '@/services/naviTaskHandoff';
+import NaviAgentOverlay from './NaviAgentOverlay';
 import NaviMascot from './NaviMascot';
 
 // ── Constants ──────────────────────────────
 
 const SEARCH_ENGINE = 'https://duckduckgo.com/?q=';
+
+// A snapshot is a synchronous DOM walk, so it either answers almost immediately
+// or the page's JavaScript is not running and it never will.
+const SNAPSHOT_TIMEOUT_MS = 4000;
 
 // Popular sites shortcuts
 const POPULAR_SITES = [
@@ -93,6 +107,13 @@ export default function BrowserScreen() {
   const [errorInfo, setErrorInfo] = useState(null);
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [filteredSuggestions, setFilteredSuggestions] = useState(SEARCH_SUGGESTIONS);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [pageSummary, setPageSummary] = useState(null);
+  const [agentState, setAgentState] = useState(null);
+  // Resolver for the snapshot currently being awaited, or null. A ref rather
+  // than state because resolving it must not wait for a re-render.
+  const pendingSnapshot = useRef(null);
+  const agentRef = useRef(null);
 
   // Filter suggestions based on input
   useEffect(() => {
@@ -229,11 +250,124 @@ export default function BrowserScreen() {
   const onMessage = useCallback((event) => {
     try {
       const payload = JSON.parse(event.nativeEvent.data);
+
+      // The agent loop owns its own snapshot/action channels when a session is
+      // live. Hand those off before the one-shot explain-page waiter sees them.
+      if (agentRef.current?.handleMessage(payload)) return;
+
+      // A snapshot is only ever produced in response to a request this screen
+      // made, so it is routed to whoever is waiting rather than broadcast.
+      if (payload.channel === SNAPSHOT_CHANNEL) {
+        const resolve = pendingSnapshot.current;
+        pendingSnapshot.current = null;
+        resolve?.(payload.data);
+        return;
+      }
+
+      if (payload.channel === ACTION_RESULT_CHANNEL) return;
+
       getSharedNaviUserStateAgent().handleWebViewMessage(payload);
     } catch (e) {
       console.debug('BrowserScreen message parse error:', e.message);
     }
   }, []);
+
+  // ── Page analysis, on request only ─────────
+
+  /**
+   * Ask the page for a snapshot and wait for it to come back.
+   *
+   * Times out rather than hanging: a page whose JavaScript is broken, or which
+   * navigated between the request and the reply, will simply never answer, and a
+   * promise nobody resolves would leave the button spinning forever.
+   */
+  const captureSnapshot = useCallback((mode) => {
+    return new Promise((resolve) => {
+      const requestId = String(Date.now());
+      pendingSnapshot.current = resolve;
+      webViewRef.current?.injectJavaScript(requestSnapshotJs(requestId, mode));
+      setTimeout(() => {
+        if (pendingSnapshot.current === resolve) {
+          pendingSnapshot.current = null;
+          resolve(null);
+        }
+      }, SNAPSHOT_TIMEOUT_MS);
+    });
+  }, []);
+
+  /**
+   * "Explain this page."
+   *
+   * Explicitly user-initiated. `analyzePage` redacts before anything leaves the
+   * device and refuses to send at all if the redaction did not hold, so the
+   * failure path here is a plain message rather than a partial send.
+   */
+  const handleExplainPage = useCallback(async () => {
+    if (isAnalyzing) return;
+    setIsAnalyzing(true);
+    setPageSummary(null);
+    try {
+      const snapshot = await captureSnapshot('analysis');
+      if (!snapshot || snapshot.error || !snapshot.html) {
+        setPageSummary({ error: 'Navi n’a pas pu lire cette page.' });
+        return;
+      }
+
+      const result = await analyzePage(snapshot);
+      if (result.ok) {
+        setPageSummary({ summary: result.analysis?.page_summary || null });
+      } else if (result.reason === 'redaction_incomplete') {
+        setPageSummary({
+          error: 'Cette page contient des informations sensibles. Navi ne l’envoie pas.',
+        });
+      } else {
+        setPageSummary({ error: 'L’explication n’est pas disponible pour le moment.' });
+      }
+    } finally {
+      setIsAnalyzing(false);
+    }
+  }, [captureSnapshot, isAnalyzing]);
+
+  // ── Agent 8 session, started from a chat handoff ─
+
+  const startAgentForTask = useCallback(async (agent5Output) => {
+    if (!agent5Output) return;
+    // One session at a time. A second handoff while one is running would mean
+    // two loops injecting into the same WebView.
+    if (agentRef.current && ['running', 'paused'].includes(agentRef.current.status)) {
+      return;
+    }
+
+    const agent = new NaviBrowserAgent({
+      inject: (js) => webViewRef.current?.injectJavaScript(js),
+      navigate: (url) => {
+        setCurrentUrl(url);
+        setInputValue('');
+        setShowSuggestions(false);
+        setHasError(false);
+        setErrorInfo(null);
+        setPageSummary(null);
+      },
+      onStateChange: setAgentState,
+    });
+    agentRef.current = agent;
+    await agent.start(agent5Output);
+  }, []);
+
+  useEffect(() => {
+    const consume = (pending) => {
+      if (!pending?.task) return;
+      startAgentForTask(pending.task);
+    };
+
+    // A task offered while this tab was unmounted is waiting in the singleton.
+    consume(takePendingTask());
+
+    return subscribePendingTask((pending) => {
+      if (!pending?.task) return;
+      consume(takePendingTask());
+    });
+  }, [startAgentForTask]);
 
   // ── URL display helper ─────────────────────
 
@@ -430,7 +564,9 @@ export default function BrowserScreen() {
         onHttpError={onHttpError}
         onShouldStartLoadWithRequest={onShouldStartLoadWithRequest}
         onMessage={onMessage}
-        injectedJavaScript={BROWSER_INJECTED_SCRIPT}
+        // The agent script only defines window.__navi; it observes nothing and
+        // sends nothing until this screen calls into it.
+        injectedJavaScript={BROWSER_INJECTED_SCRIPT + NAVI_AGENT_SCRIPT}
         startInLoadingState
         allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
         // Pinch-zoom. iOS (WKWebView) takes its cue from the page viewport, which
@@ -482,7 +618,61 @@ export default function BrowserScreen() {
             <Ionicons name="refresh" size={22} color="#1877F2" />
           </TouchableOpacity>
         )}
+
+        {/* Page analysis. Never automatic — see NaviPageAnalysis. */}
+        <TouchableOpacity
+          onPress={handleExplainPage}
+          disabled={isAnalyzing}
+          style={s.navBtn}
+          accessibilityRole="button"
+          accessibilityLabel="Expliquer cette page"
+          accessibilityHint="Navi lit cette page et vous explique à quoi elle sert"
+          accessibilityState={{ disabled: isAnalyzing, busy: isAnalyzing }}
+        >
+          {isAnalyzing ? (
+            <ActivityIndicator size="small" color="#7B61FF" />
+          ) : (
+            <Ionicons name="help-circle-outline" size={24} color="#7B61FF" />
+          )}
+        </TouchableOpacity>
       </View>
+
+      {pageSummary && (
+        <View style={s.summarySheet}>
+          <View style={s.summaryHeader}>
+            <Ionicons
+              name={pageSummary.error ? 'alert-circle-outline' : 'sparkles-outline'}
+              size={18}
+              color={pageSummary.error ? '#EF4444' : '#7B61FF'}
+            />
+            <Text style={s.summaryTitle}>
+              {pageSummary.error ? 'Impossible d’expliquer' : 'Cette page'}
+            </Text>
+            <TouchableOpacity
+              onPress={() => setPageSummary(null)}
+              style={s.summaryClose}
+              accessibilityRole="button"
+              accessibilityLabel="Fermer l’explication"
+            >
+              <Ionicons name="close" size={20} color="#71717A" />
+            </TouchableOpacity>
+          </View>
+          <Text style={s.summaryText}>
+            {pageSummary.error || pageSummary.summary || 'Aucune explication disponible.'}
+          </Text>
+        </View>
+      )}
+
+      <NaviAgentOverlay
+        state={agentState}
+        onStop={() => agentRef.current?.stop()}
+        onPause={() => agentRef.current?.pause()}
+        onResume={() => agentRef.current?.resume()}
+        onDismiss={() => {
+          agentRef.current = null;
+          setAgentState(null);
+        }}
+      />
     </View>
   );
 }
@@ -721,5 +911,48 @@ const s = StyleSheet.create({
   },
   errorBtnTextSecondary: {
     color: '#71717A',
+  },
+
+  // Page explanation sheet
+  summarySheet: {
+    position: 'absolute',
+    left: 12,
+    right: 12,
+    bottom: 76,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 16,
+    padding: 16,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: '#E4E4E7',
+    // Floats over an arbitrary third-party page, so it needs enough elevation to
+    // read as part of Navi rather than part of the site.
+    shadowColor: '#000',
+    shadowOpacity: 0.18,
+    shadowRadius: 16,
+    shadowOffset: { width: 0, height: 6 },
+    elevation: 8,
+  },
+  summaryHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 8,
+  },
+  summaryTitle: {
+    flex: 1,
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#18181B',
+  },
+  summaryClose: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  summaryText: {
+    fontSize: 15,
+    lineHeight: 23,
+    color: '#3F3F46',
   },
 });

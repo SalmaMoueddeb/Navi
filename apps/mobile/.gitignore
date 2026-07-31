@@ -31,6 +31,13 @@ yarn-error.*
 *.pem
 
 # local env files
+#
+# `.env` was NOT ignored here, only `.env*.local` — so apps/mobile/.env, which
+# holds SUPABASE_SERVICE_ROLE_KEY and a DATABASE_URL with credentials, is
+# tracked and is in the repository history. Adding it here stops the leak
+# growing; it does not undo it. Those keys need rotating, and the file needs
+# untracking (`git rm --cached apps/mobile/.env`).
+.env
 .env*.local
 
 # typescript

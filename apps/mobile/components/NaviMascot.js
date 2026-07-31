@@ -3,6 +3,14 @@ import { View } from 'react-native';
 import { WebView } from 'react-native-webview';
 import Svg, { Circle, Path, Defs, RadialGradient as SvgRadGrad, Stop } from 'react-native-svg';
 
+import { GRADIENTS } from '@/constants/naviPalette';
+
+// The mascot's three gradient stops come from the palette rather than being
+// written here, so the brand orb and the brand buttons cannot drift apart.
+// `mood` maps onto expression, not colour — the orb is the same orb whether
+// Navi is thinking or pleased.
+const [ORB_1, ORB_2, ORB_3] = GRADIENTS.light.ethereal;
+
 // ── Ethereal Sphere Mascot HTML Template ─────────────
 const ETHEREAL_SPHERE_HTML = (mood, size) => `
 <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
@@ -11,9 +19,9 @@ const ETHEREAL_SPHERE_HTML = (mood, size) => `
 html,body{height:100%;background:transparent;display:flex;align-items:center;justify-content:center;overflow:hidden}
 
 :root {
-  --p1: #CC94E7;
-  --p2: #702DED;
-  --p3: #1877F2;
+  --p1: ${ORB_1};
+  --p2: ${ORB_2};
+  --p3: ${ORB_3};
   --ink: #FFFFFF;
   --blush: rgba(255, 182, 230, 0.7);
 }
@@ -176,14 +184,14 @@ export function NaviMini({ size = 32, style }) {
       <Svg width={size} height={size} viewBox="0 0 100 100">
         <Defs>
           <SvgRadGrad id="etherealMini" cx="30%" cy="30%" r="70%">
-            <Stop offset="0%" stopColor="#CC94E7" />
-            <Stop offset="55%" stopColor="#702DED" />
-            <Stop offset="100%" stopColor="#1877F2" />
+            <Stop offset="0%" stopColor={ORB_1} />
+            <Stop offset="55%" stopColor={ORB_2} />
+            <Stop offset="100%" stopColor={ORB_3} />
           </SvgRadGrad>
         </Defs>
         <Circle cx="50" cy="50" r="46" fill="url(#etherealMini)" />
-        <Circle cx="38" cy="46" r="2.5" fill="#702DED" />
-        <Circle cx="62" cy="46" r="2.5" fill="#702DED" />
+        <Circle cx="38" cy="46" r="2.5" fill={ORB_2} />
+        <Circle cx="62" cy="46" r="2.5" fill={ORB_2} />
       </Svg>
     </View>
   );

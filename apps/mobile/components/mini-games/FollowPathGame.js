@@ -34,7 +34,10 @@ export default function FollowPathGame({ onFinish }) {
   const mountTimeRef = useRef(Date.now());
   const [arenaSize, setArenaSize] = useState(null);
   const [elapsedText, setElapsedText] = useState('0.0s');
-  const [footerValue, setFooterValue] = useState('—');
+  // No live accuracy figure. A visible score turns a measurement into a test
+  // the user tries to pass, which biases the very thing being measured — and
+  // tells someone who is struggling that they are failing. The footer shows
+  // checkpoint progress instead: orientation, not a grade.
   const [phase, setPhase] = useState('intro'); // 'intro' | 'play' | 'results'
   const [result, setResult] = useState(null);
   const [trail, setTrail] = useState('');
@@ -145,7 +148,6 @@ export default function FollowPathGame({ onFinish }) {
           lastPoint.current = v;
           trailPoints.current = [v];
           setHint('Continue sans lever le doigt.');
-          setFooterValue('100%');
           placeRunner(v);
           clearInterval(timerRef.current);
           timerRef.current = setInterval(() => {
@@ -186,13 +188,11 @@ export default function FollowPathGame({ onFinish }) {
             }
           });
 
-          // Repaint the trail/score at ~20Hz; the runner itself is animated natively.
+          // Repaint the trail at ~20Hz; the runner itself is animated natively.
           const now = Date.now();
           if (now - lastPaint.current > 50) {
             lastPaint.current = now;
             setTrail(trailPoints.current.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' '));
-            const avgDev = deviations.current.reduce((a, b) => a + b, 0) / deviations.current.length;
-            setFooterValue(`${Math.max(0, Math.round(100 - avgDev * 2.2))}%`);
           }
 
           if (Math.hypot(v.x - FINISH.x, v.y - FINISH.y) < FINISH_RADIUS) {
@@ -208,7 +208,6 @@ export default function FollowPathGame({ onFinish }) {
           dragging.current = false;
           clearInterval(timerRef.current);
           setHint('Doigt levé trop tôt — reprends depuis le point de départ.');
-          setFooterValue('—');
           placeRunner(START);
           resetRun();
         },
@@ -276,7 +275,7 @@ export default function FollowPathGame({ onFinish }) {
             <Polyline
               points={trail}
               fill="none"
-              stroke={offTrack ? '#e0748c' : COLORS.c2}
+              stroke={offTrack ? COLORS.offTrack : COLORS.c2}
               strokeWidth={3}
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -306,7 +305,7 @@ export default function FollowPathGame({ onFinish }) {
           style={[s.runner, { transform: runnerPos.getTranslateTransform() }, offTrack && s.runnerOff]}
         >
           <LinearGradient
-            colors={offTrack ? ['#f0a0b2', '#d9607a'] : [COLORS.c2, COLORS.c3, COLORS.c4]}
+            colors={offTrack ? [COLORS.offTrackSoft, COLORS.offTrack] : [COLORS.c2, COLORS.c3, COLORS.c4]}
             style={s.runnerFill}
           />
         </Animated.View>
@@ -315,7 +314,10 @@ export default function FollowPathGame({ onFinish }) {
           <Text style={s.hintText}>{hint}</Text>
         </View>
       </View>
-      <Footer scoreLabel={offTrack ? 'Hors ligne' : 'Sur le chemin'} scoreValue={footerValue} />
+      <Footer
+        label={offTrack ? 'Hors ligne' : 'Sur le chemin'}
+        value={`${visited.length}/${checkpoints.length}`}
+      />
     </ScreenBackground>
   );
 }
@@ -327,16 +329,16 @@ const s = StyleSheet.create({
     width: RUNNER_R * 2,
     height: RUNNER_R * 2,
     borderRadius: RUNNER_R,
-    shadowColor: '#5a46a0',
+    shadowColor: COLORS.trackShadow,
     shadowOpacity: 0.35,
     shadowRadius: 8,
     shadowOffset: { width: 0, height: 4 },
     elevation: 5,
   },
-  runnerOff: { shadowColor: '#d9607a', shadowOpacity: 0.55 },
+  runnerOff: { shadowColor: COLORS.offTrack, shadowOpacity: 0.55 },
   runnerFill: { flex: 1, borderRadius: RUNNER_R },
   hintBar: { position: 'absolute', bottom: 10, left: 12, right: 12 },
-  hintText: { textAlign: 'center', fontSize: 11.5, color: COLORS.ink, opacity: 0.6, lineHeight: 16 },
+  hintText: { textAlign: 'center', fontSize: 11.5, color: COLORS.inkMuted, lineHeight: 16 },
   introWrap: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 18, paddingHorizontal: 24 },
-  introText: { textAlign: 'center', fontSize: 13, color: COLORS.ink, opacity: 0.7, lineHeight: 19 },
+  introText: { textAlign: 'center', fontSize: 13, color: COLORS.inkMuted, lineHeight: 19 },
 });

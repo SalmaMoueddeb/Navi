@@ -1,37 +1,56 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, Animated, Easing,
   StatusBar, Platform,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
+
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import NaviMascot from './NaviMascot';
 import naviVoice from './NaviVoice';
 
+/**
+ * The first screen anyone sees — and, since the mini-games now run before
+ * login, the last one shown before we know anything about the user at all. It
+ * therefore has to be readable on the accessible defaults alone.
+ */
 export default function NaviWelcomeScreen({ onGetStarted }) {
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(50)).current;
   const btnAnim = useRef(new Animated.Value(0)).current;
 
-  useEffect(() => {
-    Animated.sequence([
-      Animated.parallel([
-        Animated.timing(fadeAnim, { toValue: 1, duration: 1000, useNativeDriver: true }),
-        Animated.timing(slideAnim, { toValue: 0, duration: 1000, easing: Easing.out(Easing.back(1.2)), useNativeDriver: true }),
-      ]),
-      Animated.timing(btnAnim, { toValue: 1, duration: 600, easing: Easing.out(Easing.ease), useNativeDriver: true }),
-    ]).start();
+  const { tokens } = useNaviTheme();
+  const { colors, gradients, reduceMotion, minTouchTarget } = tokens;
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
 
-    // Navi parle automatiquement
+  useEffect(() => {
+    if (reduceMotion) {
+      // Land on the final state immediately. The content is the point; the
+      // choreography is not, and for someone with vestibular sensitivity it is
+      // actively unpleasant.
+      fadeAnim.setValue(1);
+      slideAnim.setValue(0);
+      btnAnim.setValue(1);
+    } else {
+      Animated.sequence([
+        Animated.parallel([
+          Animated.timing(fadeAnim, { toValue: 1, duration: 1000, useNativeDriver: true }),
+          Animated.timing(slideAnim, { toValue: 0, duration: 1000, easing: Easing.out(Easing.back(1.2)), useNativeDriver: true }),
+        ]),
+        Animated.timing(btnAnim, { toValue: 1, duration: 600, easing: Easing.out(Easing.ease), useNativeDriver: true }),
+      ]).start();
+    }
+
     const timer = setTimeout(() => {
       naviVoice.welcomeGreeting();
-    }, 1200);
+    }, reduceMotion ? 300 : 1200);
 
     return () => {
       clearTimeout(timer);
       naviVoice.stop();
     };
-  }, []);
+  }, [reduceMotion, fadeAnim, slideAnim, btnAnim]);
 
   const handleGetStarted = () => {
     naviVoice.stop();
@@ -39,18 +58,23 @@ export default function NaviWelcomeScreen({ onGetStarted }) {
   };
 
   return (
-    <LinearGradient colors={['#F5F3FF', '#EDE9FE', '#FAE8FF']} style={s.container}>
-      <StatusBar barStyle="dark-content" />
+    <LinearGradient colors={s.screenGradient} style={s.container}>
+      <StatusBar barStyle={tokens.scheme === 'dark' ? 'light-content' : 'dark-content'} />
 
-      {/* Bouton son */}
       <TouchableOpacity
         style={s.soundBtn}
         onPress={() => {
           const enabled = naviVoice.toggle();
-          if (enabled) naviVoice.speak("Le son est activé !");
+          if (enabled) naviVoice.speak('Le son est activé !');
         }}
+        accessibilityRole="button"
+        accessibilityLabel={naviVoice.isEnabled ? 'Couper le son' : 'Activer le son'}
       >
-        <Ionicons name={naviVoice.isEnabled ? 'volume-high-outline' : 'volume-mute-outline'} size={22} color="#1877F2" />
+        <Ionicons
+          name={naviVoice.isEnabled ? 'volume-high-outline' : 'volume-mute-outline'}
+          size={22}
+          color={colors.primary}
+        />
       </TouchableOpacity>
 
       <View style={s.deco1} />
@@ -60,7 +84,7 @@ export default function NaviWelcomeScreen({ onGetStarted }) {
       <Animated.View style={[s.content, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
         <NaviMascot size={180} mood="excited" style={{}} />
 
-        <Text style={s.title}>Salut, moi c'est Navi !</Text>
+        <Text style={s.title}>Salut, moi c&apos;est Navi !</Text>
         <Text style={s.subtitle}>
           Je suis ton assistant personnel.{'\n'}
           Je rends le web accessible et adapté{'\n'}
@@ -70,10 +94,10 @@ export default function NaviWelcomeScreen({ onGetStarted }) {
         <View style={s.features}>
           {[
             { emoji: '🔍', text: 'Adapte les sites web' },
-            { emoji: '🎨', text: 'Personnalise l\'affichage' },
+            { emoji: '🎨', text: "Personnalise l'affichage" },
             { emoji: '🗣️', text: 'Guidage vocal' },
-          ].map((f, i) => (
-            <View key={i} style={s.featureRow}>
+          ].map((f) => (
+            <View key={f.text} style={s.featureRow}>
               <Text style={s.featureEmoji}>{f.emoji}</Text>
               <Text style={s.featureText}>{f.text}</Text>
             </View>
@@ -82,14 +106,19 @@ export default function NaviWelcomeScreen({ onGetStarted }) {
       </Animated.View>
 
       <Animated.View style={[s.bottomSection, { opacity: btnAnim }]}>
-        <TouchableOpacity onPress={handleGetStarted} activeOpacity={0.85}>
+        <TouchableOpacity
+          onPress={handleGetStarted}
+          activeOpacity={0.85}
+          accessibilityRole="button"
+          accessibilityLabel="Commencer"
+        >
           <LinearGradient
-            colors={['#CC94E7', '#702DED', '#1877F2']}
+            colors={gradients.ethereal}
             start={{ x: 0, y: 0 }}
             end={{ x: 1, y: 0 }}
-            style={s.btn}
+            style={[s.btn, { minHeight: minTouchTarget }]}
           >
-            <Text style={s.btnText}>C'est parti !</Text>
+            <Text style={s.btnText}>C&apos;est parti !</Text>
           </LinearGradient>
         </TouchableOpacity>
         <Text style={s.terms}>En continuant, tu acceptes nos conditions</Text>
@@ -98,26 +127,43 @@ export default function NaviWelcomeScreen({ onGetStarted }) {
   );
 }
 
-const s = StyleSheet.create({
-  container: { flex: 1 },
-  content: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 32 },
-  soundBtn: {
-    position: 'absolute', top: Platform.OS === 'ios' ? 58 : 38, right: 20, zIndex: 10,
-    width: 40, height: 40, borderRadius: 20, backgroundColor: '#fff',
-    justifyContent: 'center', alignItems: 'center',
-    shadowColor: '#000', shadowOpacity: 0.08, shadowRadius: 8, elevation: 3,
-  },
-  deco1: { position: 'absolute', top: -40, right: -40, width: 160, height: 160, borderRadius: 80, backgroundColor: '#DDD6FE', opacity: 0.3 },
-  deco2: { position: 'absolute', bottom: 100, left: -60, width: 200, height: 200, borderRadius: 100, backgroundColor: '#F5D0FE', opacity: 0.2 },
-  deco3: { position: 'absolute', top: 120, left: -30, width: 80, height: 80, borderRadius: 40, backgroundColor: '#b5d9fdff', opacity: 0.15 },
-  title: { fontSize: 28, fontWeight: '700', color: '#1E1B4B', marginTop: 16, textAlign: 'center' },
-  subtitle: { fontSize: 16, color: '#6B7280', textAlign: 'center', lineHeight: 24, marginTop: 10 },
-  features: { marginTop: 32, gap: 14 },
-  featureRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  featureEmoji: { fontSize: 20 },
-  featureText: { fontSize: 15, color: '#4B5563', fontWeight: '500' },
-  bottomSection: { paddingHorizontal: 32, paddingBottom: Platform.OS === 'ios' ? 50 : 30 },
-  btn: { paddingVertical: 16, borderRadius: 16, alignItems: 'center' },
-  btnText: { color: '#fff', fontSize: 17, fontWeight: '600' },
-  terms: { fontSize: 12, color: '#A1A1AA', textAlign: 'center', marginTop: 12 },
-});
+function makeStyles(t) {
+  const { colors: c, font, scheme } = t;
+
+  return {
+    // The soft wash behind the welcome. In dark it collapses towards the base
+    // surface rather than inverting to a bright one.
+    screenGradient:
+      scheme === 'dark'
+        ? [c.background, c.surface, c.surfaceAlt]
+        : [c.background, c.surfaceAlt, c.surface],
+
+    ...StyleSheet.create({
+      container: { flex: 1 },
+      content: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 32 },
+      soundBtn: {
+        position: 'absolute', top: Platform.OS === 'ios' ? 58 : 38, right: 20, zIndex: 10,
+        width: Math.max(44, t.minTouchTarget), height: Math.max(44, t.minTouchTarget),
+        borderRadius: Math.max(44, t.minTouchTarget) / 2,
+        backgroundColor: c.surface,
+        justifyContent: 'center', alignItems: 'center',
+        borderWidth: 1, borderColor: c.cardBorder,
+      },
+      // Decorative only — never the sole carrier of anything, so they stay at
+      // low opacity and are hidden from assistive technology by having no text.
+      deco1: { position: 'absolute', top: -40, right: -40, width: 160, height: 160, borderRadius: 80, backgroundColor: c.glowPurple },
+      deco2: { position: 'absolute', bottom: 100, left: -60, width: 200, height: 200, borderRadius: 100, backgroundColor: c.glowPink },
+      deco3: { position: 'absolute', top: 120, left: -30, width: 80, height: 80, borderRadius: 40, backgroundColor: c.glowBlue },
+      title: { fontSize: font(28), fontWeight: '700', color: c.textPrimary, marginTop: 16, textAlign: 'center' },
+      subtitle: { fontSize: font(16), color: c.textSecondary, textAlign: 'center', lineHeight: font(24), marginTop: 10 },
+      features: { marginTop: 32, gap: 14 },
+      featureRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+      featureEmoji: { fontSize: font(20) },
+      featureText: { fontSize: font(15), color: c.textSecondary, fontWeight: '500' },
+      bottomSection: { paddingHorizontal: 32, paddingBottom: Platform.OS === 'ios' ? 50 : 30 },
+      btn: { paddingVertical: 16, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
+      btnText: { color: '#fff', fontSize: font(17), fontWeight: '600' },
+      terms: { fontSize: font(12), color: c.textMuted, textAlign: 'center', marginTop: 12 },
+    }),
+  };
+}

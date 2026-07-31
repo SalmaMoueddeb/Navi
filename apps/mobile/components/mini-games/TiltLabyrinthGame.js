@@ -387,16 +387,14 @@ export default function TiltLabyrinthGame({ onFinish }) {
     return (
       <ScreenBackground>
         <TopBar label="Labyrinthe à bascule" timerText="0:00" />
+        {/* "Sur le chemin 45 %", "Dérive de performance", a tremor frequency in
+            Hz — a report card, and in the tremor's case something closer to a
+            diagnosis than either a score or a thing the user asked for. The
+            note stays because it says what Navi will DO. Mode d'entrée stays
+            because it is a fact about how they chose to play, not a judgement
+            of how well. Everything measured still reaches `capabilities`. */}
         <ResultsPanel note={note}>
-          <MetricRow label="Sur le chemin" value={`${pct}%`} />
           <MetricRow label="Mode d’entrée" value={inputMode === 'tilt' ? 'Inclinaison' : 'Tactile'} />
-          {steadiness ? (
-            <MetricRow
-              label="Stabilité de la main"
-              value={steadiness.tremorDetected ? `${steadiness.tremorFrequencyHz} Hz` : 'Stable'}
-            />
-          ) : null}
-          <MetricRow label="Dérive de performance" value={finalMetrics.performanceDriftOverTime.toFixed(2)} />
           <PrimaryButton onPress={handleContinue}>Continuer</PrimaryButton>
         </ResultsPanel>
       </ScreenBackground>
@@ -509,8 +507,8 @@ export default function TiltLabyrinthGame({ onFinish }) {
       </View>
 
       <Footer
-        scoreLabel={stage === 'play' ? (inputMode === 'tilt' ? 'Inclinaison' : 'Tactile') : 'État'}
-        scoreValue={stage === 'play' ? (offPath ? 'Hors piste' : 'Sur piste') : '--'}
+        label={stage === 'play' ? (inputMode === 'tilt' ? 'Inclinaison' : 'Tactile') : 'État'}
+        value={stage === 'play' ? (offPath ? 'Hors piste' : 'Sur piste') : '--'}
       />
     </ScreenBackground>
   );
@@ -522,7 +520,7 @@ const s = StyleSheet.create({
   star: { position: 'absolute', backgroundColor: '#fff' },
   ball: { position: 'absolute', left: 0 },
   ballOn: { backgroundColor: COLORS.c3, shadowColor: COLORS.c2, shadowOpacity: 0.9, shadowRadius: 10, shadowOffset: { width: 0, height: 0 }, elevation: 6 },
-  ballOff: { backgroundColor: '#e6483c', shadowColor: '#e6483c', shadowOpacity: 0.95, shadowRadius: 12, shadowOffset: { width: 0, height: 0 }, elevation: 8 },
+  ballOff: { backgroundColor: COLORS.offTrack, shadowColor: COLORS.offTrack, shadowOpacity: 0.95, shadowRadius: 12, shadowOffset: { width: 0, height: 0 }, elevation: 8 },
   recentre: {
     position: 'absolute',
     top: 10,

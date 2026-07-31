@@ -1,5 +1,10 @@
 /**
- * NAVI — WebView & Injection (Tâche 2)
+ * NAVI — WebView & Injection (Tâche 2) — UNUSED / SUPERSEDED
+ *
+ * The live Navigator tab is `BrowserScreen.js`. It owns the WebView, the
+ * Agent 8 loop, page analysis and user-state messaging. This component is kept
+ * only as a reference for the adaptive-instruction injector; nothing in the
+ * app imports it. Prefer editing BrowserScreen.
  *
  * Navigateur in-app qui :
  *  • Charge le site cible
@@ -8,12 +13,17 @@
  *  • Communique via postMessage bridge
  */
 
-import React, { useRef, useState, useCallback, useImperativeHandle, forwardRef } from 'react';
+import React, { useRef, useState, useCallback, useImperativeHandle, forwardRef, useMemo } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
 
-import { ADAPTIVE_INJECTED_SCRIPT } from '@/components/webview/naviInjectedScripts';
+import { ADAPTIVE_INJECTED_SCRIPT, colorSchemeScript } from '@/components/webview/naviInjectedScripts';
+// The adaptation toast is always dark: it floats over an arbitrary third-party
+// page, so it needs a surface that reads as "this is Navi, not the site" in
+// both schemes rather than one that blends into whichever page is loaded.
+import { DARK } from '@/constants/naviPalette';
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 
 // ── Générateur JS pour les adaptations ─────
 
@@ -65,7 +75,7 @@ function buildAdaptationScript(instructions) {
           document.querySelectorAll('.navi-highlight').forEach(function(el){el.classList.remove('navi-highlight');});
           var toast=document.createElement('div');
           toast.textContent='✓ ${count} adaptation${count>1?'s':''} appliquée${count>1?'s':''}';
-          toast.style.cssText='position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#1A1A1A;color:#fff;padding:10px 20px;border-radius:20px;font-size:13px;z-index:99999;opacity:0;transition:opacity 0.3s';
+          toast.style.cssText='position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:${DARK.surface};color:${DARK.textPrimary};padding:10px 20px;border-radius:20px;font-size:13px;z-index:99999;opacity:0;transition:opacity 0.3s';
           document.body.appendChild(toast);
           setTimeout(function(){toast.style.opacity='1';},50);
           setTimeout(function(){toast.style.opacity='0';setTimeout(function(){toast.remove();},300);},2500);
@@ -90,6 +100,9 @@ const NaviWebView = forwardRef(({
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
   const [canGoBack, setCanGoBack] = useState(false);
   const [canGoForward, setCanGoForward] = useState(false);
+  const { tokens } = useNaviTheme();
+  const { colors } = tokens;
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
 
   // ── Méthodes publiques ───────────────────
 
@@ -154,7 +167,7 @@ const NaviWebView = forwardRef(({
     <View style={s.container}>
       {isLoading && (
         <View style={s.loadingBar}>
-          <ActivityIndicator size="small" color="#3B82F6" />
+          <ActivityIndicator size="small" color={colors.primary} />
         </View>
       )}
 
@@ -168,7 +181,10 @@ const NaviWebView = forwardRef(({
         onNavigationStateChange={onNavigationStateChange}
         onLoadStart={() => setIsLoading(true)}
         onLoadEnd={onLoadEnd}
-        injectedJavaScript={ADAPTIVE_INJECTED_SCRIPT}
+        injectedJavaScript={colorSchemeScript(tokens.scheme) + ADAPTIVE_INJECTED_SCRIPT}
+        // Tells sites that honour prefers-color-scheme to serve their own dark
+        // theme, so the browser inside a dark app is not a white rectangle.
+        forceDarkOn={tokens.scheme === 'dark'}
         userAgent="NaviAssistant/1.0"
       />
 
@@ -177,20 +193,33 @@ const NaviWebView = forwardRef(({
           <TouchableOpacity
             onPress={() => webViewRef.current?.goBack()}
             disabled={!canGoBack}
+            style={s.navBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Page précédente"
+            accessibilityState={{ disabled: !canGoBack }}
           >
-            <Ionicons name="chevron-back" size={22} color={canGoBack ? "#1877F2" : '#D1D5DB'} />
+            <Ionicons name="chevron-back" size={22} color={canGoBack ? colors.primary : colors.textMuted} />
           </TouchableOpacity>
           <TouchableOpacity
             onPress={() => webViewRef.current?.goForward()}
             disabled={!canGoForward}
+            style={s.navBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Page suivante"
+            accessibilityState={{ disabled: !canGoForward }}
           >
-            <Ionicons name="chevron-forward" size={22} color={canGoForward ? "#1877F2" : '#D1D5DB'} />
+            <Ionicons name="chevron-forward" size={22} color={canGoForward ? colors.primary : colors.textMuted} />
           </TouchableOpacity>
           <View style={s.urlBar}>
             <Text style={s.urlText} numberOfLines={1}>{shortenUrl(currentUrl)}</Text>
           </View>
-          <TouchableOpacity onPress={() => webViewRef.current?.reload()}>
-            <Ionicons name="refresh" size={20} color="#1877F2" />
+          <TouchableOpacity
+            onPress={() => webViewRef.current?.reload()}
+            style={s.navBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Recharger la page"
+          >
+            <Ionicons name="refresh" size={20} color={colors.primary} />
           </TouchableOpacity>
         </View>
       )}
@@ -203,16 +232,26 @@ export default NaviWebView;
 
 // ── Styles ─────────────────────────────────
 
-const s = StyleSheet.create({
-  container: { flex: 1 },
-  webview: { flex: 1 },
-  loadingBar: { height: 3, backgroundColor: '#E5E7EB', justifyContent: 'center' },
-  navBar: {
-    flexDirection: 'row', alignItems: 'center', gap: 8,
-    paddingHorizontal: 12, paddingVertical: 8,
-    backgroundColor: '#fff',
-    borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#E5E7EB',
-  },
-  urlBar: { flex: 1, backgroundColor: '#F3F4F6', borderRadius: 8, paddingHorizontal: 12, paddingVertical: 8 },
-  urlText: { fontSize: 12, color: '#6B7280' },
-});
+function makeStyles(t) {
+  const { colors: c, font, minTouchTarget } = t;
+  return StyleSheet.create({
+    container: { flex: 1 },
+    webview: { flex: 1 },
+    loadingBar: { height: 3, backgroundColor: c.surfaceAlt, justifyContent: 'center' },
+    navBar: {
+      flexDirection: 'row', alignItems: 'center', gap: 8,
+      paddingHorizontal: 12, paddingVertical: 8,
+      backgroundColor: c.surface,
+      borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.cardBorder,
+    },
+    navBtn: {
+      minWidth: minTouchTarget, minHeight: minTouchTarget,
+      alignItems: 'center', justifyContent: 'center',
+    },
+    urlBar: {
+      flex: 1, backgroundColor: c.surfaceAlt, borderRadius: 8,
+      paddingHorizontal: 12, minHeight: minTouchTarget * 0.7, justifyContent: 'center',
+    },
+    urlText: { fontSize: font(12), color: c.textSecondary },
+  });
+}

@@ -1,7 +1,8 @@
+import { Ionicons } from '@expo/vector-icons';
 import { useRef, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { computeReadingChallengeMetrics } from './calculations/readingChallengeCalculations';
-import { Footer, IntroArt, MetricRow, PrimaryButton, ResultsPanel, ScreenBackground, TopBar } from './GameChrome';
+import { Footer, IntroArt, PrimaryButton, ResultsPanel, ScreenBackground, TopBar } from './GameChrome';
 import { COLORS } from './theme';
 
 const ROUNDS = [
@@ -102,10 +103,13 @@ export default function ReadingChallengeGame({ onFinish }) {
     return (
       <ScreenBackground>
         <TopBar label="Défi de lecture" timerText="Terminé" />
+        {/* The readouts that were here — précision 33 %, temps de lecture,
+            hésitation — were a report card. They graded the user on the thing
+            we were trying to measure, which both biases the measurement and
+            tells a struggling reader they read badly. The note stays, because
+            it says what Navi will DO; the numbers go. Everything measured is
+            still recorded in full and still reaches `capabilities`. */}
         <ResultsPanel note={note}>
-          <MetricRow label="Temps de lecture moyen" value={`${finalMetrics.avgReadTime.toFixed(1)}s`} />
-          <MetricRow label="Précision" value={`${Math.round(finalMetrics.accuracy * 100)}%`} />
-          <MetricRow label="Hésitation moyenne" value={`${finalMetrics.avgHesitation.toFixed(1)}s`} />
           <PrimaryButton onPress={handleContinue}>Continuer</PrimaryButton>
         </ResultsPanel>
       </ScreenBackground>
@@ -141,13 +145,33 @@ export default function ReadingChallengeGame({ onFinish }) {
                 const isSelected = selected === i;
                 const isCorrectOpt = i === round.correct;
                 const showState = selected !== null && (isSelected || isCorrectOpt);
+                const isWrongPick = showState && isSelected && !isCorrectOpt;
                 return (
                   <Pressable
                     key={i}
                     onPress={() => selectOption(i)}
-                    style={[s.option, showState && isCorrectOpt && s.optionCorrect, showState && isSelected && !isCorrectOpt && s.optionWrong]}
+                    style={[s.option, showState && isCorrectOpt && s.optionCorrect, isWrongPick && s.optionWrong]}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: isSelected }}
+                    accessibilityLabel={
+                      showState
+                        ? `${opt} — ${isCorrectOpt ? 'bonne réponse' : 'réponse incorrecte'}`
+                        : opt
+                    }
                   >
-                    <Text style={s.optionText}>{opt}</Text>
+                    <View style={s.optionRow}>
+                      {/* A green panel and a pink panel are the same panel to a
+                          deuteranopic player. The icon is what actually carries
+                          right-vs-wrong; the tint is the redundant channel. */}
+                      {showState && (
+                        <Ionicons
+                          name={isCorrectOpt ? 'checkmark-circle' : 'close-circle'}
+                          size={18}
+                          color={isCorrectOpt ? COLORS.correctBorder : COLORS.wrongBorder}
+                        />
+                      )}
+                      <Text style={s.optionText}>{opt}</Text>
+                    </View>
                   </Pressable>
                 );
               })}
@@ -155,21 +179,22 @@ export default function ReadingChallengeGame({ onFinish }) {
           </>
         )}
       </View>
-      <Footer scoreLabel="Manches" scoreValue={`${roundIndex + 1}/${ROUNDS.length}`} />
+      <Footer label="Manches" value={`${roundIndex + 1}/${ROUNDS.length}`} />
     </ScreenBackground>
   );
 }
 
 const s = StyleSheet.create({
   arena: { flex: 1, marginHorizontal: 20, borderRadius: 22, backgroundColor: 'rgba(255,255,255,0.3)', padding: 22, justifyContent: 'center', gap: 16 },
-  roundPill: { position: 'absolute', top: 12, left: 16, fontSize: 11, fontWeight: '700', color: COLORS.ink, opacity: 0.55, textTransform: 'uppercase' },
-  prompt: { fontSize: 13, color: COLORS.ink, opacity: 0.6, textAlign: 'center' },
+  roundPill: { position: 'absolute', top: 12, left: 16, fontSize: 11, fontWeight: '700', color: COLORS.inkMuted, textTransform: 'uppercase' },
+  prompt: { fontSize: 13, color: COLORS.inkMuted, textAlign: 'center' },
   sentence: { fontSize: 19, lineHeight: 28, color: COLORS.ink, fontWeight: '600', textAlign: 'center' },
   question: { fontSize: 15, fontWeight: '600', color: COLORS.ink, textAlign: 'center' },
   options: { gap: 10 },
   option: { borderWidth: 1.5, borderColor: 'rgba(139,156,240,0.35)', backgroundColor: 'rgba(255,255,255,0.6)', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 12 },
-  optionCorrect: { backgroundColor: '#cdeed9', borderColor: '#7fc79c' },
-  optionWrong: { backgroundColor: '#f6cdd6', borderColor: '#e08fa3' },
+  optionRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  optionCorrect: { backgroundColor: COLORS.correctFill, borderColor: COLORS.correctBorder, borderWidth: 2 },
+  optionWrong: { backgroundColor: COLORS.wrongFill, borderColor: COLORS.wrongBorder, borderWidth: 2 },
   optionText: { fontSize: 14, color: COLORS.ink, fontWeight: '600' },
   welcomeWrap: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 18, paddingHorizontal: 24 },
 });

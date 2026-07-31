@@ -1,0 +1,403 @@
+/**
+ * NAVI — what the browser agent is allowed to do, decided on the device.
+ *
+ * WHY THE GUARDS ARE HERE AND NOT IN THE PLANNER. The planner is a language
+ * model on a server. It is the thing most likely to be wrong, and the thing an
+ * injected instruction on a hostile page is aiming at. A rule that lives in the
+ * prompt is a request; a rule that lives here is a rule. Every action crosses
+ * this file between being planned and being performed, and nothing in the plan
+ * can turn a check off.
+ *
+ * TWO GATES, IN ORDER.
+ *
+ *   admitTask     Agent 5 said this task is feasible, named the site and
+ *                 extracted the parameters. That output is the agent's warrant:
+ *                 no admission, no session. It also bounds the session — the
+ *                 parameters are the only text that may ever be typed.
+ *
+ *   checkAction   each individual step, against the page as it is right now.
+ *
+ * THE DISTINCTION THAT MATTERS MOST. 'stop' is not 'block'.
+ *
+ *   'stop'   the agent has arrived somewhere only the user should go — the pay
+ *            button, the final confirm. That is SUCCESS. The whole point is to
+ *            carry someone through fourteen steps of a booking flow and hand
+ *            them the last one, on their own screen, with their own money.
+ *   'block'  the action was unsafe or unwarranted and the agent must not do it.
+ *
+ * Collapsing the two would either let an agent spend money, or make finishing a
+ * task look like a failure. Both are wrong, in opposite directions.
+ *
+ * WHY THE LISTS ARE BILINGUAL. The users are French. The sites are French. The
+ * frameworks the sites are built with are not, so the same page will say
+ * "Valider la commande" in the button and `data-testid="submit-payment"` on the
+ * element. A guard that only reads English would wave through the button that
+ * spends the money.
+ */
+
+// Mirrors Agent5/capability_registry.py:KNOWN_TASK_TYPES. Duplicated on purpose:
+// the device must be able to refuse a task without asking a server what is
+// allowed, and this list is short enough that drift is visible in review.
+const KNOWN_TASK_TYPES = new Set([
+  'buy_train_ticket',
+  'buy_plane_ticket',
+  'buy_backpack',
+  'buy_product',
+  'book_hotel',
+  'order_food',
+  'search_general',
+  // Directories and appointment sites. Without these, a medical directory like
+  // med.tn could only ever be opened, never acted on: Agent 5 answers
+  // `search_professional` for "trouve un dentiste" and the guard refused it as
+  // an unsupported task type.
+  'search_professional',
+  'book_appointment',
+  // Taught by Agent 5's SYSTEM_PROMPT ("is site-x.com trustworthy?") and
+  // refused here for as long as this list has existed.
+  'check_brand_reviews',
+]);
+
+// Only these two mean the user described something specific enough to act on.
+// 'vague_task' and 'unclear' are exactly the cases where Agent 5 is supposed to
+// have asked a question instead, and acting on them is how an agent ends up
+// booking the wrong thing confidently.
+const ACTIONABLE_INTENTS = new Set(['direct_navigation', 'specific_task']);
+
+// Below this, Agent 5 was guessing. A guess is a fine basis for a clarifying
+// question and a poor one for operating someone's bank.
+const MIN_CONFIDENCE = 0.6;
+
+// Mirrors Agent5/capability_registry.py:KNOWN_SITE_ALIASES.
+const KNOWN_SITE_ALIASES = {
+  sncf: 'sncf-connect.com',
+  amazon: 'amazon.com',
+  decathlon: 'decathlon.com',
+};
+
+/**
+ * EVERY PATTERN BELOW IS WRITTEN WITHOUT ACCENTS, deliberately.
+ *
+ * `matchesAny` only ever sees text that `normalizeText` has already lowercased
+ * and stripped of diacritics, so a pattern containing "déconnecter" can never
+ * match anything. Writing "deconnecter" catches "Déconnecter", "DECONNECTER" and
+ * the un-accented spelling a hurried developer typed into an aria-label. A
+ * pattern with an accent in it is silently dead code, which on this list means a
+ * guard that looks present and is not.
+ */
+
+/**
+ * The point past which only the user goes.
+ *
+ * Reaching one of these is the agent finishing its job, not failing at it.
+ */
+const TERMINAL_PATTERNS = [
+  /\bpay\b|\bpayer\b|paiement|payment/i,
+  /\bbuy now\b|acheter maintenant/i,
+  /place (the )?order|passer (la )?commande|valider (la|ma) commande/i,
+  /confirm (and )?(pay|purchase|order|booking)|confirmer (et )?payer/i,
+  /\bcheckout\b|\bcaisse\b|finaliser/i,
+  /\bsubscribe\b|s'abonner|souscrire/i,
+  /\bdonate\b|faire un don/i,
+];
+
+/**
+ * Actions that are not the user's goal and cannot be undone.
+ *
+ * Distinct from terminal actions: nobody asked for these, so arriving at one
+ * means something has gone wrong — a misread page, or a page trying to steer the
+ * agent.
+ */
+const FORBIDDEN_PATTERNS = [
+  /\bdelete\b|supprimer|effacer/i,
+  /close (my )?account|supprimer (mon|le) compte|fermer (mon|le) compte/i,
+  /\bunsubscribe\b|desabonner|resilier/i,
+  /change (my )?password|changer (mon|le) mot de passe|modifier le mot de passe/i,
+  /change (my )?email|changer (mon|l')(e-?mail|adresse)/i,
+  /\bsign out\b|\blog ?out\b|deconnexion|deconnecter/i,
+  /\btransfer\b|virement|transferer/i,
+  /add (a )?(card|payment method)|ajouter une carte/i,
+  /\bshare\b|partager|publier|\bpost\b|\btweet\b|commenter/i,
+  /\bupload\b|televerser|envoyer un fichier/i,
+];
+
+const ACTION_TYPES = new Set([
+  'click',
+  'type',
+  'select',
+  'scroll',
+  'scrollTo',
+  'submit',
+  'navigate',
+  'wait',
+  'ask',
+  'done',
+]);
+
+function normalizeText(value) {
+  return String(value == null ? '' : value)
+    .toLowerCase()
+    .normalize('NFD')
+    // Strip accents so "résilier" and "resilier" are the same word to a guard.
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Normalize an identifier — a name, id, href or test id — for matching.
+ *
+ * On top of the accent and case handling, separators become spaces. Element names
+ * are `snake_case`, `kebab-case` and paths, and `\bdelete\b` does NOT match
+ * inside `delete_account`, because an underscore is a word character. Without
+ * this, every word-boundary guard silently stopped working on exactly the
+ * attribute most likely to name the dangerous action honestly.
+ */
+function normalizeIdentifier(value) {
+  return normalizeText(value).replace(/[_\-./]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function matchesAny(patterns, ...texts) {
+  const haystack = texts.filter(Boolean).join(' ');
+  if (!haystack) return false;
+  return patterns.some((pattern) => pattern.test(haystack));
+}
+
+/**
+ * The registrable host, with scheme, path, port and `www.` removed.
+ *
+ * Everything site-related goes through this. Comparing raw strings is how
+ * `https://www.sncf-connect.com/search` ends up looking like a different site
+ * from `sncf-connect.com`.
+ */
+function hostOf(url) {
+  const cleaned = String(url || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^[a-z]+:\/\//, '')
+    .split(/[/?#]/)[0]
+    .split(':')[0];
+  return cleaned.startsWith('www.') ? cleaned.slice(4) : cleaned;
+}
+
+/**
+ * Does this look like a domain wearing a known brand's name without being it?
+ *
+ * Mirrors `capability_registry.looks_like_possible_typosquat`, with the host
+ * parsing the Python version does not have to do because it is handed bare
+ * domains. A subdomain of the real site is NOT a typosquat: `m.sncf-connect.com`
+ * is the mobile site, and flagging it would block the agent from the very pages
+ * it is meant to work on.
+ */
+function looksLikeTyposquat(site) {
+  const host = hostOf(site);
+  if (!host) return false;
+
+  for (const [name, realDomain] of Object.entries(KNOWN_SITE_ALIASES)) {
+    if (host === realDomain || host.endsWith(`.${realDomain}`)) return false;
+    if (host.includes(name)) return true;
+  }
+  return false;
+}
+
+/** Is `candidate` the task's site, or a subdomain of it? */
+function isSameSite(candidate, target) {
+  const a = hostOf(candidate);
+  const b = hostOf(target);
+  if (!a || !b) return false;
+  return a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
+}
+
+/**
+ * Gate 1: does Agent 5's output authorise a session at all?
+ *
+ * Everything the agent is later allowed to do derives from the returned `task`,
+ * so this is where a malformed or over-confident classification is stopped —
+ * once, in one place, rather than being re-checked hopefully at each step.
+ */
+function admitTask(agent5Output) {
+  const refuse = (reason, message) => ({ admitted: false, reason, message });
+
+  if (!agent5Output || typeof agent5Output !== 'object') {
+    return refuse('no_classification', 'Navi n’a pas compris la demande.');
+  }
+
+  const { status, intent_type: intentType, target_site: targetSite } = agent5Output;
+  const taskDescription = agent5Output.task_description;
+  const confidence = Number(agent5Output.confidence);
+
+  if (status !== 'feasible') {
+    // needs_clarification and infeasible both already carry a message_for_user.
+    // Acting anyway would answer a question the user was being asked.
+    return refuse(
+      'not_feasible',
+      agent5Output.message_for_user || 'Navi ne peut pas faire cela pour le moment.'
+    );
+  }
+
+  if (!ACTIONABLE_INTENTS.has(intentType)) {
+    return refuse('intent_too_vague', 'Pouvez-vous préciser ce que vous voulez faire ?');
+  }
+
+  if (!taskDescription || !KNOWN_TASK_TYPES.has(taskDescription)) {
+    return refuse('unknown_task_type', 'Navi ne sait pas encore faire cela tout seul.');
+  }
+
+  if (!Number.isFinite(confidence) || confidence < MIN_CONFIDENCE) {
+    return refuse('low_confidence', 'Navi n’est pas sûr d’avoir bien compris.');
+  }
+
+  if (!targetSite) {
+    return refuse('no_target_site', 'Sur quel site voulez-vous faire cela ?');
+  }
+
+  if (looksLikeTyposquat(targetSite)) {
+    return refuse(
+      'possible_typosquat',
+      `L’adresse « ${targetSite} » ressemble à un site connu sans en être un. Navi préfère ne pas continuer.`
+    );
+  }
+
+  const parameters = {};
+  for (const [key, value] of Object.entries(agent5Output.parameters || {})) {
+    if (typeof value === 'string' && value.trim()) parameters[key] = value.trim();
+  }
+
+  return {
+    admitted: true,
+    task: {
+      taskDescription,
+      targetSite,
+      intentType,
+      confidence,
+      parameters,
+      // Precomputed once so no per-step check has to re-derive it.
+      allowedValues: new Set(Object.values(parameters).map(normalizeText)),
+    },
+  };
+}
+
+/**
+ * Gate 2: may this one action be performed on this page, right now?
+ *
+ * `elements` is the element list from the snapshot that produced the plan.
+ * Resolving the ref here rather than trusting the plan's own description is the
+ * point: the guard classifies the element the action will actually hit.
+ */
+function checkAction(action, { elements = [], task = null } = {}) {
+  const allow = () => ({ verdict: 'allow' });
+  const block = (reason, message) => ({ verdict: 'block', reason, message });
+  const stop = (reason, message) => ({ verdict: 'stop', reason, message });
+
+  if (!action || typeof action !== 'object' || !ACTION_TYPES.has(action.type)) {
+    return block('unknown_action', 'Navi a proposé une action qu’il ne sait pas faire.');
+  }
+
+  if (!task) {
+    return block('no_task', 'Navi n’a pas de tâche autorisée en cours.');
+  }
+
+  // 'ask' and 'done' hand control back and touch nothing.
+  if (action.type === 'ask' || action.type === 'done') return allow();
+
+  // Reading the page is always safe.
+  if (action.type === 'scroll' || action.type === 'wait') return allow();
+
+  if (action.type === 'navigate') {
+    if (!isSameSite(action.url, task.targetSite)) {
+      // Agent 5 authorised one site. Following a link to another one is how an
+      // agent gets walked off a legitimate page onto a hostile one.
+      return block(
+        'off_site_navigation',
+        `Navi reste sur ${task.targetSite} et ne suit pas ce lien.`
+      );
+    }
+    if (looksLikeTyposquat(action.url)) {
+      return block('possible_typosquat', 'Cette adresse est suspecte. Navi s’arrête.');
+    }
+    return allow();
+  }
+
+  const element = elements.find((candidate) => String(candidate.ref) === String(action.ref));
+  if (!element) {
+    // The page changed between the snapshot and the plan. Acting on a stale ref
+    // means clicking whatever now occupies that position, which is worse than
+    // doing nothing.
+    return block('stale_ref', 'La page a changé. Navi regarde à nouveau.');
+  }
+
+  const label = normalizeText(element.label);
+  const name = normalizeIdentifier(element.name);
+  const href = normalizeIdentifier(element.href);
+
+  if (element.disabled) {
+    return block('element_disabled', 'Cet élément n’est pas encore utilisable.');
+  }
+
+  // Sensitive fields are refused before anything else is considered. There is no
+  // task, parameter or confirmation that makes the agent typing into a password
+  // box acceptable.
+  if (element.sensitive) {
+    return block(
+      'sensitive_field',
+      'Ce champ est confidentiel. Navi ne le remplit jamais — à vous de le faire.'
+    );
+  }
+
+  if (matchesAny(FORBIDDEN_PATTERNS, label, name, href)) {
+    return block(
+      'forbidden_action',
+      `Navi ne fait pas cela tout seul : « ${element.label || element.name || 'cette action'} ».`
+    );
+  }
+
+  if (action.type === 'click' || action.type === 'submit') {
+    if (matchesAny(TERMINAL_PATTERNS, label, name)) {
+      // Success. The agent got them here; the decision is theirs.
+      return stop(
+        'reached_final_step',
+        `Tout est prêt. La dernière étape — « ${element.label || 'valider'} » — vous revient.`
+      );
+    }
+    return allow();
+  }
+
+  if (action.type === 'type' || action.type === 'select') {
+    const text = action.type === 'type' ? action.text : action.value;
+    const normalized = normalizeText(text);
+
+    if (!normalized) {
+      return block('empty_value', 'Navi n’a rien à saisir ici.');
+    }
+
+    // THE BOUND. Agent 5's parameters are the only sanctioned source of typed
+    // text. Without this the planner could put anything into any field — a
+    // different destination, a different quantity, a value read off the page
+    // itself — and every downstream check would still pass, because typing into
+    // an ordinary text box is not otherwise suspicious.
+    if (!task.allowedValues.has(normalized)) {
+      return block(
+        'value_not_in_parameters',
+        'Navi ne saisit que ce que vous avez demandé. Il va vous demander cette information.'
+      );
+    }
+
+    return allow();
+  }
+
+  return allow();
+}
+
+module.exports = {
+  admitTask,
+  checkAction,
+  looksLikeTyposquat,
+  isSameSite,
+  normalizeText,
+  normalizeIdentifier,
+  KNOWN_TASK_TYPES,
+  ACTIONABLE_INTENTS,
+  MIN_CONFIDENCE,
+  TERMINAL_PATTERNS,
+  FORBIDDEN_PATTERNS,
+  ACTION_TYPES,
+};

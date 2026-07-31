@@ -30,6 +30,9 @@
  * absent zoom event was ambiguous — it could mean "no visual difficulty" or "the
  * page refused". Now silence means the user genuinely did not zoom.
  */
+
+import { DARK } from '@/constants/naviPalette';
+
 export const ZOOM_ENABLER_SCRIPT = `
 (function() {
   if (window._naviZoomEnabled) return;
@@ -326,6 +329,52 @@ true;
  * used. Zoom goes first so the viewport is already relaxed before the profiler
  * records its first scale reading.
  */
+/**
+ * Tell the page which scheme the app is in.
+ *
+ * A WebView does not inherit the app's theme, so the browser tab inside a dark
+ * Navi was a bright white rectangle — the single most jarring thing about dark
+ * mode here. Setting `color-scheme` lets sites that already support dark serve
+ * their own version, which is far better than us trying to invert theirs.
+ *
+ * The fallback below only paints the page's own background and default text
+ * when the site offers no dark theme at all. It deliberately does NOT restyle
+ * the site's components: a blanket filter inversion turns photographs into
+ * negatives and breaks the contrast the site's own designers chose.
+ */
+export function colorSchemeScript(scheme) {
+  const isDark = scheme === 'dark';
+  return `
+(function() {
+  try {
+    var meta = document.querySelector('meta[name="color-scheme"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.setAttribute('name', 'color-scheme');
+      document.head && document.head.appendChild(meta);
+    }
+    meta.setAttribute('content', ${isDark ? "'dark light'" : "'light dark'"});
+    document.documentElement.style.colorScheme = ${isDark ? "'dark'" : "'light'"};
+
+    ${isDark ? `
+    // Only if the site has no dark theme of its own — detected by its computed
+    // background still being near-white after color-scheme was applied.
+    var bg = getComputedStyle(document.documentElement).backgroundColor || '';
+    var rgb = bg.match(/\\d+/g);
+    var isLightBg = !rgb || (Number(rgb[0]) + Number(rgb[1]) + Number(rgb[2])) / 3 > 200;
+    if (isLightBg) {
+      var s = document.createElement('style');
+      s.setAttribute('data-navi-scheme', 'dark');
+      s.textContent = 'html{background:${DARK.background} !important;}body{background:transparent !important;}';
+      document.head && document.head.appendChild(s);
+    }
+    ` : ''}
+  } catch (e) {}
+})();
+true;
+`;
+}
+
 export const BROWSER_INJECTED_SCRIPT = ZOOM_ENABLER_SCRIPT + DOM_CLEANER_SCRIPT + PROFILING_SCRIPT;
 
 /** What NaviWebView injects: the above plus the DOM tree its pipeline consumes. */

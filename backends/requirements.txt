@@ -1,0 +1,22 @@
+# --- Core framework ---
+fastapi[standard]>=0.109.0
+uvicorn>=0.27.0
+pydantic>=2.11.2
+python-dotenv>=1.0.0
+
+# --- Auth (Supabase JWT verification) ---
+PyJWT>=2.8.0
+
+# --- LLM ---
+mistralai>=2.7.2
+
+# --- Supabase ---
+supabase>=2.0.0
+
+# --- Agent 6 (web scraping) ---
+playwright>=1.40.0
+beautifulsoup4>=4.12.2
+
+# --- Testing ---
+pytest>=8.0.0
+httpx>=0.25.0

@@ -1,5 +1,6 @@
 import { StyleSheet, Text, type TextProps } from 'react-native';
 
+import { LIGHT } from '@/constants/naviPalette';
 import { useThemeColor } from '@/hooks/use-theme-color';
 
 export type ThemedTextProps = TextProps & {
@@ -55,6 +56,8 @@ const styles = StyleSheet.create({
   link: {
     lineHeight: 30,
     fontSize: 16,
-    color: '#0a7ea4',
+    // Expo scaffolding's teal. Navi screens use useNaviTheme() rather than this
+    // component, but a stray link should still be a Navi link.
+    color: LIGHT.secondary,
   },
 });

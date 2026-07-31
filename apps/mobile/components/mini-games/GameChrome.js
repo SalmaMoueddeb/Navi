@@ -66,11 +66,21 @@ export function TopBar({ label, timerText, onSkip }) {
   );
 }
 
-export function Footer({ scoreLabel, scoreValue }) {
+/**
+ * The strip along the bottom of a game.
+ *
+ * `label`/`value`, NOT `scoreLabel`/`scoreValue`. The rename is the point: this
+ * slot may carry orientation — which round you are on, whether you are on the
+ * path — and must never again carry a performance figure. A visible score turns
+ * a measurement into a test the user tries to pass, which biases the very thing
+ * the games exist to measure, and tells someone who is struggling that they are
+ * failing at it.
+ */
+export function Footer({ label, value }) {
   return (
     <View style={s.footer}>
-      <Text style={s.footerLabel}>{scoreLabel}</Text>
-      <Text style={s.footerValue}>{scoreValue}</Text>
+      <Text style={s.footerLabel}>{label}</Text>
+      <Text style={s.footerValue}>{value}</Text>
     </View>
   );
 }
@@ -114,15 +124,15 @@ export function ResultsPanel({ children, note }) {
 const s = StyleSheet.create({
   fill: { flex: 1 },
   topbar: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, paddingTop: 8, paddingBottom: 14 },
-  topbarLabel: { fontSize: 14, fontWeight: '600', color: COLORS.ink, opacity: 0.7 },
+  topbarLabel: { fontSize: 14, fontWeight: '600', color: COLORS.inkMuted },
   topbarRight: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   timerPillWrap: { borderRadius: 999, overflow: 'hidden' },
   timerPill: { paddingHorizontal: 14, paddingVertical: 5, borderRadius: 999, minWidth: 48, alignItems: 'center' },
   timerText: { fontSize: 13, fontWeight: '700', color: '#fff' },
   skipBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999, borderWidth: 1, borderColor: 'rgba(139,156,240,0.4)', backgroundColor: 'rgba(255,255,255,0.5)' },
-  skipBtnText: { fontSize: 12, fontWeight: '700', color: COLORS.ink, opacity: 0.75 },
+  skipBtnText: { fontSize: 12, fontWeight: '700', color: COLORS.inkBody },
   footer: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20, paddingVertical: 14 },
-  footerLabel: { fontSize: 12, color: COLORS.ink, opacity: 0.6 },
+  footerLabel: { fontSize: 12, color: COLORS.inkMuted },
   footerValue: { fontSize: 20, fontWeight: '700', color: COLORS.ink },
   primaryBtnWrap: { alignSelf: 'center', borderRadius: 999, overflow: 'hidden', marginTop: 4 },
   primaryBtn: { paddingHorizontal: 22, paddingVertical: 12, borderRadius: 999, alignItems: 'center' },
@@ -132,8 +142,8 @@ const s = StyleSheet.create({
   secondaryBtnText: { color: COLORS.ink, fontWeight: '700', fontSize: 14 },
   pressedScale: { transform: [{ scale: 0.96 }] },
   metricRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline', paddingHorizontal: 14, paddingVertical: 10, backgroundColor: 'rgba(255,255,255,0.55)', borderRadius: 12, marginBottom: 8 },
-  metricLabel: { fontSize: 12, color: COLORS.ink, opacity: 0.65 },
+  metricLabel: { fontSize: 12, color: COLORS.inkMuted },
   metricValue: { fontSize: 15, color: COLORS.ink, fontWeight: '700' },
   resultsPanel: { flex: 1, justifyContent: 'center', paddingHorizontal: 22 },
-  note: { fontSize: 12, color: COLORS.ink, opacity: 0.7, lineHeight: 18, marginTop: 6, textAlign: 'center' },
+  note: { fontSize: 12, color: COLORS.inkMuted, lineHeight: 18, marginTop: 6, textAlign: 'center' },
 });

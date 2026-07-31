@@ -84,6 +84,9 @@ export class NaviUserStateAgent {
     this._windowStart = null;
     this._profileId = null;
     this._previousSample = null;
+    // What was last handed to the backend, so an unchanged reading does not
+    // wake the radio again. Local history is unaffected by this.
+    this._lastSyncedCapabilities = null;
 
     this._appState = AppState.currentState;
     this._appStateSubscription = null;
@@ -596,6 +599,7 @@ export class NaviUserStateAgent {
       this._previousSample = sample;
 
       await this.store.appendSample(sample);
+      await this._syncCapabilities(sample);
       if (this._droppedEvents) {
         this.logger.debug?.(`[UserState] dropped ${this._droppedEvents} buffered event(s) this session`);
       }
@@ -603,6 +607,50 @@ export class NaviUserStateAgent {
     } catch (e) {
       this.logger.debug?.('[UserState] emit failed:', e.message);
       return null;
+    }
+  }
+
+  /**
+   * Offer this sample to the backend, if it says anything new.
+   *
+   * Only `changed` samples are candidates: an unchanged sample is worth
+   * recording locally (it distinguishes "stable" from "not used") but is not
+   * worth a radio wake-up. `isWorthSending` is the cheap local half of the
+   * filter — the server still makes the authoritative call by comparing against
+   * what is actually persisted, which the browser extension may have moved
+   * since we last looked.
+   *
+   * Deduped: two queued syncs mean the older reading is already superseded.
+   *
+   * Wrapped whole in a catch, and the require is lazy, because this file is
+   * loaded by check scripts under plain Node — and because telemetry failing
+   * must never take the app down with it.
+   */
+  async _syncCapabilities(sample) {
+    if (!sample || !sample.changed) return;
+
+    try {
+      const {
+        capabilitiesFromStateSample,
+        isWorthSending,
+        buildSyncPayload,
+        AUTO_DETECT_SOURCE,
+      } = require('@/services/NaviCapabilitySync');
+
+      const trend = await this.store.getTrend();
+      const capabilities = capabilitiesFromStateSample(sample, trend);
+      if (!isWorthSending(capabilities, this._lastSyncedCapabilities)) return;
+
+      const { enqueueSync } = require('@/services/naviSyncClient');
+      await enqueueSync({
+        path: '/api/v1/capabilities/sync',
+        body: buildSyncPayload({ source: AUTO_DETECT_SOURCE, capabilities }),
+        dedupeKey: 'capabilities:autodetect',
+      });
+
+      this._lastSyncedCapabilities = capabilities;
+    } catch (e) {
+      this.logger.debug?.('[UserState] capability sync skipped:', e.message);
     }
   }
 

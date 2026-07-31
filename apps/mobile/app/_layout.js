@@ -1,48 +1,107 @@
 import MiniGamesOnboarding from '@/components/mini-games/MiniGamesOnboarding';
+import NaviAdaptationPrompt from '@/components/NaviAdaptationPrompt';
 import NaviAuthScreen from '@/components/NaviAuthScreen';
 import NaviFloatingMic from '@/components/NaviFloatingMic';
 import NaviTouchCapture from '@/components/NaviTouchCapture';
 import NaviUserStateBackground from '@/components/NaviUserStateBackground';
 import naviVoice from '@/components/NaviVoice';
 import NaviWelcomeScreen from '@/components/NaviWelcomeScreen';
+import { NaviAdaptationProvider, useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { supabase } from '@/lib/supabase';
+import { capabilitiesFromMiniGames } from '@/services/NaviCapabilitySync';
 import { createMiniGamesSessionStore } from '@/services/MiniGamesSessionStore';
 import { saveResultsLocally } from '@/services/MiniGamesResultsService';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
+import { claimAnonymousSync, startNaviSync } from '@/services/naviSyncClient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Stack } from 'expo-router';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
 
 const ONBOARDING_DONE_KEY = '@navi/mini_games_onboarding_done';
-// TEMP (test mode): replay the mini-games after every sign-in, even once they
-// have already been completed. Flip to false to restore the normal
-// run-once-per-user onboarding.
-const ALWAYS_REPLAY_MINI_GAMES = true;
+// Which account the completed onboarding belongs to. Without this, a second
+// person signing in on the same device silently inherits the first one's
+// profile — and an interface adapted to somebody else's hands is worse than an
+// unadapted one.
+const ONBOARDING_OWNER_KEY = '@navi/mini_games_onboarding_owner';
+
+// Replay the mini-games on every launch. Test-mode only: it makes the
+// games-before-login flow impossible to observe, because the "already done"
+// branch is never taken.
+const ALWAYS_REPLAY_MINI_GAMES = false;
+
 const sessionStore = createMiniGamesSessionStore(AsyncStorage);
 
-export default function RootLayout() {
+/**
+ * Startup order: welcome → miniGames → auth → app.
+ *
+ * The games used to run AFTER authentication, which meant the auth screen —
+ * the most typing and the smallest targets in the whole app — was the one
+ * screen that could never be adapted. Running them first costs the user
+ * nothing (they are two minutes, skippable, and need no account) and means the
+ * login form they meet next already fits them.
+ *
+ * There is no user id at that point, which is fine: results are stored locally
+ * under `anonymous`, an adaptation is derived on-device immediately, and the
+ * queued upload is re-stamped with the real id on first sign-in. The games are
+ * never replayed.
+ */
+function RootNavigator() {
   const [step, setStep] = useState('welcome');
   const [initializing, setInitializing] = useState(true);
   const userIdRef = useRef(null);
+  const { applyLocalAdaptation, tokens } = useNaviTheme();
+  const { colors } = tokens;
 
   useEffect(() => {
-    async function goToPostAuthStep(session) {
-      userIdRef.current = session?.user?.id || 'anonymous';
-      await sessionStore.finalizeAbandonedSessionIfAny();
-      const done = await AsyncStorage.getItem(ONBOARDING_DONE_KEY);
-      setStep(!ALWAYS_REPLAY_MINI_GAMES && done === 'true' ? 'app' : 'miniGames');
+    startNaviSync();
+  }, []);
+
+  const goToPostAuthStep = useCallback(async (session) => {
+    const userId = session?.user?.id || 'anonymous';
+    userIdRef.current = userId;
+
+    // Attach anything played before sign-in to this account, then flush.
+    await claimAnonymousSync(userId);
+
+    const done = await AsyncStorage.getItem(ONBOARDING_DONE_KEY);
+    const owner = await AsyncStorage.getItem(ONBOARDING_OWNER_KEY);
+
+    // Played, but by someone else on this device: offer the games rather than
+    // handing this user a profile built from another person's hands.
+    if (done === 'true' && owner && owner !== userId && owner !== 'anonymous') {
+      setStep('miniGames');
+      return;
     }
 
-    // Check existing Supabase session on app launch
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session) {
-        goToPostAuthStep(session);
-      }
-      setInitializing(false);
-    });
+    // Played anonymously and now claimed — record who owns it.
+    if (done === 'true' && owner !== userId) {
+      await AsyncStorage.setItem(ONBOARDING_OWNER_KEY, userId);
+    }
 
-    // Listen for auth state changes
+    setStep('app');
+  }, []);
+
+  useEffect(() => {
+    async function decideFirstStep() {
+      await sessionStore.finalizeAbandonedSessionIfAny();
+
+      const { data } = await supabase.auth.getSession();
+      if (data?.session) {
+        await goToPostAuthStep(data.session);
+        setInitializing(false);
+        return;
+      }
+
+      // Nobody signed in. Go straight to the games unless this device has
+      // already played them, in which case there is nothing to measure again.
+      const done = await AsyncStorage.getItem(ONBOARDING_DONE_KEY);
+      setStep(!ALWAYS_REPLAY_MINI_GAMES && done === 'true' ? 'auth' : 'welcome');
+      setInitializing(false);
+    }
+
+    decideFirstStep();
+
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       if (session) {
         goToPostAuthStep(session);
@@ -52,41 +111,58 @@ export default function RootLayout() {
     });
 
     return () => subscription.unsubscribe();
-  }, []);
+  }, [goToPostAuthStep]);
+
+  const onMiniGamesFinished = useCallback(
+    async (aggregate) => {
+      if (aggregate) {
+        // Previously the aggregate was logged and POSTed but never kept, so the
+        // controlled-test baseline that trend detection compares against was
+        // lost on every relaunch.
+        await saveResultsLocally(aggregate, AsyncStorage);
+        await getSharedNaviUserStateAgent().getStore().saveBaselineFromMiniGames(aggregate);
+
+        // Adapt now, on-device, before the network or an account exists — this
+        // is what makes the auth screen that comes next already fit the user.
+        await applyLocalAdaptation(capabilitiesFromMiniGames(aggregate));
+      }
+
+      await AsyncStorage.setItem(ONBOARDING_DONE_KEY, 'true');
+      await AsyncStorage.setItem(ONBOARDING_OWNER_KEY, userIdRef.current || 'anonymous');
+
+      // Signed-in users replaying the games go straight back to the app;
+      // everyone else meets the (now adapted) login screen.
+      setStep(userIdRef.current && userIdRef.current !== 'anonymous' ? 'app' : 'auth');
+    },
+    [applyLocalAdaptation]
+  );
 
   if (initializing) {
+    // The very first frame, before anything is known about the user. It uses
+    // the theme's own background so a cold launch into dark mode does not flash
+    // a bright panel before the app resolves.
     return (
-      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#F5F3FF' }}>
-        <ActivityIndicator size="large" color="#1877F2" />
+      <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: colors.background }}>
+        <ActivityIndicator size="large" color={colors.primary} />
       </View>
     );
   }
 
   if (step === 'welcome') {
-    return <NaviWelcomeScreen onGetStarted={() => setStep('auth')} />;
-  }
-
-  if (step === 'auth') {
-    return <NaviAuthScreen onLogin={() => {}} />;
+    return <NaviWelcomeScreen onGetStarted={() => setStep('miniGames')} />;
   }
 
   if (step === 'miniGames') {
     return (
       <MiniGamesOnboarding
         userId={userIdRef.current}
-        onSessionFinished={async (aggregate) => {
-          // The aggregate was previously discarded here: it was logged and POSTed
-          // but never kept, so the controlled-test baseline that trend detection
-          // compares against was lost on every relaunch.
-          if (aggregate) {
-            await saveResultsLocally(aggregate, AsyncStorage);
-            await getSharedNaviUserStateAgent().getStore().saveBaselineFromMiniGames(aggregate);
-          }
-          await AsyncStorage.setItem(ONBOARDING_DONE_KEY, 'true');
-          setStep('app');
-        }}
+        onSessionFinished={onMiniGamesFinished}
       />
     );
+  }
+
+  if (step === 'auth') {
+    return <NaviAuthScreen onLogin={() => {}} />;
   }
 
   return (
@@ -108,6 +184,17 @@ export default function RootLayout() {
           session and streamed frames to a hardcoded LAN websocket. Re-mount
           <NaviEyeTrackingBackground /> here to turn it back on. */}
       <NaviUserStateBackground />
+      {/* Profiling proposes; the user disposes. Mounted last so it floats over
+          whatever is on screen, and it never interrupts an active game. */}
+      <NaviAdaptationPrompt />
     </>
+  );
+}
+
+export default function RootLayout() {
+  return (
+    <NaviAdaptationProvider>
+      <RootNavigator />
+    </NaviAdaptationProvider>
   );
 }

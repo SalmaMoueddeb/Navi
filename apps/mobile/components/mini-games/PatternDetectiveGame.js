@@ -246,7 +246,7 @@ export default function PatternDetectiveGame({ onFinish }) {
           </View>
         )}
       </View>
-      <Footer scoreLabel="Manche" scoreValue={`${roundIndex + 1}/${ROUNDS.length}`} />
+      <Footer label="Manche" value={`${roundIndex + 1}/${ROUNDS.length}`} />
     </ScreenBackground>
   );
 }
@@ -254,7 +254,7 @@ export default function PatternDetectiveGame({ onFinish }) {
 const s = StyleSheet.create({
   arena: { flex: 1, marginHorizontal: 20, borderRadius: 22, backgroundColor: 'rgba(255,255,255,0.3)', alignItems: 'center', justifyContent: 'center' },
   centered: { alignItems: 'center', gap: 14, padding: 16 },
-  roundPill: { fontSize: 11, fontWeight: '700', color: COLORS.ink, opacity: 0.55, textTransform: 'uppercase' },
-  missPill: { fontSize: 11, fontWeight: '700', color: COLORS.ink, opacity: 0.55 },
-  prompt: { fontSize: 12, color: COLORS.ink, opacity: 0.6, textAlign: 'center', paddingHorizontal: 12 },
+  roundPill: { fontSize: 11, fontWeight: '700', color: COLORS.inkMuted, textTransform: 'uppercase' },
+  missPill: { fontSize: 11, fontWeight: '700', color: COLORS.inkMuted },
+  prompt: { fontSize: 12, color: COLORS.inkMuted, textAlign: 'center', paddingHorizontal: 12 },
 });

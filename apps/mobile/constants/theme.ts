@@ -1,29 +1,41 @@
 /**
- * Below are the colors that are used in the app. The colors are defined in the light and dark mode.
- * There are many other ways to style your app. For example, [Nativewind](https://www.nativewind.dev/), [Tamagui](https://tamagui.dev/), [unistyles](https://reactnativeunistyles.vercel.app), etc.
+ * Expo scaffolding, re-pointed at the real palette.
+ *
+ * This file shipped with create-expo-app and declared its own teal-and-grey
+ * light/dark colours — a THIRD palette, alongside `constants/naviPalette.js`
+ * and the mini-games one, none of which agreed. No Navi screen imports it
+ * directly, but `hooks/use-theme-color.ts` and `components/ui/collapsible.tsx`
+ * still do, which is exactly how a retired palette comes back to life.
+ *
+ * Rather than delete it and break those, the values now derive from
+ * `naviPalette` — the one whose every pair is asserted by
+ * services/__manual__/naviPalette.check.js. Anything still reading `Colors`
+ * gets the checked colours instead of the scaffolding's.
+ *
+ * New code should use `useNaviTheme()` from `lib/NaviAdaptationProvider`, which
+ * also carries text size, touch targets and reduced motion.
  */
 
 import { Platform } from 'react-native';
 
-const tintColorLight = '#0a7ea4';
-const tintColorDark = '#fff';
+import { DARK, LIGHT } from '@/constants/naviPalette';
 
 export const Colors = {
   light: {
-    text: '#11181C',
-    background: '#fff',
-    tint: tintColorLight,
-    icon: '#687076',
-    tabIconDefault: '#687076',
-    tabIconSelected: tintColorLight,
+    text: LIGHT.textPrimary,
+    background: LIGHT.background,
+    tint: LIGHT.primary,
+    icon: LIGHT.textSecondary,
+    tabIconDefault: LIGHT.textMuted,
+    tabIconSelected: LIGHT.primary,
   },
   dark: {
-    text: '#ECEDEE',
-    background: '#151718',
-    tint: tintColorDark,
-    icon: '#9BA1A6',
-    tabIconDefault: '#9BA1A6',
-    tabIconSelected: tintColorDark,
+    text: DARK.textPrimary,
+    background: DARK.background,
+    tint: DARK.primary,
+    icon: DARK.textSecondary,
+    tabIconDefault: DARK.textMuted,
+    tabIconSelected: DARK.primary,
   },
 };
 

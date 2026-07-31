@@ -1,0 +1,19 @@
+-- MOVED. This file used to hold a copy of the schema, and the copy went stale:
+-- it was missing `user_profiles.current_state` and `capabilities.source` long
+-- after both had been designed, which is a large part of why the drift between
+-- the code and the deployed database went unnoticed.
+--
+-- There is now exactly one description of the schema, and one place migrations
+-- live:
+--
+--   ../../../apps/mobile/mascot_mini_games_docs/minimal-schema.sql
+--       the reference: the 3 tables, their columns, the capability_types seed
+--       and the RLS policies, as they are meant to be.
+--
+--   ../../migrations/
+--       the forward migrations that bring an existing database to that state.
+--       Run them in filename order in the Supabase SQL editor.
+--
+-- Agent 4 stores its merge state in `user_profiles.metadata.agent4_profile`
+-- rather than in columns of its own (see ../database.py), so it needs no schema
+-- of its own to keep in sync.

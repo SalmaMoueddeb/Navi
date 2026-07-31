@@ -1,0 +1,9 @@
+# Secrets. .env.example is the tracked template; .env never is.
+.env
+.env.*
+!.env.example
+
+__pycache__/
+*.pyc
+.pytest_cache/
+*.db

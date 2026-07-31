@@ -1,44 +1,61 @@
 /**
- * NAVI — Chatbot API Service (Tâche 1, Étape 2)
+ * NAVI — Chatbot API Service
  *
- * Gère :
- *  • Appel POST vers l'endpoint commun IA
- *  • Session multi-tour (clarifying questions)
- *  • Retry automatique + timeout
- *  • Parsing de la réponse structurée
+ * Talks to the unified backend's `POST /api/v1/chat`, which runs Agent 3
+ * (conversation analysis) and, when a web intent is detected, Agent 5 (need
+ * understanding).
+ *
+ * WHAT CHANGED AND WHY. The chat screen used to call api.mistral.ai directly,
+ * with the API key hardcoded in the source — which means it shipped inside
+ * every installed app bundle and could be read out of any of them. Beyond that,
+ * calling the model directly meant Agents 3, 4 and 5 had no caller at all: the
+ * profile this whole app is built around was never being updated by the one
+ * surface where the user says, in words, what they are struggling with.
+ *
+ * WHY IT STREAMS. The server-side pipeline is several model calls deep. Waiting
+ * for all of it before showing anything would leave the user watching a typing
+ * indicator for the sum of every stage. Tokens are rendered as they arrive, and
+ * the web-task offer follows once the reply is already on screen.
+ *
+ * WHY THE HISTORY IS TRIMMED. An unbounded history is re-uploaded on every
+ * turn — on a metered connection that is the user paying, repeatedly, for
+ * everything they have ever said.
  */
 
-// ── Modèles ────────────────────────────────
+import { NaviApiError, humanReadable, naviStream } from '@/lib/naviApi';
+import { claimBusy } from '@/lib/naviBusy';
+
+const CHAT_PATH = '/api/v1/chat';
+
+// Enough for the model to follow a multi-turn clarification, bounded so the
+// upload does not grow all session.
+const MAX_HISTORY_TURNS = 20;
 
 export class ChatbotResponse {
-  constructor({ type, intent, clarifyingQuestion, errorMessage, sessionId }) {
+  constructor({ type, text, webTask, errorMessage, sessionId }) {
     this.type = type;
-    this.intent = intent;
-    this.clarifyingQuestion = clarifyingQuestion;
+    this.text = text;
+    this.webTask = webTask;
     this.errorMessage = errorMessage;
     this.sessionId = sessionId;
   }
 
-  get isSuccess() { return this.type === 'intent' && this.intent; }
-  get needsClarification() { return this.type === 'clarification' && this.clarifyingQuestion; }
-  get isError() { return !!this.errorMessage; }
+  get isSuccess() {
+    return this.type === 'reply' && !!this.text;
+  }
 
-  static fromJson(json) {
-    if (json.type === 'clarification') {
-      return new ChatbotResponse({
-        type: 'clarification',
-        clarifyingQuestion: json.clarification,
-        sessionId: json.session_id,
-      });
-    }
-    if (json.type === 'intent') {
-      return new ChatbotResponse({
-        type: 'intent',
-        intent: json.intent,
-        sessionId: json.session_id,
-      });
-    }
-    return ChatbotResponse.error('Réponse inattendue du chatbot');
+  /** Agent 5 found a feasible web task the client can open in the WebView. */
+  get hasWebTask() {
+    return !!this.webTask && this.webTask.status === 'feasible';
+  }
+
+  /** Agent 5 needs more from the user before it can act. */
+  get needsClarification() {
+    return !!this.webTask && this.webTask.status === 'needs_clarification';
+  }
+
+  get isError() {
+    return !!this.errorMessage;
   }
 
   static error(message) {
@@ -46,127 +63,113 @@ export class ChatbotResponse {
   }
 }
 
-// ── Service principal ──────────────────────
-
 export class NaviChatbotService {
-  constructor({ baseUrl, authToken, timeout = 15000, maxRetries = 2, onStateChanged }) {
-    this.baseUrl = baseUrl;
-    this.authToken = authToken;
-    this.timeout = timeout;
-    this.maxRetries = maxRetries;
+  constructor({ onStateChanged } = {}) {
     this.onStateChanged = onStateChanged;
-
     this.sessionId = null;
     this.history = [];
+    this._abortController = null;
   }
 
-  // ── Envoi de message ─────────────────────
+  /**
+   * Send a message and stream the reply.
+   *
+   * `onToken` is called with the accumulated text each time more arrives, so a
+   * caller can render straight into a message bubble without accumulating it
+   * themselves.
+   */
+  async sendMessage(text, { image = null, pageContext = null, onToken } = {}) {
+    const trimmed = (text || '').trim();
+    if (!trimmed && !image) return ChatbotResponse.error('Message vide');
 
-  async sendMessage(text, { pageContext } = {}) {
-    this.history.push({ role: 'user', content: text, timestamp: new Date().toISOString() });
+    this.history.push({ role: 'user', content: trimmed, timestamp: new Date().toISOString() });
+    this._trimHistory();
     this.onStateChanged?.('sending');
 
+    // Marks the app busy so an adaptation proposal cannot land on top of a
+    // reply that is still arriving.
+    const releaseBusy = claimBusy('chat');
+    this._abortController = new AbortController();
+
+    let reply = '';
+    let webTask = null;
+    let sessionId = this.sessionId;
+
     try {
-      const response = await this._postWithRetry({
-        text,
-        session_id: this.sessionId,
-        history: this.history,
-        ...(pageContext && { page_context: pageContext }),
+      await naviStream(CHAT_PATH, {
+        signal: this._abortController.signal,
+        body: {
+          message: trimmed,
+          session_id: this.sessionId,
+          conversation_history: this.history,
+          interaction_mode: 'text',
+          ...(image && { image_base64: image }),
+          ...(pageContext && { page_context: pageContext }),
+        },
+        onEvent: ({ event, data }) => {
+          if (event === 'token') {
+            reply += typeof data === 'string' ? data : data?.text || '';
+            onToken?.(reply);
+          } else if (event === 'web_task') {
+            webTask = data;
+          } else if (event === 'done') {
+            if (data?.session_id) sessionId = data.session_id;
+          } else if (event === 'error') {
+            throw new NaviApiError(data?.message || 'Erreur du serveur', { retryable: false });
+          }
+        },
       });
 
-      const parsed = ChatbotResponse.fromJson(response);
+      this.sessionId = sessionId;
 
-      if (response.session_id) {
-        this.sessionId = response.session_id;
+      // A clarification from Agent 5 IS the reply when the model produced none.
+      if (!reply && webTask?.message_for_user) {
+        reply = webTask.message_for_user;
+        onToken?.(reply);
       }
 
-      if (parsed.needsClarification) {
+      if (reply) {
         this.history.push({
           role: 'assistant',
-          content: parsed.clarifyingQuestion.question,
+          content: reply,
           timestamp: new Date().toISOString(),
         });
-        this.onStateChanged?.('clarifying');
-      } else if (parsed.isSuccess) {
-        this.history.push({
-          role: 'assistant',
-          content: `Intent: ${parsed.intent.intent}`,
-          timestamp: new Date().toISOString(),
-        });
-        this.onStateChanged?.('done');
+        this._trimHistory();
       }
 
-      return parsed;
+      this.onStateChanged?.(webTask?.status === 'needs_clarification' ? 'clarifying' : 'done');
+      return new ChatbotResponse({ type: 'reply', text: reply, webTask, sessionId });
     } catch (e) {
       this.onStateChanged?.('error');
-      return ChatbotResponse.error(this._humanReadableError(e));
+      // Whatever arrived before the failure is still the model's answer, and
+      // still useful — throwing it away to show an error would be worse.
+      if (reply) {
+        return new ChatbotResponse({ type: 'reply', text: reply, webTask, sessionId });
+      }
+      return ChatbotResponse.error(humanReadable(e));
+    } finally {
+      releaseBusy();
+      this._abortController = null;
     }
   }
 
-  // ── Répondre à une clarification ─────────
-
-  async answerClarification(answer, { pageContext } = {}) {
-    return this.sendMessage(answer, { pageContext });
+  /** Stop an in-flight reply. The partial text stays on screen. */
+  cancel() {
+    this._abortController?.abort();
   }
 
-  // ── Reset ────────────────────────────────
-
   reset() {
+    this.cancel();
     this.sessionId = null;
     this.history = [];
     this.onStateChanged?.('idle');
   }
 
-  // ── HTTP avec retry ──────────────────────
-
-  async _postWithRetry(body) {
-    let lastError = null;
-
-    for (let attempt = 1; attempt <= this.maxRetries + 1; attempt++) {
-      try {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), this.timeout);
-
-        const response = await fetch(`${this.baseUrl}/api/v1/chat`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(this.authToken && { Authorization: `Bearer ${this.authToken}` }),
-          },
-          body: JSON.stringify(body),
-          signal: controller.signal,
-        });
-
-        clearTimeout(timeoutId);
-
-        if (response.ok) {
-          return await response.json();
-        }
-
-        if ([400, 401, 403, 422].includes(response.status)) {
-          const err = await response.json().catch(() => ({}));
-          throw new Error(err.error || err.message || 'Requête invalide');
-        }
-
-        lastError = `Serveur ${response.status}`;
-      } catch (e) {
-        if (e.name === 'AbortError') {
-          lastError = 'Timeout';
-        } else if (e.message && !e.message.includes('Serveur')) {
-          throw e; // Erreur client, pas de retry
-        }
-      }
-
-      if (attempt <= this.maxRetries) {
-        await new Promise(r => setTimeout(r, attempt * 1000));
-      }
+  _trimHistory() {
+    if (this.history.length > MAX_HISTORY_TURNS) {
+      this.history = this.history.slice(-MAX_HISTORY_TURNS);
     }
-
-    throw new Error(lastError || 'Le service est indisponible');
-  }
-
-  _humanReadableError(error) {
-    if (error.name === 'AbortError') return 'La requête a expiré. Réessaie.';
-    return error.message || 'Une erreur inattendue est survenue.';
   }
 }
+
+export { CHAT_PATH, MAX_HISTORY_TURNS };

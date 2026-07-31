@@ -232,6 +232,12 @@ function buildStateSample({
   const subScores = computeSubScores(merged, baseline);
   AXES.forEach((axis) => {
     merged[axis].score = subScores[axis].score;
+    // `measured` travels with the score because the two are only meaningful
+    // together: `score` is 0 both for a user nothing went wrong for and for an
+    // axis nothing was observed on. computeStruggleScore already relies on the
+    // distinction to skip unmeasured axes; NaviCapabilitySync needs it for the
+    // same reason, and it was previously computed and then dropped here.
+    merged[axis].measured = subScores[axis].measured;
     if (subScores[axis].deviation !== null) merged[axis].deviation = subScores[axis].deviation;
   });
 

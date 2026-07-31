@@ -1,0 +1,10 @@
+fastapi[standard]
+uvicorn
+pydantic
+cryptography
+supabase
+pytest
+hypothesis
+httpx
+mistralai
+python-dotenv

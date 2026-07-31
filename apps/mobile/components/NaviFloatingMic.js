@@ -1,5 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated, Easing,
   Platform,
@@ -9,6 +9,7 @@ import {
   PanResponder,
   Dimensions,
 } from 'react-native';
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import naviVoice from './NaviVoice';
 
@@ -17,6 +18,8 @@ const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 export default function NaviFloatingMic({ onVoiceResult, style }) {
   const [isListening, setIsListening] = useState(false);
   const [showHint, setShowHint] = useState(true);
+  const { tokens } = useNaviTheme();
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const hintAnim = useRef(new Animated.Value(1)).current;
   
@@ -125,54 +128,75 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
         </Animated.View>
       )}
       {isListening && <Animated.View style={[s.pulse, { transform: [{ scale: pulseAnim }] }]} />}
-      <View style={[s.btn, isListening && s.btnActive]}>
-        <Ionicons name={isListening ? 'radio-outline' : 'mic'} size={24} color="#fff" />
+      <View
+        style={[s.btn, isListening && s.btnActive]}
+        accessibilityRole="button"
+        accessibilityLabel={isListening ? 'Navi écoute' : 'Parler à Navi'}
+        accessibilityState={{ busy: isListening }}
+      >
+        <Ionicons
+          name={isListening ? 'radio-outline' : 'mic'}
+          size={24}
+          color={tokens.colors.textOnPrimary}
+        />
       </View>
     </Animated.View>
   );
 }
 
-const s = StyleSheet.create({
-  container: {
-    position: 'absolute',
-    top: 0, left: 0,
-    zIndex: 9999,
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 56, height: 56,
-  },
-  hint: {
-    position: 'absolute',
-    top: -45,
-    backgroundColor: '#1E1B4B',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 12,
-    width: 170,
-    alignItems: 'center',
-  },
-  hintText: { color: '#fff', fontSize: 12, fontWeight: '500' },
-  hintArrow: {
-    position: 'absolute', bottom: -6, alignSelf: 'center',
-    width: 0, height: 0,
-    borderLeftWidth: 6, borderRightWidth: 6, borderTopWidth: 6,
-    borderLeftColor: 'transparent', borderRightColor: 'transparent',
-    borderTopColor: '#1E1B4B',
-  },
-  pulse: {
-    position: 'absolute',
-    width: 60, height: 60, borderRadius: 30,
-    backgroundColor: 'rgba(139, 92, 246, 0.25)',
-  },
-  btn: {
-    width: 56, height: 56, borderRadius: 28,
-    backgroundColor: '#1877F2',
-    justifyContent: 'center', alignItems: 'center',
-    shadowColor: '#1877F2', shadowOpacity: 0.4,
-    shadowRadius: 12, shadowOffset: { width: 0, height: 4 },
-    elevation: 8,
-  },
-  btnActive: {
-    backgroundColor: '#EF4444',
-  },
-});
+/**
+ * The mic floats over every screen, so its size follows `minTouchTarget`: a
+ * button that moves and is dragged needs to be at least as easy to hit as a
+ * stationary one, not less.
+ */
+function makeStyles(t) {
+  const { colors: c, font, minTouchTarget } = t;
+  const size = Math.max(56, minTouchTarget);
+
+  return StyleSheet.create({
+    container: {
+      position: 'absolute',
+      top: 0, left: 0,
+      zIndex: 9999,
+      alignItems: 'center',
+      justifyContent: 'center',
+      width: size, height: size,
+    },
+    hint: {
+      position: 'absolute',
+      top: -45,
+      backgroundColor: c.textPrimary,
+      paddingHorizontal: 12,
+      paddingVertical: 6,
+      borderRadius: 12,
+      minWidth: 170,
+      alignItems: 'center',
+    },
+    hintText: { color: c.background, fontSize: font(12), fontWeight: '500' },
+    hintArrow: {
+      position: 'absolute', bottom: -6, alignSelf: 'center',
+      width: 0, height: 0,
+      borderLeftWidth: 6, borderRightWidth: 6, borderTopWidth: 6,
+      borderLeftColor: 'transparent', borderRightColor: 'transparent',
+      borderTopColor: c.textPrimary,
+    },
+    pulse: {
+      position: 'absolute',
+      width: size + 4, height: size + 4, borderRadius: (size + 4) / 2,
+      backgroundColor: c.glowPurple,
+    },
+    btn: {
+      width: size, height: size, borderRadius: size / 2,
+      backgroundColor: c.primary,
+      justifyContent: 'center', alignItems: 'center',
+      shadowColor: c.primary, shadowOpacity: 0.4,
+      shadowRadius: 12, shadowOffset: { width: 0, height: 4 },
+      elevation: 8,
+    },
+    // Listening is signalled by the icon changing shape as well as the colour,
+    // so the state is not carried on red-vs-blue alone.
+    btnActive: {
+      backgroundColor: c.error,
+    },
+  });
+}

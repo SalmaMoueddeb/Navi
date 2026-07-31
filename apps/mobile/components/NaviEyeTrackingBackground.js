@@ -1,3 +1,4 @@
+import { naviConfig } from '@/lib/naviConfig';
 import { NaviEyeTrackingService } from '@/services/NaviEyeTrackingService';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { useEffect, useRef } from 'react';
@@ -11,7 +12,6 @@ import { StyleSheet, View } from 'react-native';
  * so the main app UI stays responsive.
  */
 
-const BACKEND_URL = 'ws://192.168.1.117:8000';
 const CAPTURE_FPS = 3;
 const BATCH_INTERVAL_MS = 5000;
 const MIN_FRAMES_BEFORE_FLUSH = 2;
@@ -69,10 +69,17 @@ export default function NaviEyeTrackingBackground() {
 
   const startTracking = async () => {
     try {
+      // Holding the front camera open to stream frames at an unreachable host
+      // costs battery and a privacy indicator for nothing.
+      if (!naviConfig.eyeTrackingUrl) {
+        console.warn('[EyeTracking] No backend configured — tracking not started');
+        return;
+      }
+
       console.log('[EyeTracking] Initializing background service...');
 
       serviceRef.current = new NaviEyeTrackingService({
-        backendUrl: BACKEND_URL,
+        backendUrl: naviConfig.eyeTrackingUrl,
         captureFps: CAPTURE_FPS,
         batchIntervalMs: BATCH_INTERVAL_MS,
         minFramesBeforeFlush: MIN_FRAMES_BEFORE_FLUSH,

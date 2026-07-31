@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert,
   Animated,
@@ -9,11 +9,16 @@ import {
   Text, TextInput, TouchableOpacity,
   View
 } from 'react-native';
-import { supabase } from '../lib/supabase'; // 👈 Import Supabase client
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { supabase } from '../lib/supabase';
 import NaviMascot from './NaviMascot';
 import naviVoice from './NaviVoice';
 
 export default function NaviAuthScreen({ onLogin }) {
+  const { tokens } = useNaviTheme();
+  const { colors, gradients } = tokens;
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
+
   const [mode, setMode] = useState('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -135,8 +140,11 @@ export default function NaviAuthScreen({ onLogin }) {
 
   return (
     <KeyboardAvoidingView style={s.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-      <StatusBar barStyle="dark-content" />
-      <LinearGradient colors={['#F5F3FF', '#EDE9FE', '#FAFAFA']} style={s.gradient}>
+      <StatusBar barStyle={tokens.scheme === 'dark' ? 'light-content' : 'dark-content'} />
+      <LinearGradient
+        colors={[colors.background, colors.surfaceAlt, colors.surface]}
+        style={s.gradient}
+      >
         <ScrollView contentContainerStyle={s.scroll} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
           <Animated.View style={[s.mascotWrap, { transform: [{ scale: mascotScale }] }]}>
             <NaviMascot size={120} mood={mood} style={{}} />
@@ -162,19 +170,24 @@ export default function NaviAuthScreen({ onLogin }) {
           <View style={s.form}>
             {mode === 'register' && (
               <View style={s.inputWrap}>
-                <Ionicons name="person-outline" size={18} color="#A78BFA" style={s.inputIcon} />
-                <TextInput style={s.input} placeholder="Ton prénom" placeholderTextColor="#A1A1AA" value={name} onChangeText={setName} autoCapitalize="words" onFocus={() => onFieldFocus('name')} onBlur={onFieldBlur} />
+                <Ionicons name="person-outline" size={18} color={colors.primary} style={s.inputIcon} />
+                <TextInput style={s.input} placeholder="Ton prénom" placeholderTextColor={colors.textMuted} value={name} onChangeText={setName} autoCapitalize="words" onFocus={() => onFieldFocus('name')} onBlur={onFieldBlur} accessibilityLabel="Ton prénom" />
               </View>
             )}
             <View style={s.inputWrap}>
-              <Ionicons name="mail-outline" size={18} color="#A78BFA" style={s.inputIcon} />
-              <TextInput style={s.input} placeholder="Email" placeholderTextColor="#A1A1AA" value={email} onChangeText={setEmail} keyboardType="email-address" autoCapitalize="none" onFocus={() => onFieldFocus('email')} onBlur={onFieldBlur} />
+              <Ionicons name="mail-outline" size={18} color={colors.primary} style={s.inputIcon} />
+              <TextInput style={s.input} placeholder="Email" placeholderTextColor={colors.textMuted} value={email} onChangeText={setEmail} keyboardType="email-address" autoCapitalize="none" autoComplete="email" onFocus={() => onFieldFocus('email')} onBlur={onFieldBlur} accessibilityLabel="Adresse email" />
             </View>
             <View style={s.inputWrap}>
-              <Ionicons name="lock-closed-outline" size={18} color="#A78BFA" style={s.inputIcon} />
-              <TextInput style={s.input} placeholder="Mot de passe" placeholderTextColor="#A1A1AA" value={password} onChangeText={setPassword} secureTextEntry={!showPassword} onFocus={() => onFieldFocus('password')} onBlur={onFieldBlur} />
-              <TouchableOpacity onPress={() => setShowPassword(!showPassword)} style={s.eyeBtn}>
-                <Ionicons name={showPassword ? 'eye-outline' : 'eye-off-outline'} size={18} color="#A1A1AA" />
+              <Ionicons name="lock-closed-outline" size={18} color={colors.primary} style={s.inputIcon} />
+              <TextInput style={s.input} placeholder="Mot de passe" placeholderTextColor={colors.textMuted} value={password} onChangeText={setPassword} secureTextEntry={!showPassword} onFocus={() => onFieldFocus('password')} onBlur={onFieldBlur} accessibilityLabel="Mot de passe" />
+              <TouchableOpacity
+                onPress={() => setShowPassword(!showPassword)}
+                style={s.eyeBtn}
+                accessibilityRole="button"
+                accessibilityLabel={showPassword ? 'Masquer le mot de passe' : 'Afficher le mot de passe'}
+              >
+                <Ionicons name={showPassword ? 'eye-outline' : 'eye-off-outline'} size={18} color={colors.textSecondary} />
               </TouchableOpacity>
             </View>
 
@@ -183,7 +196,7 @@ export default function NaviAuthScreen({ onLogin }) {
             )}
 
             <TouchableOpacity onPress={onSubmit} activeOpacity={0.85} disabled={loading} style={{ marginTop: 8 }}>
-              <LinearGradient colors={['#7C3AED', '#8B5CF6', '#A78BFA']} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.submitBtn}>
+              <LinearGradient colors={gradients.ethereal} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.submitBtn}>
                 {loading ? (
                   <ActivityIndicator color="#fff" />
                 ) : (
@@ -197,8 +210,12 @@ export default function NaviAuthScreen({ onLogin }) {
             </View>
 
             <View style={s.socialRow}>
-              <TouchableOpacity style={s.socialBtn}><Ionicons name="logo-google" size={20} color="#4B5563" /></TouchableOpacity>
-              <TouchableOpacity style={s.socialBtn}><Ionicons name="logo-apple" size={20} color="#4B5563" /></TouchableOpacity>
+              <TouchableOpacity style={s.socialBtn} accessibilityRole="button" accessibilityLabel="Continuer avec Google">
+                <Ionicons name="logo-google" size={20} color={colors.textSecondary} />
+              </TouchableOpacity>
+              <TouchableOpacity style={s.socialBtn} accessibilityRole="button" accessibilityLabel="Continuer avec Apple">
+                <Ionicons name="logo-apple" size={20} color={colors.textSecondary} />
+              </TouchableOpacity>
             </View>
           </View>
         </ScrollView>
@@ -207,31 +224,61 @@ export default function NaviAuthScreen({ onLogin }) {
   );
 }
 
-const s = StyleSheet.create({
-  container: { flex: 1 },
-  gradient: { flex: 1 },
-  scroll: { paddingHorizontal: 28, paddingTop: Platform.OS === 'ios' ? 70 : 50, paddingBottom: 40, alignItems: 'center' },
-  mascotWrap: { marginBottom: 8 },
-  speechBubble: { backgroundColor: '#fff', paddingHorizontal: 20, paddingVertical: 12, borderRadius: 20, marginBottom: 24, maxWidth: '85%', shadowColor: '#7C3AED', shadowOpacity: 0.08, shadowRadius: 12, shadowOffset: { width: 0, height: 4 }, elevation: 3 },
-  speechText: { fontSize: 15, color: '#3F3F46', textAlign: 'center', lineHeight: 21 },
-  speechArrow: { position: 'absolute', top: -8, alignSelf: 'center', width: 0, height: 0, borderLeftWidth: 8, borderRightWidth: 8, borderBottomWidth: 8, borderLeftColor: 'transparent', borderRightColor: 'transparent', borderBottomColor: '#fff' },
-  tabs: { flexDirection: 'row', backgroundColor: '#F4F4F5', borderRadius: 14, padding: 4, marginBottom: 24, width: '100%' },
-  tab: { flex: 1, paddingVertical: 10, borderRadius: 10, alignItems: 'center' },
-  tabActive: { backgroundColor: '#fff', shadowColor: '#000', shadowOpacity: 0.05, shadowRadius: 4, elevation: 2 },
-  tabText: { fontSize: 14, fontWeight: '500', color: '#A1A1AA' },
-  tabTextActive: { color: '#7C3AED', fontWeight: '600' },
-  form: { width: '100%', gap: 14 },
-  inputWrap: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#fff', borderRadius: 14, paddingHorizontal: 14, borderWidth: 1, borderColor: '#F4F4F5' },
-  inputIcon: { marginRight: 10 },
-  input: { flex: 1, fontSize: 15, color: '#18181B', paddingVertical: 14 },
-  eyeBtn: { padding: 4 },
-  forgotBtn: { alignSelf: 'flex-end' },
-  forgotText: { fontSize: 13, color: '#8B5CF6' },
-  submitBtn: { paddingVertical: 16, borderRadius: 14, alignItems: 'center' },
-  submitText: { color: '#fff', fontSize: 16, fontWeight: '600' },
-  divider: { flexDirection: 'row', alignItems: 'center', gap: 12, marginVertical: 8 },
-  dividerLine: { flex: 1, height: 1, backgroundColor: '#E5E7EB' },
-  dividerText: { fontSize: 13, color: '#A1A1AA' },
-  socialRow: { flexDirection: 'row', justifyContent: 'center', gap: 16 },
-  socialBtn: { width: 52, height: 52, borderRadius: 14, backgroundColor: '#fff', justifyContent: 'center', alignItems: 'center', borderWidth: 1, borderColor: '#F4F4F5' },
-});
+/**
+ * This is the screen the mini-games exist to improve.
+ *
+ * It has the most typing and the smallest targets in the app, and it is now
+ * shown AFTER the games, so by the time a user reaches it their measured
+ * touch-target and text-size adaptation is already active. Every control here
+ * therefore sizes from `minTouchTarget` rather than from a fixed number —
+ * hardcoding 44 would throw away the whole point of measuring.
+ */
+function makeStyles(t) {
+  const { colors: c, font, minTouchTarget: tap } = t;
+
+  return StyleSheet.create({
+    container: { flex: 1 },
+    gradient: { flex: 1 },
+    scroll: { paddingHorizontal: 28, paddingTop: Platform.OS === 'ios' ? 70 : 50, paddingBottom: 40, alignItems: 'center' },
+    mascotWrap: { marginBottom: 8 },
+    speechBubble: {
+      backgroundColor: c.surface, paddingHorizontal: 20, paddingVertical: 12, borderRadius: 20,
+      marginBottom: 24, maxWidth: '85%', borderWidth: 1, borderColor: c.cardBorder,
+    },
+    speechText: { fontSize: font(15), color: c.textPrimary, textAlign: 'center', lineHeight: font(21) },
+    speechArrow: {
+      position: 'absolute', top: -8, alignSelf: 'center', width: 0, height: 0,
+      borderLeftWidth: 8, borderRightWidth: 8, borderBottomWidth: 8,
+      borderLeftColor: 'transparent', borderRightColor: 'transparent', borderBottomColor: c.surface,
+    },
+    tabs: {
+      flexDirection: 'row', backgroundColor: c.surfaceAlt, borderRadius: 14,
+      padding: 4, marginBottom: 24, width: '100%',
+    },
+    tab: { flex: 1, minHeight: tap, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
+    tabActive: { backgroundColor: c.surface, borderWidth: 1, borderColor: c.cardBorder },
+    tabText: { fontSize: font(14), fontWeight: '500', color: c.textSecondary },
+    tabTextActive: { color: c.primary, fontWeight: '700' },
+    form: { width: '100%', gap: 14 },
+    inputWrap: {
+      flexDirection: 'row', alignItems: 'center', backgroundColor: c.surface, borderRadius: 14,
+      paddingHorizontal: 14, borderWidth: 1, borderColor: c.cardBorder, minHeight: tap + 8,
+    },
+    inputIcon: { marginRight: 10 },
+    input: { flex: 1, fontSize: font(15), color: c.textPrimary, paddingVertical: 14 },
+    eyeBtn: { minWidth: tap, minHeight: tap, alignItems: 'center', justifyContent: 'center' },
+    forgotBtn: { alignSelf: 'flex-end', minHeight: tap, justifyContent: 'center' },
+    forgotText: { fontSize: font(13), color: c.primary, fontWeight: '600' },
+    submitBtn: { minHeight: tap + 8, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
+    submitText: { color: '#fff', fontSize: font(16), fontWeight: '600' },
+    divider: { flexDirection: 'row', alignItems: 'center', gap: 12, marginVertical: 8 },
+    dividerLine: { flex: 1, height: 1, backgroundColor: c.cardBorder },
+    dividerText: { fontSize: font(13), color: c.textMuted },
+    socialRow: { flexDirection: 'row', justifyContent: 'center', gap: 16 },
+    socialBtn: {
+      width: Math.max(52, tap), height: Math.max(52, tap), borderRadius: 14,
+      backgroundColor: c.surface, justifyContent: 'center', alignItems: 'center',
+      borderWidth: 1, borderColor: c.cardBorder,
+    },
+  });
+}

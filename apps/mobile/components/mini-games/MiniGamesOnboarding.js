@@ -160,10 +160,10 @@ export default function MiniGamesOnboarding({ userId, onSessionFinished }) {
 const s = StyleSheet.create({
   container: { flex: 1 },
   progress: { position: 'absolute', top: 0, left: 0, right: 0, alignItems: 'center', paddingTop: 6, zIndex: 10 },
-  progressText: { fontSize: 11, fontWeight: '700', color: COLORS.ink, opacity: 0.5 },
+  progressText: { fontSize: 11, fontWeight: '700', color: COLORS.inkMuted },
   pageWrap: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 28, gap: 14 },
   title: { fontSize: 22, fontWeight: '800', color: COLORS.ink, textAlign: 'center', marginTop: 4 },
-  body: { fontSize: 14, color: COLORS.ink, opacity: 0.75, textAlign: 'center', lineHeight: 21 },
-  bodyMuted: { fontSize: 12.5, color: COLORS.ink, opacity: 0.5, textAlign: 'center', lineHeight: 18 },
+  body: { fontSize: 14, color: COLORS.inkBody, textAlign: 'center', lineHeight: 21 },
+  bodyMuted: { fontSize: 12.5, color: COLORS.inkMuted, textAlign: 'center', lineHeight: 18 },
   actions: { marginTop: 10, gap: 10, alignSelf: 'stretch' },
 });

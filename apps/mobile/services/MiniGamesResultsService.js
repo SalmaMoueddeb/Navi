@@ -1,4 +1,4 @@
-const BACKEND_URL = 'http://192.168.1.117:8000';
+const MINI_GAMES_SYNC_PATH = '/api/v1/mini-games';
 
 const RESULTS_STORAGE_KEY = '@navi/mini_games_results';
 const RESULTS_SCHEMA_VERSION = 1;
@@ -105,19 +105,34 @@ async function clearResultsLocally(storage) {
   await storage.removeItem(RESULTS_STORAGE_KEY);
 }
 
-async function sendResults(aggregate) {
+/**
+ * Hand the session to the sync queue.
+ *
+ * This used to be a bare `fetch` at a hardcoded LAN address with the response
+ * discarded, which on a phone is indistinguishable from not sending at all —
+ * and the games now run BEFORE login, so at this point there is usually no
+ * session to authenticate with yet. The queue holds the session until the user
+ * has an account and the network is up, then sends it exactly once.
+ *
+ * No dedupe key: each play is its own event and must land on its own.
+ *
+ * The queue is required lazily rather than imported, because this module is
+ * loaded by check scripts running under plain Node, where the React Native
+ * dependency graph behind it does not resolve. `enqueue` is injectable for the
+ * same reason.
+ */
+async function sendResults(aggregate, { enqueue = null } = {}) {
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 8000);
-    await fetch(`${BACKEND_URL}/api/v1/mini-games`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(aggregate),
-      signal: controller.signal,
+    const send = enqueue || require('./naviSyncClient').enqueueSync;
+    await send({
+      path: MINI_GAMES_SYNC_PATH,
+      body: aggregate,
+      // The user may not be signed in yet; claimAnonymousSync re-stamps
+      // `userId` when they are, so this never has to be replayed.
+      requiresAuth: true,
     });
-    clearTimeout(timeoutId);
   } catch (e) {
-    console.debug('Navi mini-games send error:', e.message);
+    console.debug('Navi mini-games queue error:', e.message);
   }
 }
 
@@ -132,7 +147,7 @@ module.exports = {
   saveResultsLocally,
   loadResultsLocally,
   clearResultsLocally,
-  BACKEND_URL,
+  MINI_GAMES_SYNC_PATH,
   RESULTS_STORAGE_KEY,
   RESULTS_SCHEMA_VERSION,
   MAX_PREVIOUS_SESSIONS,
