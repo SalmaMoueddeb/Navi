@@ -10,7 +10,7 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Keyboard,
@@ -31,12 +31,23 @@ import {
   requestSnapshotJs,
 } from '@/components/webview/naviAgentScripts';
 import { BROWSER_INJECTED_SCRIPT } from '@/components/webview/naviInjectedScripts';
+import { BRAND_COLORS } from '@/constants/brandColors';
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { analyzePage } from '@/services/NaviPageAnalysis';
 import { NaviBrowserAgent } from '@/services/NaviBrowserAgent';
+import { registerBrowserHost, submitUserTurn } from '@/services/NaviBrowserConversation';
+import {
+  appendMessage,
+  isVoiceConversation,
+  reportAgentOutcome,
+  rewriteStaleNavDenial,
+} from '@/services/naviChatSession';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { subscribePendingTask, takePendingTask } from '@/services/naviTaskHandoff';
 import NaviAgentOverlay from './NaviAgentOverlay';
+import NaviChatDock from './NaviChatDock';
 import NaviMascot from './NaviMascot';
+import naviVoice from './NaviVoice';
 
 // ── Constants ──────────────────────────────
 
@@ -48,14 +59,14 @@ const SNAPSHOT_TIMEOUT_MS = 4000;
 
 // Popular sites shortcuts
 const POPULAR_SITES = [
-  { name: 'YouTube', url: 'https://youtube.com', icon: 'logo-youtube', color: '#FF0000' },
-  { name: 'Facebook', url: 'https://facebook.com', icon: 'logo-facebook', color: '#1877F2' },
-  { name: 'Twitter', url: 'https://twitter.com', icon: 'logo-twitter', color: '#1DA1F2' },
-  { name: 'Instagram', url: 'https://instagram.com', icon: 'logo-instagram', color: '#E4405F' },
-  { name: 'Wikipedia', url: 'https://wikipedia.org', icon: 'book-outline', color: '#000000' },
-  { name: 'Amazon', url: 'https://amazon.com', icon: 'logo-amazon', color: '#FF9900' },
-  { name: 'GitHub', url: 'https://github.com', icon: 'logo-github', color: '#181717' },
-  { name: 'Reddit', url: 'https://reddit.com', icon: 'logo-reddit', color: '#FF4500' },
+  { name: 'YouTube', url: 'https://youtube.com', icon: 'logo-youtube', color: BRAND_COLORS.youtube },
+  { name: 'Facebook', url: 'https://facebook.com', icon: 'logo-facebook', color: BRAND_COLORS.facebook },
+  { name: 'Twitter', url: 'https://twitter.com', icon: 'logo-twitter', color: BRAND_COLORS.twitter },
+  { name: 'Instagram', url: 'https://instagram.com', icon: 'logo-instagram', color: BRAND_COLORS.instagram },
+  { name: 'Wikipedia', url: 'https://wikipedia.org', icon: 'book-outline', color: BRAND_COLORS.wikipedia },
+  { name: 'Amazon', url: 'https://amazon.com', icon: 'logo-amazon', color: BRAND_COLORS.amazon },
+  { name: 'GitHub', url: 'https://github.com', icon: 'logo-github', color: BRAND_COLORS.github },
+  { name: 'Reddit', url: 'https://reddit.com', icon: 'logo-reddit', color: BRAND_COLORS.reddit },
 ];
 
 // Search suggestions
@@ -96,6 +107,10 @@ function parseInput(input) {
 // ── Main Component ─────────────────────────
 
 export default function BrowserScreen() {
+  const { tokens } = useNaviTheme();
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
+  const { colors } = tokens;
+
   const webViewRef = useRef(null);
   const [currentUrl, setCurrentUrl] = useState(null);
   const [inputValue, setInputValue] = useState('');
@@ -110,6 +125,7 @@ export default function BrowserScreen() {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [pageSummary, setPageSummary] = useState(null);
   const [agentState, setAgentState] = useState(null);
+  const [chatDockOpen, setChatDockOpen] = useState(false);
   // Resolver for the snapshot currently being awaited, or null. A ref rather
   // than state because resolving it must not wait for a re-render.
   const pendingSnapshot = useRef(null);
@@ -309,7 +325,10 @@ export default function BrowserScreen() {
     try {
       const snapshot = await captureSnapshot('analysis');
       if (!snapshot || snapshot.error || !snapshot.html) {
-        setPageSummary({ error: 'Navi n’a pas pu lire cette page.' });
+        setPageSummary({
+          error:
+            'Navi n’a pas pu se brancher sur cette page pour l’expliquer. Vous pouvez continuer à la main.',
+        });
         return;
       }
 
@@ -333,10 +352,15 @@ export default function BrowserScreen() {
   const startAgentForTask = useCallback(async (agent5Output) => {
     if (!agent5Output) return;
     // One session at a time. A second handoff while one is running would mean
-    // two loops injecting into the same WebView.
-    if (agentRef.current && ['running', 'paused'].includes(agentRef.current.status)) {
+    // two loops injecting into the same WebView. `canContinue` covers the case
+    // the status alone misses: an agent parked on a question is still live.
+    const live = agentRef.current;
+    if (live && (['running', 'paused'].includes(live.status) || live.isAwaitingUser)) {
       return;
     }
+
+    // Drop contradictory "I can't navigate" bubbles before the WebView acts.
+    rewriteStaleNavDenial(agent5Output);
 
     const agent = new NaviBrowserAgent({
       inject: (js) => webViewRef.current?.injectJavaScript(js),
@@ -349,10 +373,50 @@ export default function BrowserScreen() {
         setPageSummary(null);
       },
       onStateChange: setAgentState,
+      // The agent's question goes into the conversation, on the surface the
+      // user is actually looking at. It used to be set as a status string on a
+      // floating sheet whose only button was "continuer moi-même" — a question
+      // with no way to answer it.
+      onAskUser: (question) => {
+        appendMessage({ role: 'navi', text: question });
+        // A question the user cannot hear is a question that stops the
+        // conversation: they are watching the page, not the transcript behind
+        // the sheet, and the agent is parked until they answer.
+        if (isVoiceConversation()) naviVoice.chatResponse(question);
+      },
+      // A run the user restarted by talking. Nobody is awaiting it, so this is
+      // the only place its outcome can reach the transcript.
+      onFollowUp: (result) => reportAgentOutcome(result, { task: agent5Output }),
+      // The injected script runs inside the page and cannot reach the theme, so
+      // the one mark the agent draws on a page is handed its colour from here.
+      highlightColor: colors.primary,
     });
     agentRef.current = agent;
-    await agent.start(agent5Output);
-  }, []);
+
+    const result = await agent.start(agent5Output);
+
+    // THE 8 -> 5 RETURN LEG. The run is over; the conversation is where the user
+    // finds out how it went. Without this the agent finished silently on a tab
+    // the user may already have left.
+    reportAgentOutcome(result, { task: agent5Output });
+  }, [colors.primary]);
+
+  /**
+   * Make this screen reachable by anything the user says, anywhere.
+   *
+   * The floating mic lives in the root layout, above the tab navigator, and the
+   * chat tab is a sibling — neither can see this component tree. Registering
+   * with the conversation singleton is what lets a spoken "montre-moi les
+   * dentistes" reach the agent that is looking at med.tn.
+   */
+  useEffect(() => {
+    return registerBrowserHost({
+      getAgent: () => agentRef.current,
+      getPageContext: () => agentRef.current?.getPageContext() || null,
+      isPageOpen: () => !!currentUrl && !hasError,
+      startTask: startAgentForTask,
+    });
+  }, [startAgentForTask, currentUrl, hasError]);
 
   useEffect(() => {
     const consume = (pending) => {
@@ -403,14 +467,14 @@ export default function BrowserScreen() {
           {/* Search bar */}
           <View style={s.searchBarContainer}>
             <View style={s.searchBar}>
-              <Ionicons name="search-outline" size={20} color="#71717A" style={s.searchIcon} />
+              <Ionicons name="search-outline" size={20} color={colors.textMuted} style={s.searchIcon} />
               <TextInput
                 style={s.searchInput}
                 value={inputValue}
                 onChangeText={setInputValue}
                 onSubmitEditing={() => handleSearch(inputValue)}
                 placeholder="Rechercher ou saisir une URL"
-                placeholderTextColor="#A1A1AA"
+                placeholderTextColor={colors.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
                 returnKeyType="search"
@@ -418,7 +482,7 @@ export default function BrowserScreen() {
               />
               {inputValue.length > 0 && (
                 <TouchableOpacity onPress={() => setInputValue('')} style={s.clearBtn}>
-                  <Ionicons name="close-circle" size={20} color="#A1A1AA" />
+                  <Ionicons name="close-circle" size={20} color={colors.textMuted} />
                 </TouchableOpacity>
               )}
             </View>
@@ -432,9 +496,9 @@ export default function BrowserScreen() {
                     style={s.suggestionItem}
                     onPress={() => handleSearch(suggestion)}
                   >
-                    <Ionicons name="search-outline" size={16} color="#1877F2" />
+                    <Ionicons name="search-outline" size={16} color={colors.primary} />
                     <Text style={s.suggestionText}>{suggestion}</Text>
-                    <Ionicons name="arrow-forward" size={14} color="#D4D4D8" />
+                    <Ionicons name="arrow-forward" size={14} color={colors.textMuted} />
                   </TouchableOpacity>
                 ))}
               </View>
@@ -474,7 +538,7 @@ export default function BrowserScreen() {
           <Ionicons
             name={errorInfo.type === 'http' ? 'cloud-offline-outline' : 'warning-outline'}
             size={64}
-            color="#EF4444"
+            color={colors.error}
           />
           <Text style={s.errorTitle}>
             {errorInfo.type === 'http'
@@ -487,11 +551,11 @@ export default function BrowserScreen() {
 
           <View style={s.errorActions}>
             <TouchableOpacity style={s.errorBtn} onPress={handleReload}>
-              <Ionicons name="refresh-outline" size={20} color="#1877F2" />
+              <Ionicons name="refresh-outline" size={20} color={colors.primary} />
               <Text style={s.errorBtnText}>Réessayer</Text>
             </TouchableOpacity>
             <TouchableOpacity style={[s.errorBtn, s.errorBtnSecondary]} onPress={handleHome}>
-              <Ionicons name="home-outline" size={20} color="#71717A" />
+              <Ionicons name="home-outline" size={20} color={colors.textMuted} />
               <Text style={[s.errorBtnText, s.errorBtnTextSecondary]}>Accueil</Text>
             </TouchableOpacity>
           </View>
@@ -500,13 +564,13 @@ export default function BrowserScreen() {
         {/* Bottom nav bar */}
         <View style={s.navBar}>
           <TouchableOpacity onPress={handleGoBack} disabled={!canGoBack} style={s.navBtn}>
-            <Ionicons name="chevron-back" size={24} color={canGoBack ? "#1877F2" : '#D4D4D8'} />
+            <Ionicons name="chevron-back" size={24} color={canGoBack ? colors.primary : colors.textMuted} />
           </TouchableOpacity>
           <TouchableOpacity onPress={handleHome} style={s.navBtn}>
-            <Ionicons name="home-outline" size={22} color="#1877F2" />
+            <Ionicons name="home-outline" size={22} color={colors.primary} />
           </TouchableOpacity>
           <TouchableOpacity onPress={handleReload} style={s.navBtn}>
-            <Ionicons name="refresh" size={22} color="#1877F2" />
+            <Ionicons name="refresh" size={22} color={colors.primary} />
           </TouchableOpacity>
         </View>
       </View>
@@ -527,20 +591,20 @@ export default function BrowserScreen() {
       {/* Mini address bar when browsing */}
       <View style={s.miniAddressBar}>
         <TouchableOpacity onPress={handleHome} style={s.homeBtn}>
-          <Ionicons name="search-outline" size={20} color="#1877F2" />
+          <Ionicons name="search-outline" size={20} color={colors.primary} />
         </TouchableOpacity>
         <View style={s.miniUrlDisplay}>
           <Ionicons
             name={currentUrl?.startsWith('https') ? 'lock-closed' : 'globe-outline'}
             size={14}
-            color={currentUrl?.startsWith('https') ? '#22C55E' : '#71717A'}
+            color={currentUrl?.startsWith('https') ? colors.success : colors.textMuted}
           />
           <Text style={s.miniUrlText} numberOfLines={1}>
             {getDisplayUrl(currentUrl)}
           </Text>
         </View>
         {isLoading && (
-          <ActivityIndicator size="small" color="#1877F2" />
+          <ActivityIndicator size="small" color={colors.primary} />
         )}
       </View>
 
@@ -564,9 +628,10 @@ export default function BrowserScreen() {
         onHttpError={onHttpError}
         onShouldStartLoadWithRequest={onShouldStartLoadWithRequest}
         onMessage={onMessage}
-        // The agent script only defines window.__navi; it observes nothing and
-        // sends nothing until this screen calls into it.
-        injectedJavaScript={BROWSER_INJECTED_SCRIPT + NAVI_AGENT_SCRIPT}
+        // The agent script must be injected before content loads so window.__navi
+        // is available immediately, preventing timeouts on slow pages.
+        injectedJavaScriptBeforeContentLoaded={NAVI_AGENT_SCRIPT}
+        injectedJavaScript={BROWSER_INJECTED_SCRIPT}
         startInLoadingState
         allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
         // Pinch-zoom. iOS (WKWebView) takes its cue from the page viewport, which
@@ -589,7 +654,7 @@ export default function BrowserScreen() {
           <Ionicons
             name="chevron-back"
             size={24}
-            color={canGoBack ? "#1877F2" : '#D4D4D8'}
+            color={canGoBack ? colors.primary : colors.textMuted}
           />
         </TouchableOpacity>
 
@@ -601,21 +666,21 @@ export default function BrowserScreen() {
           <Ionicons
             name="chevron-forward"
             size={24}
-            color={canGoForward ? "#1877F2" : '#D4D4D8'}
+            color={canGoForward ? colors.primary : colors.textMuted}
           />
         </TouchableOpacity>
 
         <TouchableOpacity onPress={handleHome} style={s.navBtn}>
-          <Ionicons name="home-outline" size={22} color="#1877F2" />
+          <Ionicons name="home-outline" size={22} color={colors.primary} />
         </TouchableOpacity>
 
         {isLoading ? (
           <TouchableOpacity onPress={handleStop} style={s.navBtn}>
-            <Ionicons name="close" size={24} color="#EF4444" />
+            <Ionicons name="close" size={24} color={colors.error} />
           </TouchableOpacity>
         ) : (
           <TouchableOpacity onPress={handleReload} style={s.navBtn}>
-            <Ionicons name="refresh" size={22} color="#1877F2" />
+            <Ionicons name="refresh" size={22} color={colors.primary} />
           </TouchableOpacity>
         )}
 
@@ -630,9 +695,9 @@ export default function BrowserScreen() {
           accessibilityState={{ disabled: isAnalyzing, busy: isAnalyzing }}
         >
           {isAnalyzing ? (
-            <ActivityIndicator size="small" color="#7B61FF" />
+            <ActivityIndicator size="small" color={colors.primary} />
           ) : (
-            <Ionicons name="help-circle-outline" size={24} color="#7B61FF" />
+            <Ionicons name="help-circle-outline" size={24} color={colors.primary} />
           )}
         </TouchableOpacity>
       </View>
@@ -643,7 +708,7 @@ export default function BrowserScreen() {
             <Ionicons
               name={pageSummary.error ? 'alert-circle-outline' : 'sparkles-outline'}
               size={18}
-              color={pageSummary.error ? '#EF4444' : '#7B61FF'}
+              color={pageSummary.error ? colors.error : colors.primary}
             />
             <Text style={s.summaryTitle}>
               {pageSummary.error ? 'Impossible d’expliquer' : 'Cette page'}
@@ -654,7 +719,7 @@ export default function BrowserScreen() {
               accessibilityRole="button"
               accessibilityLabel="Fermer l’explication"
             >
-              <Ionicons name="close" size={20} color="#71717A" />
+              <Ionicons name="close" size={20} color={colors.textMuted} />
             </TouchableOpacity>
           </View>
           <Text style={s.summaryText}>
@@ -665,294 +730,323 @@ export default function BrowserScreen() {
 
       <NaviAgentOverlay
         state={agentState}
+        dockOpen={chatDockOpen}
         onStop={() => agentRef.current?.stop()}
         onPause={() => agentRef.current?.pause()}
         onResume={() => agentRef.current?.resume()}
         onDismiss={() => {
+          // Dismissing a question is the user declining to answer it. The loop
+          // is parked on a promise nothing else will resolve, so it has to be
+          // stopped rather than abandoned — otherwise the busy claim is held
+          // for the rest of the session and the WebView keeps a highlight on it.
+          agentRef.current?.stop('Vous reprenez la main.');
           agentRef.current = null;
           setAgentState(null);
         }}
       />
+
+      {/* Sole conversation composer on this tab. Agent answers go here — the
+          overlay is status/controls only, so the two never fight as modals. */}
+      <NaviChatDock onOpenTask={startAgentForTask} onOpenChange={setChatDockOpen} />
     </View>
   );
 }
 
 // ── Styles ─────────────────────────────────
 
-const s = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#FAFAFF',
-  },
+/**
+ * Styles from the live accessibility tokens.
+ *
+ * WHY THIS WAS THE WORST FILE IN THE APP FOR THIS. It held 60 colour literals
+ * and fixed font sizes in a module-level StyleSheet, so the Navigator tab — the
+ * one this whole feature makes central — honoured neither dark mode nor the
+ * user's text size. Someone who set "grand texte" got it everywhere except the
+ * screen where they read web pages.
+ */
+function makeStyles(t) {
+  const { colors: c, font, minTouchTarget: tap } = t;
+  return StyleSheet.create({
+    container: {
+      flex: 1,
+      backgroundColor: c.background,
+    },
 
-  // Home screen
-  homeContainer: {
-    flex: 1,
-  },
-  homeContent: {
-    paddingTop: Platform.OS === 'ios' ? 70 : 50,
-    paddingHorizontal: 20,
-    paddingBottom: 40,
-  },
-  mascotContainer: {
-    alignItems: 'center',
-    marginBottom: 32,
-  },
-  welcomeTitle: {
-    fontSize: 22,
-    fontWeight: '600',
-    color: '#1E1B4B',
-    marginTop: 16,
-  },
+    // Home screen
+    homeContainer: {
+      flex: 1,
+    },
+    homeContent: {
+      paddingTop: Platform.OS === 'ios' ? 70 : 50,
+      paddingHorizontal: 20,
+      paddingBottom: 40,
+    },
+    mascotContainer: {
+      alignItems: 'center',
+      marginBottom: 32,
+    },
+    welcomeTitle: {
+      fontSize: font(22),
+      fontWeight: '600',
+      color: c.textPrimary,
+      marginTop: 16,
+    },
 
-  // Search bar
-  searchBarContainer: {
-    marginBottom: 32,
-  },
-  searchBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#fff',
-    borderRadius: 16,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    borderWidth: 2,
-    borderColor: '#F4F4F5',
-    shadowColor: "#1877F2",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.05,
-    shadowRadius: 8,
-    elevation: 2,
-  },
-  searchIcon: {
-    marginRight: 10,
-  },
-  searchInput: {
-    flex: 1,
-    fontSize: 16,
-    color: '#18181B',
-    padding: 0,
-  },
-  clearBtn: {
-    padding: 4,
-  },
+    // Search bar
+    searchBarContainer: {
+      marginBottom: 32,
+    },
+    searchBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: c.surface,
+      borderRadius: 16,
+      paddingHorizontal: 16,
+      paddingVertical: 14,
+      borderWidth: 2,
+      borderColor: c.cardBorder,
+      shadowColor: '#000',
+      shadowOffset: { width: 0, height: 2 },
+      shadowOpacity: 0.05,
+      shadowRadius: 8,
+      elevation: 2,
+    },
+    searchIcon: {
+      marginRight: 10,
+    },
+    searchInput: {
+      flex: 1,
+      fontSize: font(16),
+      color: c.textPrimary,
+      padding: 0,
+    },
+    clearBtn: {
+      padding: 4,
+    },
 
-  // Suggestions
-  suggestionsContainer: {
-    marginTop: 8,
-    backgroundColor: '#fff',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#F4F4F5',
-    overflow: 'hidden',
-  },
-  suggestionItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 14,
-    gap: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#F4F4F5',
-  },
-  suggestionText: {
-    flex: 1,
-    fontSize: 15,
-    color: '#3F3F46',
-  },
+    // Suggestions
+    suggestionsContainer: {
+      marginTop: 8,
+      backgroundColor: c.surface,
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: c.cardBorder,
+      overflow: 'hidden',
+    },
+    suggestionItem: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      padding: 14,
+      gap: 12,
+      borderBottomWidth: 1,
+      borderBottomColor: c.cardBorder,
+    },
+    suggestionText: {
+      flex: 1,
+      fontSize: font(15),
+      color: c.textSecondary,
+    },
 
-  // Popular sites
-  popularContainer: {
-    marginTop: 16,
-  },
-  sectionTitle: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#71717A',
-    marginBottom: 16,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  popularGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 12,
-  },
-  popularSite: {
-    width: '22%',
-    alignItems: 'center',
-    gap: 8,
-  },
-  popularIcon: {
-    width: 56,
-    height: 56,
-    borderRadius: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  popularName: {
-    fontSize: 11,
-    color: '#71717A',
-    textAlign: 'center',
-  },
+    // Popular sites
+    popularContainer: {
+      marginTop: 16,
+    },
+    sectionTitle: {
+      fontSize: font(14),
+      fontWeight: '600',
+      color: c.textMuted,
+      marginBottom: 16,
+      textTransform: 'uppercase',
+      letterSpacing: 0.5,
+    },
+    popularGrid: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 12,
+    },
+    popularSite: {
+      width: '22%',
+      alignItems: 'center',
+      gap: 8,
+    },
+    popularIcon: {
+      width: 56,
+      height: 56,
+      borderRadius: 16,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    popularName: {
+      fontSize: font(11),
+      color: c.textMuted,
+      textAlign: 'center',
+    },
 
-  // Progress bar
-  progressBar: {
-    height: 3,
-    width: '100%',
-    backgroundColor: '#F4F4F5',
-    position: 'absolute',
-    top: Platform.OS === 'ios' ? 95 : 75,
-    zIndex: 10,
-  },
-  progressFill: {
-    height: '100%',
-    backgroundColor: "#1877F2",
-    borderRadius: 2,
-  },
+    // Progress bar
+    progressBar: {
+      height: 3,
+      width: '100%',
+      backgroundColor: c.surfaceAlt,
+      position: 'absolute',
+      top: Platform.OS === 'ios' ? 95 : 75,
+      zIndex: 10,
+    },
+    progressFill: {
+      height: '100%',
+      backgroundColor: c.primary,
+      borderRadius: 2,
+    },
 
-  // Mini address bar (when browsing)
-  miniAddressBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingTop: Platform.OS === 'ios' ? 60 : 40,
-    paddingBottom: 10,
-    paddingHorizontal: 12,
-    backgroundColor: '#fff',
-    borderBottomWidth: 1,
-    borderBottomColor: '#F4F4F5',
-    gap: 10,
-  },
-  homeBtn: {
-    padding: 6,
-  },
-  miniUrlDisplay: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: '#F4F4F5',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 10,
-  },
-  miniUrlText: {
-    flex: 1,
-    fontSize: 13,
-    color: '#71717A',
-  },
+    // Mini address bar (when browsing)
+    miniAddressBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingTop: Platform.OS === 'ios' ? 60 : 40,
+      paddingBottom: 10,
+      paddingHorizontal: 12,
+      backgroundColor: c.surface,
+      borderBottomWidth: 1,
+      borderBottomColor: c.cardBorder,
+      gap: 10,
+    },
+    homeBtn: {
+      padding: 6,
+    },
+    miniUrlDisplay: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      backgroundColor: c.surfaceAlt,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderRadius: 10,
+    },
+    miniUrlText: {
+      flex: 1,
+      fontSize: font(13),
+      color: c.textMuted,
+    },
 
-  // WebView
-  webview: {
-    flex: 1,
-    backgroundColor: '#fff',
-  },
+    // WebView
+    //
+    // Stays light regardless of scheme: this is the backdrop behind a
+    // third-party page, and a dark one flashes black between navigations and
+    // shows through any site with a transparent background. Page-level dark
+    // mode is the injected `colorSchemeScript`'s job, inside the document.
+    webview: {
+      flex: 1,
+      backgroundColor: '#fff',
+    },
 
-  // Bottom navigation bar
-  navBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-around',
-    paddingVertical: 8,
-    paddingBottom: Platform.OS === 'ios' ? 24 : 8,
-    backgroundColor: '#fff',
-    borderTopWidth: 1,
-    borderTopColor: '#F4F4F5',
-  },
-  navBtn: {
-    padding: 8,
-    borderRadius: 8,
-    minWidth: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+    // Bottom navigation bar
+    navBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-around',
+      paddingVertical: 8,
+      paddingBottom: Platform.OS === 'ios' ? 24 : 8,
+      backgroundColor: c.surface,
+      borderTopWidth: 1,
+      borderTopColor: c.cardBorder,
+    },
+    navBtn: {
+      padding: 8,
+      borderRadius: 8,
+      minWidth: tap,
+      minHeight: tap,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
 
-  // Error state
-  errorContainer: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 32,
-  },
-  errorTitle: {
-    fontSize: 20,
-    fontWeight: '600',
-    color: '#1E1B4B',
-    marginTop: 16,
-    textAlign: 'center',
-  },
-  errorMessage: {
-    fontSize: 15,
-    color: '#71717A',
-    marginTop: 8,
-    textAlign: 'center',
-    lineHeight: 22,
-  },
-  errorActions: {
-    flexDirection: 'row',
-    gap: 12,
-    marginTop: 24,
-  },
-  errorBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: '#EDE9FE',
-    paddingHorizontal: 20,
-    paddingVertical: 12,
-    borderRadius: 12,
-  },
-  errorBtnSecondary: {
-    backgroundColor: '#F4F4F5',
-  },
-  errorBtnText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#8B5CF6',
-  },
-  errorBtnTextSecondary: {
-    color: '#71717A',
-  },
+    // Error state
+    errorContainer: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingHorizontal: 32,
+    },
+    errorTitle: {
+      fontSize: font(20),
+      fontWeight: '600',
+      color: c.textPrimary,
+      marginTop: 16,
+      textAlign: 'center',
+    },
+    errorMessage: {
+      fontSize: font(15),
+      color: c.textMuted,
+      marginTop: 8,
+      textAlign: 'center',
+      lineHeight: font(22),
+    },
+    errorActions: {
+      flexDirection: 'row',
+      gap: 12,
+      marginTop: 24,
+    },
+    errorBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      minHeight: tap,
+      backgroundColor: c.surfaceAlt,
+      paddingHorizontal: 20,
+      paddingVertical: 12,
+      borderRadius: 12,
+    },
+    errorBtnSecondary: {
+      backgroundColor: c.surfaceAlt,
+    },
+    errorBtnText: {
+      fontSize: font(15),
+      fontWeight: '600',
+      color: c.primary,
+    },
+    errorBtnTextSecondary: {
+      color: c.textMuted,
+    },
 
-  // Page explanation sheet
-  summarySheet: {
-    position: 'absolute',
-    left: 12,
-    right: 12,
-    bottom: 76,
-    backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    padding: 16,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: '#E4E4E7',
-    // Floats over an arbitrary third-party page, so it needs enough elevation to
-    // read as part of Navi rather than part of the site.
-    shadowColor: '#000',
-    shadowOpacity: 0.18,
-    shadowRadius: 16,
-    shadowOffset: { width: 0, height: 6 },
-    elevation: 8,
-  },
-  summaryHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 8,
-  },
-  summaryTitle: {
-    flex: 1,
-    fontSize: 15,
-    fontWeight: '700',
-    color: '#18181B',
-  },
-  summaryClose: {
-    minWidth: 44,
-    minHeight: 44,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  summaryText: {
-    fontSize: 15,
-    lineHeight: 23,
-    color: '#3F3F46',
-  },
-});
+    // Page explanation sheet
+    summarySheet: {
+      position: 'absolute',
+      left: 12,
+      right: 12,
+      bottom: 76,
+      backgroundColor: c.surface,
+      borderRadius: 16,
+      padding: 16,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.cardBorder,
+      // Floats over an arbitrary third-party page, so it needs enough elevation to
+      // read as part of Navi rather than part of the site.
+      shadowColor: '#000',
+      shadowOpacity: 0.18,
+      shadowRadius: 16,
+      shadowOffset: { width: 0, height: 6 },
+      elevation: 8,
+    },
+    summaryHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      marginBottom: 8,
+    },
+    summaryTitle: {
+      flex: 1,
+      fontSize: font(15),
+      fontWeight: '700',
+      color: c.textPrimary,
+    },
+    summaryClose: {
+      minWidth: tap,
+      minHeight: tap,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    summaryText: {
+      fontSize: font(15),
+      lineHeight: font(23),
+      color: c.textSecondary,
+    },
+  });
+}

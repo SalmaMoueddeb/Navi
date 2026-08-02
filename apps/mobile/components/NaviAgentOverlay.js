@@ -1,40 +1,28 @@
 /**
- * NAVI — what the browser agent is doing, always on screen while it runs.
+ * NAVI — compact status bar while the browser agent runs.
  *
- * Three jobs, and none of them is decoration:
+ * Jobs:
+ *   1. Narrate the current step in plain French.
+ *   2. Keep Pause / Stop / Reprendre reachable.
+ *   3. Present the pre-payment stop as success, not an error.
  *
- *   1. Narrate the current step in plain French, so the user can follow without
- *      decoding a log.
- *   2. Keep Stop / Pause / Reprendre reachable at every moment — an agent with
- *      no visible off switch is not an assistant.
- *   3. Present the pre-payment stop as the task finishing its part, not as an
- *      error. Almost every task Agent 5 can hand over is a purchase; arriving
- *      at checkout is success.
+ * Answers live in `NaviChatDock` only. A second composer here stacked on top of
+ * the dock and forced two modals whenever the agent asked a question.
+ *
+ * WHY `awaitingUser` AND NOT `status === 'awaiting_user'`. That status is also
+ * set by the pre-payment stop, where the agent is not waiting for words — it is
+ * finished, and the remaining step is the user's on the page itself.
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import React from 'react';
+import React, { useMemo } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 
-const STATUS_COPY = {
-  running: { icon: 'play-circle', tone: 'active', title: 'Navi travaille' },
-  paused: { icon: 'pause-circle', tone: 'idle', title: 'En pause' },
-  awaiting_user: { icon: 'hand-left', tone: 'success', title: 'À vous' },
-  done: { icon: 'checkmark-circle', tone: 'success', title: 'Terminé' },
-  stuck: { icon: 'alert-circle', tone: 'warn', title: 'Navi n’avance plus' },
-  blocked: { icon: 'shield', tone: 'warn', title: 'Navi s’est arrêté' },
-  refused: { icon: 'close-circle', tone: 'warn', title: 'Non démarré' },
-  error: { icon: 'cloud-offline', tone: 'warn', title: 'Problème' },
-  budget: { icon: 'flag', tone: 'idle', title: 'Limite atteinte' },
-  stopped: { icon: 'stop-circle', tone: 'idle', title: 'Arrêté' },
-};
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { STATUS_COPY, toneColor } from '@/constants/naviAgentStatus';
 
-const TONE_COLOR = {
-  active: '#7B61FF',
-  success: '#16A34A',
-  warn: '#D97706',
-  idle: '#71717A',
-};
+/** Space reserved above the chat dock / tab bar when the dock is open. */
+export const AGENT_OVERLAY_DOCK_CLEARANCE = 280;
 
 export default function NaviAgentOverlay({
   state,
@@ -42,22 +30,30 @@ export default function NaviAgentOverlay({
   onPause,
   onResume,
   onDismiss,
+  /** When true, sit above the open chat dock instead of the tab bar. */
+  dockOpen = false,
 }) {
+  const { tokens } = useNaviTheme();
+  const styles = useMemo(() => makeStyles(tokens), [tokens]);
+
   if (!state || state.status === 'idle') return null;
 
   const meta = STATUS_COPY[state.status] || STATUS_COPY.running;
-  const color = TONE_COLOR[meta.tone] || TONE_COLOR.active;
-  const isLive = state.status === 'running' || state.status === 'paused';
+  const color = toneColor(meta.tone, tokens.colors);
+  const awaitingAnswer = !!state.awaitingUser;
+  const isLive = state.status === 'running' || state.status === 'paused' || awaitingAnswer;
   const isTerminal = !isLive;
+  // Dock is forced open while the agent waits for words — lift the status bar.
+  const bottom = dockOpen || awaitingAnswer ? AGENT_OVERLAY_DOCK_CLEARANCE : 72;
 
   return (
     <View
-      style={styles.sheet}
+      style={[styles.sheet, { bottom }]}
       accessibilityRole="summary"
       accessibilityLiveRegion="polite"
     >
       <View style={styles.header}>
-        <Ionicons name={meta.icon} size={22} color={color} />
+        <Ionicons name={meta.icon} size={20} color={color} />
         <Text style={[styles.title, { color }]}>{meta.title}</Text>
         {typeof state.steps === 'number' && state.stepBudget ? (
           <Text style={styles.steps}>
@@ -66,16 +62,35 @@ export default function NaviAgentOverlay({
         ) : null}
       </View>
 
-      <Text style={styles.message}>
+      <Text style={styles.message} numberOfLines={3}>
         {state.message || 'Navi prépare la prochaine étape…'}
       </Text>
 
       {state.task?.targetSite ? (
-        <Text style={styles.site}>{state.task.targetSite}</Text>
+        <Text style={styles.site} numberOfLines={1}>
+          {state.task.targetSite}
+        </Text>
+      ) : null}
+
+      {awaitingAnswer ? (
+        <Text style={styles.hint}>
+          Répondez dans la conversation ci-dessous.
+        </Text>
       ) : null}
 
       <View style={styles.actions}>
-        {isLive ? (
+        {awaitingAnswer ? (
+          <TouchableOpacity
+            style={[styles.btn, styles.btnSecondary]}
+            onPress={onStop}
+            accessibilityRole="button"
+            accessibilityLabel="Continuer moi-même"
+            accessibilityHint="Navi arrête et vous laisse la page"
+          >
+            <Ionicons name="hand-left" size={18} color={tokens.colors.textPrimary} />
+            <Text style={styles.btnSecondaryText}>Continuer moi-même</Text>
+          </TouchableOpacity>
+        ) : isLive ? (
           <>
             {state.status === 'paused' ? (
               <TouchableOpacity
@@ -84,7 +99,7 @@ export default function NaviAgentOverlay({
                 accessibilityRole="button"
                 accessibilityLabel="Reprendre"
               >
-                <Ionicons name="play" size={18} color="#FFFFFF" />
+                <Ionicons name="play" size={18} color={tokens.colors.textOnPrimary} />
                 <Text style={styles.btnPrimaryText}>Reprendre</Text>
               </TouchableOpacity>
             ) : (
@@ -94,7 +109,7 @@ export default function NaviAgentOverlay({
                 accessibilityRole="button"
                 accessibilityLabel="Mettre en pause"
               >
-                <Ionicons name="pause" size={18} color="#1E1B4B" />
+                <Ionicons name="pause" size={18} color={tokens.colors.textPrimary} />
                 <Text style={styles.btnSecondaryText}>Pause</Text>
               </TouchableOpacity>
             )}
@@ -105,7 +120,7 @@ export default function NaviAgentOverlay({
               accessibilityRole="button"
               accessibilityLabel="Arrêter et reprendre la main"
             >
-              <Ionicons name="hand-left" size={18} color="#FFFFFF" />
+              <Ionicons name="hand-left" size={18} color={tokens.colors.textOnPrimary} />
               <Text style={styles.btnDangerText}>Reprendre la main</Text>
             </TouchableOpacity>
           </>
@@ -128,86 +143,95 @@ export default function NaviAgentOverlay({
   );
 }
 
-const styles = StyleSheet.create({
-  sheet: {
-    position: 'absolute',
-    left: 12,
-    right: 12,
-    bottom: 72,
-    backgroundColor: '#FFFFFF',
-    borderRadius: 16,
-    padding: 14,
-    borderWidth: 1,
-    borderColor: '#E4E4E7',
-    shadowColor: '#000',
-    shadowOpacity: 0.12,
-    shadowRadius: 12,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 6,
-    zIndex: 20,
-  },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    marginBottom: 8,
-  },
-  title: {
-    flex: 1,
-    fontSize: 16,
-    fontWeight: '700',
-  },
-  steps: {
-    fontSize: 12,
-    color: '#A1A1AA',
-    fontWeight: '600',
-  },
-  message: {
-    fontSize: 14,
-    lineHeight: 20,
-    color: '#3F3F46',
-    marginBottom: 6,
-  },
-  site: {
-    fontSize: 12,
-    color: '#71717A',
-    marginBottom: 12,
-  },
-  actions: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  btn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    minHeight: 44,
-    paddingHorizontal: 14,
-    borderRadius: 12,
-  },
-  btnPrimary: {
-    backgroundColor: '#7B61FF',
-  },
-  btnPrimaryText: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-    fontSize: 14,
-  },
-  btnSecondary: {
-    backgroundColor: '#F4F4F5',
-  },
-  btnSecondaryText: {
-    color: '#1E1B4B',
-    fontWeight: '600',
-    fontSize: 14,
-  },
-  btnDanger: {
-    backgroundColor: '#DC2626',
-  },
-  btnDangerText: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-    fontSize: 14,
-  },
-});
+function makeStyles(t) {
+  const { colors: c, font, minTouchTarget: tap } = t;
+  return StyleSheet.create({
+    sheet: {
+      position: 'absolute',
+      left: 12,
+      right: 12,
+      backgroundColor: c.surface,
+      borderRadius: 14,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      borderWidth: 1,
+      borderColor: c.cardBorder,
+      shadowColor: '#000',
+      shadowOpacity: 0.12,
+      shadowRadius: 10,
+      shadowOffset: { width: 0, height: 3 },
+      elevation: 6,
+      zIndex: 20,
+    },
+    header: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      marginBottom: 4,
+    },
+    title: {
+      flex: 1,
+      fontSize: font(15),
+      fontWeight: '700',
+    },
+    steps: {
+      fontSize: font(12),
+      color: c.textMuted,
+      fontWeight: '600',
+    },
+    message: {
+      fontSize: font(13),
+      lineHeight: font(18),
+      color: c.textSecondary,
+      marginBottom: 2,
+    },
+    site: {
+      fontSize: font(11),
+      color: c.textMuted,
+      marginBottom: 6,
+    },
+    hint: {
+      fontSize: font(12),
+      color: c.primary,
+      fontWeight: '600',
+      marginBottom: 8,
+    },
+    actions: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 8,
+    },
+    btn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      minHeight: tap,
+      paddingHorizontal: 14,
+      borderRadius: 12,
+    },
+    btnPrimary: {
+      backgroundColor: c.primary,
+    },
+    btnPrimaryText: {
+      color: c.textOnPrimary,
+      fontWeight: '700',
+      fontSize: font(14),
+    },
+    btnSecondary: {
+      backgroundColor: c.surfaceAlt,
+    },
+    btnSecondaryText: {
+      color: c.textPrimary,
+      fontWeight: '600',
+      fontSize: font(14),
+    },
+    btnDanger: {
+      backgroundColor: c.error,
+    },
+    btnDangerText: {
+      color: c.textOnPrimary,
+      fontWeight: '700',
+      fontSize: font(14),
+    },
+  });
+}

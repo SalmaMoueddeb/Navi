@@ -1,0 +1,175 @@
+/**
+ * NAVI — the wire between what the user says and what the browser does.
+ *
+ * THE HOLE THIS FILLS. Everything needed for conversational browsing already
+ * existed and nothing connected it. The chat tab checked `response.hasWebTask`
+ * and handed the task to the Navigator; the dock over the live page called
+ * `sendChatMessage` and threw the response away. So a command typed in the chat
+ * tab started an agent, and the identical command typed into the dock — while
+ * looking at the very page it was about — did nothing but produce a sentence.
+ * And once an agent was running, no message from any surface could reach it at
+ * all: `NaviBrowserAgent` had no input path.
+ *
+ * WHAT IT DECIDES. One question, on every user turn: does this belong to the
+ * AGENT or to the CHAT?
+ *
+ *   agent   the agent is parked on a question, or has just finished on a page
+ *           the user is still looking at. "Filtre à moins de 50 dinars" after a
+ *           search is a follow-up, not a new request, and re-classifying it
+ *           through Agent 5 would navigate back to the home page and start over.
+ *
+ *   chat    everything else. The message goes to `/api/v1/chat`, Agent 5 gets a
+ *           look at it with the current page as context, and if it comes back
+ *           with a feasible task the agent is started on it — in place if the
+ *           browser is already open, via the handoff singleton if it is not.
+ *
+ * WHY THE GUARDS ARE NOT WEAKENED BY ANY OF THIS. The agent path only ever
+ * carries the user's own words into `continueWithUserInput`, which widens the
+ * typing allowance by exactly those words and nothing else (see
+ * `NaviBrowserAgent._authorizeUserValue`). The chat path still goes through
+ * Agent 5 and `admitTask` exactly as before. There is no route here by which a
+ * page's own content becomes an instruction.
+ *
+ * WHY A MODULE SINGLETON. The floating mic lives in the root layout, above the
+ * tab navigator; the browser lives inside one tab. A spoken command has to reach
+ * a screen that may not be mounted, and React context does not cross that
+ * boundary. Same reasoning as `naviTaskHandoff`, which this uses for the
+ * not-mounted case.
+ */
+
+import { admitTask } from '@/services/calculations/agentGuards';
+import { routeUserTurn } from '@/services/calculations/conversationRouting';
+import {
+  appendMessage,
+  rewriteStaleNavDenial,
+  sendChatMessage,
+  setInteractionMode,
+} from '@/services/naviChatSession';
+import { offerTask } from '@/services/naviTaskHandoff';
+
+// The live browser screen, or null when the Navigator tab is not mounted.
+let host = null;
+
+/**
+ * Register the browser surface.
+ *
+ * `BrowserScreen` calls this on mount and passes the four things only it can
+ * do. Returns an unregister function; calling it with a newer host already
+ * registered is a no-op, so a remount that runs the old cleanup last cannot
+ * unregister the new screen.
+ */
+export function registerBrowserHost(next) {
+  host = next;
+  return () => {
+    if (host === next) host = null;
+  };
+}
+
+export function hasBrowserHost() {
+  return !!host;
+}
+
+/**
+ * Is the agent parked on a question right now?
+ *
+ * Narrower than `routeFor`, and deliberately so: a collapsed dock must rise when
+ * the agent is BLOCKED on an answer, and must not rise merely because a finished
+ * run could accept a follow-up. The first is the user being waited on; the
+ * second is the ordinary resting state after any task.
+ */
+export function isAgentAwaitingUser() {
+  return !!host?.getAgent?.()?.isAwaitingUser;
+}
+
+/**
+ * Where would the next user turn go?
+ *
+ * Exposed so a composer can label itself honestly — "Répondre à Navi" while the
+ * agent is waiting on an answer reads very differently from "Écrire à Navi", and
+ * the user should not have to guess which one they are doing.
+ */
+export function routeFor({ hasImage = false } = {}) {
+  const agent = host?.getAgent?.();
+  return routeUserTurn({
+    hasHost: !!host && !!agent,
+    isAwaitingUser: !!agent?.isAwaitingUser,
+    canContinue: !!agent?.canContinue,
+    isPageOpen: !!host?.isPageOpen?.(),
+    hasImage,
+  });
+}
+
+/**
+ * A user turn, from anywhere: the dock composer, the floating mic, the chat tab,
+ * or the answer field in the agent overlay.
+ *
+ * Returns a small record of what happened, so a caller that wants to react —
+ * scrolling a transcript, clearing an input — can, without having to re-derive
+ * the routing decision itself.
+ */
+export async function submitUserTurn(
+  text,
+  { interactionMode = 'text', speak = null, image = null, imageUri = null } = {}
+) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed && !image) return { route: 'ignored' };
+
+  // Voice input is spoken back by default: someone who talked to Navi is
+  // usually not looking at the screen. Typed input is not, because reading the
+  // reply and hearing it at the same time is worse than either.
+  const shouldSpeak = speak == null ? interactionMode === 'voice' : speak;
+
+  if (routeFor({ hasImage: !!image }) === 'agent') {
+    const agent = host.getAgent();
+    const outcome = agent.continueWithUserInput(trimmed);
+
+    // The agent path never touches `sendChatMessage`, which is where the mode is
+    // normally recorded. Without this, answering three questions by voice would
+    // leave the session marked 'text' from the last chat turn — and the agent's
+    // next question would arrive silently at a user who has not looked at the
+    // screen since they started talking.
+    setInteractionMode(interactionMode);
+
+    if (outcome === 'resumed' || outcome === 'restarted') {
+      // The transcript is the record of the conversation, and this turn was part
+      // of it even though it never touched `/api/v1/chat`. Without this the user
+      // sees Navi's question, then Navi's next message, and no sign of the
+      // answer they gave in between.
+      appendMessage({ role: 'user', text: trimmed });
+      host.noteUserTurn?.(trimmed);
+      return { route: 'agent', outcome };
+    }
+
+    // 'busy' — the agent is mid-step and not waiting for anything. Falling
+    // through to the chat is right: the user gets an answer rather than silence,
+    // and the agent is not interrupted mid-action.
+  }
+
+  const response = await sendChatMessage(trimmed, {
+    image,
+    imageUri,
+    pageContext: host?.getPageContext?.() || null,
+    interactionMode,
+    speak: shouldSpeak,
+  });
+
+  if (!response || response.isError) {
+    return { route: 'chat', response };
+  }
+
+  const task = response.webTask;
+  if (response.hasWebTask && task && admitTask(task).admitted) {
+    rewriteStaleNavDenial(task);
+    if (host?.startTask) {
+      // The browser is already on screen. Starting in place keeps the user where
+      // they are; `offerTask` + a tab push would move them to a tab they are
+      // already looking at.
+      host.startTask(task);
+      return { route: 'chat', response, started: 'in_place' };
+    }
+    offerTask(task, { origin: 'conversation' });
+    return { route: 'chat', response, started: 'handoff' };
+  }
+
+  return { route: 'chat', response };
+}

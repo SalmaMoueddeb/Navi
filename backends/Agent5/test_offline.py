@@ -95,24 +95,62 @@ def test_uncertainty_not_detected(text):
 # ---------------------------------------------------------------------
 
 
-def test_stub_direct_navigation_via_alias_now_asks_for_confirmation_first():
-    # Behavior change (explicitly requested): Agent 5 now always proposes a
-    # concrete site and waits for a yes before calling anything "feasible".
+def _arm_a_confirmation(agent, site="booking.com"):
+    """
+    Put the agent into a pending-confirmation state, deliberately.
+
+    The stub classifies anything naming a site as `direct_navigation` +
+    `search_general`, which is now LOW risk and therefore acted on immediately.
+    So a confirmation cannot be provoked through the stub by wording alone — the
+    engaging classification is constructed here instead, which is also the
+    honest way to test the gate rather than the stub's keyword table.
+    """
+    return agent._ensure_site_and_confirmation(
+        {
+            "status": "feasible",
+            "intent_type": "specific_task",
+            "target_site": site,
+            "task_description": "book_hotel",
+            "parameters": {},
+            "confidence": 0.9,
+            "message_for_user": None,
+            "proposed_options": [],
+        },
+        "book a hotel",
+    )
+
+
+def test_stub_direct_navigation_via_alias_is_acted_on_immediately():
+    # Behaviour change: the confirmation gate is now tiered by risk
+    # (Agent5/task_risk.py). "Take me to X" is direct navigation — asking the
+    # user to confirm the page they just named is the friction the tiering
+    # exists to remove. It used to come back needs_clarification, and the mobile
+    # client then discarded the question because it only renders an action for
+    # status == "feasible".
     agent = Agent5(use_llm=False)
     result = agent.handle("take me to the amazon website")
-    assert result["status"] == "needs_clarification"
+    assert result["status"] == "feasible"
     assert result["target_site"] == "amazon.com"
-    assert result["message_for_user"]
+    assert result["task_description"] == "search_general"
+    assert agent.pending_confirmation is None
+
+
+def test_an_engaging_task_still_waits_for_a_yes():
+    """The other half of the tiering: booking something still asks first."""
+    agent = Agent5(use_llm=False)
+    proposed = _arm_a_confirmation(agent)
+    assert proposed["status"] == "needs_clarification"
+    assert proposed["message_for_user"]
 
     confirmed = agent.handle("yes")
     assert confirmed["status"] == "feasible"
-    assert confirmed["target_site"] == "amazon.com"
+    assert confirmed["target_site"] == "booking.com"
     assert confirmed["message_for_user"] is None
 
 
 def test_confirmation_rejection_clears_pending_state():
     agent = Agent5(use_llm=False)
-    agent.handle("take me to the amazon website")
+    _arm_a_confirmation(agent)
     result = agent.handle("no, something else")
     assert agent.pending_confirmation is None
     assert result["status"] == "needs_clarification"
@@ -120,7 +158,7 @@ def test_confirmation_rejection_clears_pending_state():
 
 def test_ambiguous_reply_after_proposal_is_treated_as_a_new_message():
     agent = Agent5(use_llm=False)
-    agent.handle("take me to the amazon website")
+    _arm_a_confirmation(agent)
     # Not a yes/no -- a fresh, unrelated request. Should not be force-fit
     # into a confirmation and should clear the pending state.
     agent.handle("actually, what's the weather like")

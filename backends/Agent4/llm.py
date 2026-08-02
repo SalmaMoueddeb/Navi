@@ -1,6 +1,5 @@
 import os
 import json
-from mistralai.client import Mistral
 from dotenv import load_dotenv
 from models import ProfileHandoff
 from schemas import TaskBundle
@@ -9,11 +8,32 @@ load_dotenv()
 
 MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY")
 
+
+def _make_mistral_client(api_key):
+    """
+    Mistral client via the shared helper (backends/mistral_client.py), the one
+    place that knows where the SDK keeps `Mistral`.
+
+    `backends/` is on sys.path when the FastAPI app loads this module, but not
+    when Agent4/main.py is run directly — hence the explicit insert.
+    """
+    import sys
+    from pathlib import Path
+
+    backends_dir = str(Path(__file__).resolve().parent.parent)
+    if backends_dir not in sys.path:
+        sys.path.insert(0, backends_dir)
+
+    from mistral_client import make_client
+
+    return make_client(api_key)
+
+
 def generate_tasks_for_profile(handoff: ProfileHandoff) -> TaskBundle:
     if not MISTRAL_API_KEY:
         raise ValueError("MISTRAL_API_KEY environment variable is missing. Please add it to your .env file.")
 
-    client = Mistral(api_key=MISTRAL_API_KEY)
+    client = _make_mistral_client(MISTRAL_API_KEY)
 
     prompt = """
 You are the UI Adaptation Agent for the Navi accessibility system.

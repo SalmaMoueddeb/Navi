@@ -1,0 +1,125 @@
+/**
+ * NAVI — how long to keep asking a page whether it exists yet.
+ *
+ * THE AMBIGUITY THIS FILE EXISTS TO RESOLVE. `requestSnapshotJs` is guarded by
+ * `window.__navi && window.__navi.snapshot(...)`. Before the WebView has run
+ * `injectedJavaScript`, that expression evaluates to nothing and posts NO reply
+ * at all — not an error, not an empty snapshot, silence. So from the agent's
+ * side, "this page has not finished loading" and "this page will never answer"
+ * look exactly alike.
+ *
+ * The agent used to resolve that ambiguity by navigating, sleeping a flat
+ * 1400ms, asking once, and treating silence as fatal. On any real commercial
+ * site — redirects, a consent wall, a promo modal — 1400ms is not close to
+ * enough, so the agent reliably killed its own session at step 0 before the
+ * page it had just opened had appeared.
+ *
+ * THE SHAPE OF THE FIX. A loaded page answers a snapshot in milliseconds: the
+ * DOM walk is synchronous. So the cost of asking again is near zero once the
+ * script is there, and the only thing a long single timeout buys is a long wait
+ * before the same wrong answer. Many short attempts, one overall budget:
+ * fast pages pay nothing, slow pages simply take as long as they take, and only
+ * a page that never becomes scriptable spends the whole budget before failing.
+ *
+ * WHY IT LIVES IN calculations/. `NaviBrowserAgent` imports through the `@/`
+ * alias, so a plain `node services/__manual__/*.check.js` cannot load it, and
+ * this policy — the one that decides whether a session dies at step 0 — would
+ * have no test at all. Same reasoning that put `agentGuards` and `taskRisk`
+ * here: the rule goes where it can be asserted.
+ */
+
+// One attempt. Short, because a page that CAN answer answers immediately; this
+// timeout only ever elapses when the script is not there yet.
+const READY_ATTEMPT_TIMEOUT_MS = 1200;
+
+// Breath between attempts, so a page loading for several seconds is not asked
+// hundreds of times.
+const READY_RETRY_MS = 400;
+
+// Total patience. Past this, the page loaded but never became scriptable —
+// usually a site that blocks injected scripts, or one still behind a wall it
+// will not leave on its own.
+const READY_BUDGET_MS = 15000;
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Ask for a snapshot until one arrives, or the budget runs out.
+ *
+ * @param {object}   io
+ * @param {Function} io.attempt    async (timeoutMs) => snapshot | null. Resolves
+ *                                 null on silence.
+ * @param {Function} [io.onWaiting] called once, the first time a page makes us
+ *                                 wait — so a slow site reads as loading rather
+ *                                 than as the agent having quietly stalled.
+ * @param {Function} [io.isStopped] () => boolean. Checked between attempts so a
+ *                                 user pressing "reprendre la main" is obeyed
+ *                                 during the wait, not after it.
+ * @param {Function} [io.sleep]    injectable, so tests need no real timers.
+ * @param {Function} [io.now]      injectable, same reason.
+ * @returns {Promise<object|null>} the snapshot, or null if it never came.
+ */
+async function waitForSnapshot({
+  attempt,
+  onWaiting = null,
+  onAttempt = null,
+  isStopped = () => false,
+  sleep = defaultSleep,
+  now = () => Date.now(),
+  attemptTimeoutMs = READY_ATTEMPT_TIMEOUT_MS,
+  retryMs = READY_RETRY_MS,
+  budgetMs = READY_BUDGET_MS,
+} = {}) {
+  const deadline = now() + budgetMs;
+  const startedAt = now();
+  let announced = false;
+  let attempts = 0;
+
+  while (!isStopped() && now() < deadline) {
+    attempts += 1;
+    const snapshot = await attempt(attemptTimeoutMs);
+
+    // A snapshot carrying its own error is a page that DID answer and said it
+    // could not read itself. Retrying is still right — that can be a transient
+    // mid-navigation DOM — but it is not the silent case.
+    const outcome = !snapshot
+      ? 'silence'
+      : snapshot.error
+        ? 'error'
+        : 'ok';
+    if (typeof onAttempt === 'function') {
+      onAttempt({
+        attempts,
+        elapsedMs: now() - startedAt,
+        outcome,
+        error: snapshot && snapshot.error ? String(snapshot.error).slice(0, 120) : null,
+      });
+    }
+
+    if (snapshot && !snapshot.error) return snapshot;
+
+    if (!announced && onWaiting) {
+      announced = true;
+      onWaiting();
+    }
+    await sleep(retryMs);
+  }
+
+  if (typeof onAttempt === 'function') {
+    onAttempt({
+      attempts,
+      elapsedMs: now() - startedAt,
+      outcome: 'budget_exhausted',
+      error: null,
+    });
+  }
+
+  return null;
+}
+
+module.exports = {
+  waitForSnapshot,
+  READY_ATTEMPT_TIMEOUT_MS,
+  READY_RETRY_MS,
+  READY_BUDGET_MS,
+};

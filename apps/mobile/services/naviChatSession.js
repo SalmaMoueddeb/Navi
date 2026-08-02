@@ -1,0 +1,321 @@
+/**
+ * NAVI — one conversation, however many surfaces are showing it.
+ *
+ * WHY A SINGLETON, AND WHY IT IS NOT OPTIONAL. The backend keys Agent 5 by
+ * `${user_id}:${session_id}` and holds a STATEFUL instance per key —
+ * `pending_confirmation` lives in that object. `session_id` is a field of a
+ * `NaviChatbotService` instance, so two instances mean two session ids, two
+ * Agent 5 objects, and two independent confirmation states.
+ *
+ * Concretely: Navi asks "je réserve sur booking.com ?" in the chat tab, the user
+ * taps "Oui, vas-y" in the dock over the browser. That yes arrives on an Agent 5
+ * whose `pending_confirmation` is None, falls through to `_route_or_pick`, and
+ * is classified as a brand new request — the word "oui", on its own, understood
+ * as a fresh task. The confirmation silently never resolves.
+ *
+ * WHY IT OWNS THE MESSAGE LIST TOO. `NaviChatbotService.history` is what the
+ * SERVER needs: role and content, trimmed to 20 turns. It deliberately drops the
+ * attached image, the `webTask` a bubble carries, and the empty placeholder that
+ * is being streamed into. Those are what the SCREEN needs. Sharing the service
+ * without sharing the rendered list would give two surfaces one server
+ * conversation and two different transcripts of it.
+ *
+ * WHAT STAYS IN THE SCREENS. Navigation. `sendChatMessage` returns the response
+ * and takes no view decisions: the chat tab pushes to the Navigator, the dock is
+ * already there and starts in place. A service that called `router.push` would
+ * make the dock jump to a tab it is drawn on top of.
+ */
+
+import { NaviChatbotService } from '@/services/NaviChatbotService';
+import { transcriptFor } from '@/constants/naviAgentStatus';
+import naviVoice from '@/components/NaviVoice';
+import { agentDebug } from '@/services/calculations/naviAgentDebug';
+import { frenchTaskLabel } from '@/services/calculations/taskLabels';
+
+let service = null;
+let messages = [];
+let inFlight = false;
+
+/** Matches chat replies that falsely claim Navi cannot browse. */
+const NAV_DENIAL_RE =
+  /je ne peux pas naviguer|je n['’]ai pas accès (à|au) (internet|web)|pas capable d['’]acc[eé]der|je ne peux pas (ouvrir|aller sur|accéder)/i;
+
+export function looksLikeNavDenial(text) {
+  return !!text && NAV_DENIAL_RE.test(String(text));
+}
+
+/**
+ * When the browser agent actually starts, replace a contradictory denial bubble
+ * (and the matching history turn) with a short confirm — so the user does not
+ * see "I can't navigate" next to a live WebView session.
+ */
+export function rewriteStaleNavDenial(task) {
+  if (!task?.target_site) return false;
+  const confirm = `Je vais essayer d’ouvrir ${task.target_site} pour ${frenchTaskLabel(
+    task.task_description
+  )}.`;
+
+  let changed = false;
+  const next = messages.map((m) => {
+    if (m.role === 'navi' && looksLikeNavDenial(m.text)) {
+      changed = true;
+      return { ...m, text: confirm, webTask: m.webTask || task };
+    }
+    return m;
+  });
+  if (changed) {
+    setMessages(next);
+    getSharedChatbotService().replaceDenialHistory(confirm);
+    agentDebug('rewrite_denial', { site: task.target_site });
+  }
+  return changed;
+}
+
+/**
+ * How the user last spoke to Navi.
+ *
+ * WHY IT IS REMEMBERED. Navi says things the user did not directly ask for: the
+ * browser agent's question mid-task, and its report when a run ends. Neither is
+ * a reply to a turn, so neither has an `interactionMode` of its own — and
+ * someone who asked "va sur med.tn" out loud, put the phone down and is
+ * listening would otherwise get the follow-up question silently, in a transcript
+ * they are not looking at. The conversation would simply stop.
+ *
+ * DEFAULTS TO TEXT, deliberately. Speaking unprompted at someone who has been
+ * typing is the worse error of the two.
+ */
+let lastInteractionMode = 'text';
+
+export function setInteractionMode(mode) {
+  if (mode === 'voice' || mode === 'text') lastInteractionMode = mode;
+}
+
+export function isVoiceConversation() {
+  return lastInteractionMode === 'voice';
+}
+
+const listeners = new Set();
+
+function notify() {
+  // A fresh array identity each time, so `useState` in a subscriber actually
+  // re-renders — mutating in place would leave the screen showing stale text.
+  const snapshot = messages;
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener(snapshot);
+    } catch {
+      // One subscriber throwing must not stop the others from hearing about it.
+    }
+  }
+}
+
+/** The one chatbot service. Created lazily so importing this costs nothing. */
+export function getSharedChatbotService() {
+  if (!service) service = new NaviChatbotService({});
+  return service;
+}
+
+export function getMessages() {
+  return messages;
+}
+
+/** True while a reply is streaming. Both surfaces must respect it. */
+export function isSending() {
+  return inFlight;
+}
+
+export function subscribeMessages(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function setMessages(next) {
+  messages = next;
+  notify();
+}
+
+/** Append a message and return its index, so the caller can update it later. */
+export function appendMessage(message) {
+  const next = [...messages, message];
+  setMessages(next);
+  return next.length - 1;
+}
+
+export function updateMessage(index, patch) {
+  if (index < 0 || index >= messages.length) return;
+  const next = [...messages];
+  next[index] = { ...next[index], ...patch };
+  setMessages(next);
+}
+
+/**
+ * Send a turn and stream the reply into the transcript.
+ *
+ * Owns everything that used to live in `NaviIntakeScreen.onSend`, so the dock
+ * does not reimplement it and the two cannot drift.
+ *
+ * Returns the `ChatbotResponse` so the caller can decide about navigation —
+ * the one thing that differs between the two surfaces.
+ */
+export async function sendChatMessage(
+  text,
+  { image = null, imageUri = null, pageContext = null, interactionMode = 'text', speak = true } = {}
+) {
+  const trimmed = (text || '').trim();
+  if ((!trimmed && !image) || inFlight) return null;
+
+  const displayText = trimmed || 'Analyse cette image';
+  setInteractionMode(interactionMode);
+
+  // THE CONCURRENCY GUARD, moved here on purpose. It used to be the chat tab's
+  // local `isTyping`, which protected nothing once a second surface could send:
+  // `NaviChatbotService` has ONE `_abortController`, so a second send while the
+  // first is streaming aborts it and the user watches a half-written reply stop.
+  inFlight = true;
+
+  // The empty Navi bubble is appended up front and filled in place as tokens
+  // arrive, so the answer appears to be written rather than to appear all at
+  // once after a wait.
+  const next = [
+    ...messages,
+    { role: 'user', text: displayText, image: imageUri || null },
+    { role: 'navi', text: '' },
+  ];
+  const replyIndex = next.length - 1;
+  setMessages(next);
+
+  try {
+    const response = await getSharedChatbotService().sendMessage(displayText, {
+      image,
+      pageContext,
+      interactionMode,
+      onToken: (accumulated) => updateMessage(replyIndex, { text: accumulated }),
+    });
+
+    if (!response) return null;
+
+    if (response.isError) {
+      updateMessage(replyIndex, { text: response.errorMessage });
+      if (speak) naviVoice.speak(response.errorMessage);
+      return response;
+    }
+
+    const task = response.webTask;
+
+    // AGENT 5'S QUESTION, WHICH USED TO BE DISCARDED.
+    //
+    // `NaviChatbotService` only substitutes `message_for_user` when the chat
+    // model produced no text at all — which essentially never happens, because
+    // Agent 3 and the chat model both reply. So a `needs_clarification` from
+    // Agent 5 arrived with its question in a field nobody rendered, and the
+    // client showed only the chat model's generic answer. The user was asked
+    // nothing and given no buttons.
+    //
+    // A second bubble, carrying the task, is what the confirmation UI hangs off.
+    if (task) {
+      agentDebug('web_task', {
+        status: task.status || null,
+        site: task.target_site || null,
+        task: task.task_description || null,
+        paramKeys: Object.keys(task.parameters || {}),
+        hasQuery: !!(task.parameters && task.parameters.query),
+      });
+    }
+
+    // Prefer a single bubble. The server short-circuit already streams a French
+    // confirm for feasible tasks with null message_for_user — attaching webTask
+    // to that bubble avoids "Je vais essayer…" twice.
+    if (task?.message_for_user && task.message_for_user !== response.text) {
+      appendMessage({ role: 'navi', text: task.message_for_user, webTask: task });
+    } else if (task && response.text) {
+      updateMessage(replyIndex, { webTask: task });
+    } else if (task?.status === 'feasible') {
+      appendMessage({
+        role: 'navi',
+        text: `Je vais essayer d’ouvrir ${task.target_site} pour ${frenchTaskLabel(
+          task.task_description
+        )}.`,
+        webTask: task,
+      });
+    } else if (task) {
+      appendMessage({
+        role: 'navi',
+        text: `À propos de ${task.target_site || 'cette page'} : ${frenchTaskLabel(
+          task.task_description
+        )}.`,
+        webTask: task,
+      });
+    }
+
+    if (speak && response.text) naviVoice.chatResponse(response.text);
+    return response;
+  } finally {
+    inFlight = false;
+    notify();
+  }
+}
+
+/**
+ * Record what the browser agent did, as a message and as history.
+ *
+ * THE 8 -> 5 RETURN LEG. `NaviBrowserAgent` is a control loop and holds no
+ * opinion about the conversation; `BrowserScreen` is a view. This module owns
+ * the transcript, so it is where the agent's outcome becomes something the user
+ * can read and the next turn can refer to.
+ *
+ * Deliberately NOT sent as a synthetic turn through `/api/v1/chat`: that would
+ * spend a model call to tell the model something we already know, and Navi's own
+ * report ("j'ai cherché des billets sur…") reads to `_looks_like_web_task` like
+ * a fresh web request.
+ */
+export function reportAgentOutcome(result, { task = null } = {}) {
+  if (!result) return;
+
+  const site = task?.target_site || '';
+  const onSite = site ? ` sur ${site}` : '';
+
+  // The wording comes from `constants/naviAgentStatus`, shared with the overlay,
+  // so the floating sheet and the conversation can never describe the same run
+  // differently. Null means this status should say nothing — `stopped` is the
+  // user having pressed "Reprendre la main".
+  const text = transcriptFor(result.status, { site, message: result.message });
+  if (!text) return;
+
+  appendMessage({ role: 'navi', text });
+
+  // Spoken when the conversation is a spoken one. The `done` message ends on
+  // "Que voulez-vous faire ensuite ?" — a question a voice user has to HEAR, or
+  // the conversational loop ends here with Navi waiting and the user unaware
+  // they were asked anything.
+  if (isVoiceConversation()) naviVoice.chatResponse(text);
+
+  // Short and value-free: the next turn needs to know an attempt happened and
+  // how it ended, not what was typed into the page. French label only — never
+  // snake_case enums that Agent 3 would re-read as "search_professional".
+  getSharedChatbotService().appendAssistantNote(
+    `[Navi a tenté ${frenchTaskLabel(task?.task_description)}${onSite} : ${result.status}]`
+  );
+  agentDebug('agent_outcome', {
+    status: result.status || null,
+    steps: typeof result.steps === 'number' ? result.steps : null,
+    site: site || null,
+    task: task?.task_description || null,
+  });
+}
+
+/**
+ * Clear the conversation on every surface at once.
+ *
+ * WHY THIS MATTERS FOR BUGS. A past assistant turn that said « Je ne peux pas
+ * naviguer… » stays in `NaviChatbotService.history` and is re-sent to Agent 3/5
+ * on every later turn — a poison loop. Always start a fresh chat (this function,
+ * or the pencil / new-conversation control that calls it) before retesting
+ * navigation, or you will diagnose history instead of the current code.
+ */
+export function resetChatSession() {
+  agentDebug('reset_session', {});
+  naviVoice.stop();
+  service?.reset();
+  inFlight = false;
+  setMessages([]);
+}

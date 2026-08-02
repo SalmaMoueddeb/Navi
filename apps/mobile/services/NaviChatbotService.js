@@ -78,7 +78,10 @@ export class NaviChatbotService {
    * caller can render straight into a message bubble without accumulating it
    * themselves.
    */
-  async sendMessage(text, { image = null, pageContext = null, onToken } = {}) {
+  async sendMessage(
+    text,
+    { image = null, pageContext = null, interactionMode = 'text', onToken } = {}
+  ) {
     const trimmed = (text || '').trim();
     if (!trimmed && !image) return ChatbotResponse.error('Message vide');
 
@@ -102,7 +105,11 @@ export class NaviChatbotService {
           message: trimmed,
           session_id: this.sessionId,
           conversation_history: this.history,
-          interaction_mode: 'text',
+          // Reaches Agent 5 as `output_modality`, which is how it decides
+          // between a short spoken answer and a slightly fuller written one.
+          // This was hardcoded to 'text', so the voice branch of Agent 5's
+          // prompt was unreachable and voice users got text-shaped replies.
+          interaction_mode: interactionMode,
           ...(image && { image_base64: image }),
           ...(pageContext && { page_context: pageContext }),
         },
@@ -128,10 +135,24 @@ export class NaviChatbotService {
         onToken?.(reply);
       }
 
-      if (reply) {
+      // Never store a navigation denial when Agent 5 already marked a feasible
+      // web task — that sentence poisons Agent 3/5 on the next turn.
+      let historyText = reply;
+      if (
+        webTask?.status === 'feasible' &&
+        historyText &&
+        /je ne peux pas naviguer|pas accès (à|au) (internet|web)|pas capable d['']acc/i.test(
+          historyText
+        )
+      ) {
+        const site = webTask.target_site || 'le site';
+        historyText = `Je vais essayer d'ouvrir ${site}.`;
+      }
+
+      if (historyText) {
         this.history.push({
           role: 'assistant',
-          content: reply,
+          content: historyText,
           timestamp: new Date().toISOString(),
         });
         this._trimHistory();
@@ -151,6 +172,45 @@ export class NaviChatbotService {
       releaseBusy();
       this._abortController = null;
     }
+  }
+
+  /**
+   * Record something that happened outside the conversation.
+   *
+   * The browser agent's outcome has to enter the history, or the next turn has
+   * no referent: "ça n'a pas marché, essaie autrement" refers to an attempt the
+   * model was never told about. Written as an assistant turn because that is
+   * what it is — Navi reporting on its own action.
+   *
+   * A method rather than letting callers push onto `.history` directly, so the
+   * trimming stays in one place and the shape cannot drift.
+   */
+  appendAssistantNote(text) {
+    const trimmed = (text || '').trim();
+    if (!trimmed) return;
+    this.history.push({
+      role: 'assistant',
+      content: trimmed,
+      timestamp: new Date().toISOString(),
+    });
+    this._trimHistory();
+  }
+
+  /**
+   * Rewrite denial turns already in history after the agent has started.
+   * Keeps the same length; only rewrites matching assistant contents.
+   */
+  replaceDenialHistory(confirmText) {
+    const confirm = (confirmText || '').trim();
+    if (!confirm) return;
+    const denial =
+      /je ne peux pas naviguer|pas accès (à|au) (internet|web)|pas capable d['']acc/i;
+    this.history = this.history.map((entry) => {
+      if (entry.role === 'assistant' && denial.test(entry.content || '')) {
+        return { ...entry, content: confirm };
+      }
+      return entry;
+    });
   }
 
   /** Stop an in-flight reply. The partial text stays on screen. */

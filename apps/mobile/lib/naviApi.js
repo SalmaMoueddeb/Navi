@@ -86,13 +86,69 @@ function urlFor(path) {
   return `${naviConfig.apiBaseUrl}${path.startsWith('/') ? path : `/${path}`}`;
 }
 
+/**
+ * FastAPI 422 bodies use `detail: [{loc, msg, type}, ...]`. Passing that object
+ * into `new Error(...)` becomes the useless string "[object Object]" in the UI.
+ */
+function formatServerDetail(detail, fallback) {
+  if (detail == null || detail === '') return fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const loc = Array.isArray(item.loc)
+            ? item.loc.filter((p) => p !== 'body').join('.')
+            : '';
+          const msg = item.msg || item.message || '';
+          if (loc && msg) return `${loc}: ${msg}`;
+          return msg || loc || '';
+        }
+        return '';
+      })
+      .filter(Boolean);
+    return parts.length ? parts.join('; ') : fallback;
+  }
+  if (typeof detail === 'object') {
+    if (typeof detail.message === 'string') return detail.message;
+    if (typeof detail.error === 'string') return detail.error;
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return fallback;
+    }
+  }
+  return String(detail);
+}
+
 function humanReadable(error) {
   if (error instanceof NaviApiError) {
     if (error.status === 401) return 'Ta session a expiré. Reconnecte-toi.';
     if (error.status && error.status >= 500) return 'Le service est momentanément indisponible.';
+
+    // NO STATUS MEANS THE REQUEST NEVER REACHED A SERVER.
+    //
+    // `naviStream` and `naviRequest` wrap transport failures as a NaviApiError
+    // carrying the platform's own text, and this function used to hand that
+    // straight to the user — so a phone on the wrong network was told
+    // "fetch failed: java.net.NoRouteToHostException: Host unreachable", in a
+    // chat bubble, in English, to someone using an accessibility assistant.
+    // That is not a message, it is a stack trace with a speak-aloud button.
+    //
+    // A message with no status is never a message a user can act on, so the
+    // only safe rule is: if the server did not answer, say so in French.
+    if (!error.status) {
+      if (error.message === 'Timeout') {
+        return "Le serveur met trop de temps à répondre. Voulez-vous réessayer ?";
+      }
+      return "Je n'arrive pas à joindre le serveur. Vérifiez votre connexion, puis réessayez.";
+    }
+
+    // A 4xx carries a message the backend wrote deliberately, for a person.
     return error.message;
   }
-  return "Je n'arrive pas à me connecter pour l'instant. Vérifie ta connexion.";
+  return "Je n'arrive pas à me connecter pour l'instant. Vérifiez votre connexion.";
 }
 
 /**
@@ -138,7 +194,10 @@ export async function naviRequest(
       }
 
       const detail = await response.json().catch(() => ({}));
-      const message = detail.detail || detail.error || detail.message || `Serveur ${response.status}`;
+      const message = formatServerDetail(
+        detail?.detail ?? detail?.error ?? detail?.message,
+        `Serveur ${response.status}`
+      );
       const permanent = PERMANENT_STATUSES.has(response.status);
       lastError = new NaviApiError(message, { status: response.status, retryable: !permanent });
       if (permanent) throw lastError;

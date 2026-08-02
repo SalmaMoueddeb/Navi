@@ -21,7 +21,7 @@ today's client does.
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import browser_planner
 from auth import AuthenticatedUser, current_user
@@ -36,8 +36,16 @@ MAX_HISTORY = 40
 
 
 class PageElement(BaseModel):
+    """
+    Tolerant on purpose. A single null `label` from the WebView used to 422 the
+    whole /browser/plan call and abort the session at step 0 with a useless
+    "[object Object]" on the phone.
+    """
+
+    model_config = {"extra": "ignore"}
+
     ref: str
-    tag: str
+    tag: str = "div"
     type: Optional[str] = None
     role: Optional[str] = None
     name: Optional[str] = None
@@ -45,13 +53,65 @@ class PageElement(BaseModel):
     # Whether, and how much — never what. See the module docstring.
     filled: bool = False
     valueLength: int = 0
+    # <select> option index for the device no-progress fingerprint. Never text.
+    selectedIndex: int = -1
     sensitive: bool = False
     disabled: bool = False
     inViewport: bool = True
     href: Optional[str] = None
 
+    @field_validator("ref", mode="before")
+    @classmethod
+    def _ref(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        return str(value)
+
+    @field_validator("tag", mode="before")
+    @classmethod
+    def _tag(cls, value: Any) -> str:
+        if value is None or value == "":
+            return "div"
+        return str(value)
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _label(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        return str(value)
+
+    @field_validator("type", "role", "name", "href", mode="before")
+    @classmethod
+    def _optional_str(cls, value: Any) -> Optional[str]:
+        if value is None or value == "":
+            return None
+        return str(value)
+
+    @field_validator("valueLength", mode="before")
+    @classmethod
+    def _value_length(cls, value: Any) -> int:
+        if value is None or value == "":
+            return 0
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    @field_validator("selectedIndex", mode="before")
+    @classmethod
+    def _selected_index(cls, value: Any) -> int:
+        if value is None or value == "":
+            return -1
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return -1
+
 
 class PageSnapshot(BaseModel):
+    model_config = {"extra": "ignore"}
+
     url: str = ""
     title: str = ""
     scrollY: float = 0
@@ -68,6 +128,8 @@ class TaskClassification(BaseModel):
     admission from it rather than trusting that the client checked.
     """
 
+    model_config = {"extra": "ignore"}
+
     status: str
     intent_type: str
     target_site: Optional[str] = None
@@ -75,6 +137,25 @@ class TaskClassification(BaseModel):
     parameters: dict[str, str] = Field(default_factory=dict)
     confidence: float = 0.0
     message_for_user: Optional[str] = None
+
+    @field_validator("parameters", mode="before")
+    @classmethod
+    def _string_parameters(cls, value: Any) -> dict[str, str]:
+        # Drop nulls / non-strings so profession/location from Agent 5 never 422
+        # the planner when one slot is missing.
+        if not isinstance(value, dict):
+            return {}
+        clean: dict[str, str] = {}
+        for key, raw in value.items():
+            if raw is None:
+                continue
+            if isinstance(raw, str):
+                text = raw.strip()
+            else:
+                text = str(raw).strip()
+            if text:
+                clean[str(key)] = text
+        return clean
 
 
 class PlanRequest(BaseModel):
@@ -85,6 +166,14 @@ class PlanRequest(BaseModel):
     history: list[dict[str, Any]] = Field(default_factory=list)
     # Agent 6's reading of this page, when the client asked for one.
     analysis: Optional[dict[str, Any]] = None
+    # What the user said since the last step: an answer to a question the agent
+    # asked, or a new instruction about the page it is already on.
+    #
+    # BOUNDED HERE BECAUSE IT IS FREE TEXT. Everything else in this request is
+    # structure the device derived; this is the one field a person typed. The
+    # cap is well past any real instruction and well short of anything that
+    # could crowd the page out of the prompt.
+    user_input: Optional[str] = Field(default=None, max_length=500)
 
 
 @router.post("/browser/plan")
@@ -104,12 +193,21 @@ async def plan_step(
             page=payload.page.model_dump(),
             history=payload.history[-MAX_HISTORY:],
             analysis=payload.analysis,
+            user_input=payload.user_input,
         )
     except browser_planner.PlanRefused as refused:
         # 200, not 4xx. The client asked a reasonable question and got a real
         # answer: this task will not be planned, and here is what to tell the
         # user. An error status would make a deliberate refusal look like a bug
         # and land in the retry path.
+        print(
+            "[navi-agent] plan_refused",
+            {
+                "reason": refused.reason,
+                "site": payload.task.target_site,
+                "task": payload.task.task_description,
+            },
+        )
         return {
             "refused": True,
             "reason": refused.reason,

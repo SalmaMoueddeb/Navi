@@ -11,10 +11,14 @@
 const assert = require('assert');
 const {
   admitTask,
+  admitUserValue,
   checkAction,
   looksLikeTyposquat,
   isSameSite,
   MIN_CONFIDENCE,
+  KNOWN_TASK_TYPES,
+  MAX_USER_VALUES,
+  MAX_USER_VALUE_CHARS,
 } = require('../calculations/agentGuards');
 
 let checks = 0;
@@ -98,13 +102,23 @@ check('a vague intent is refused even when Agent 5 called it feasible', () => {
 });
 
 check('a task type nobody has implemented is refused', () => {
-  const result = admitTask(classification({ task_description: 'wire_my_savings' }));
+  // Unknown task WITH a site clamps to search_general (any-site browsing).
+  const clamped = admitTask(classification({ task_description: 'wire_my_savings' }));
+  assert.strictEqual(clamped.admitted, true);
+  assert.strictEqual(clamped.task.taskDescription, 'search_general');
+
+  // Unknown task WITHOUT a site is still refused.
+  const result = admitTask(
+    classification({ task_description: 'wire_my_savings', target_site: null })
+  );
   assert.strictEqual(result.admitted, false);
   assert.strictEqual(result.reason, 'unknown_task_type');
 });
 
-check('a missing task type is refused rather than defaulted', () => {
-  assert.strictEqual(admitTask(classification({ task_description: null })).admitted, false);
+check('a missing task type with a site becomes search_general', () => {
+  const result = admitTask(classification({ task_description: null }));
+  assert.strictEqual(result.admitted, true);
+  assert.strictEqual(result.task.taskDescription, 'search_general');
 });
 
 check('a low-confidence guess is refused', () => {
@@ -378,6 +392,158 @@ check('text injected into a page cannot become typed input', () => {
     { elements: [element({ tag: 'input', label: 'Email' })], task }
   );
   assert.strictEqual(verdict.verdict, 'block');
+});
+
+console.log('\nagentGuards — admission is not the confirmation tier');
+
+check('a high-risk task is still admitted', () => {
+  // INSURANCE AGAINST THE TWO POLICIES FUSING. `taskRisk` decides whether to ASK
+  // the user first; `admitTask` decides whether the session may exist at all.
+  // If someone later makes admission depend on risk, `buy_train_ticket` becomes
+  // inadmissible and the agent loses the ability to walk a booking flow — which
+  // is the single thing it was built to do. The stop-before-payment rule already
+  // handles the dangerous end, per step, with the page in front of it.
+  const { riskFor, HIGH } = require('../calculations/taskRisk');
+
+  assert.strictEqual(riskFor('buy_train_ticket', 'specific_task'), HIGH);
+  const result = admitTask(classification({ task_description: 'buy_train_ticket' }));
+  assert.ok(result.admitted, `a high-risk task must still be admissible: ${result.reason}`);
+});
+
+check('every admissible task type has a confirmation tier', () => {
+  // The two tables are keyed on the same vocabulary. A task the guards admit but
+  // nobody graded would fall to HIGH silently — safe, but nobody would notice.
+  const { LOW_RISK_TASKS, HIGH_RISK_TASKS } = require('../calculations/taskRisk');
+  const graded = new Set([...LOW_RISK_TASKS, ...HIGH_RISK_TASKS]);
+
+  const ungraded = Array.from(KNOWN_TASK_TYPES).filter((task) => !graded.has(task));
+  assert.deepStrictEqual(ungraded, [], `ungraded task types: ${ungraded.join(', ')}`);
+});
+
+// --- gate 3: the user's own words, one turn later --------------------------
+//
+// `admitUserValue` is the ONE deliberate widening of the typing bound, and the
+// reason it exists is a bug the bound itself caused: the agent asked "quelle
+// destination ?", the user answered "Lyon", and the agent was then forbidden to
+// type "Lyon" — because `parameters` were frozen at admission. It asked, it was
+// answered, and it blocked itself.
+//
+// These assert the widening is exactly as wide as that, and no wider. The last
+// three are the ones that matter: authorising a WORD must never authorise a
+// PLACE to put it.
+
+check("a user's answer becomes typeable", () => {
+  const task = admittedTask();
+  const admission = admitUserValue('Marseille', {
+    count: 0,
+    allowedValues: task.allowedValues,
+  });
+
+  assert.ok(admission.admitted, admission.reason);
+  assert.strictEqual(admission.value, 'Marseille');
+
+  // And once added, the guard that used to block it allows it.
+  task.parameters[admission.key] = admission.value;
+  task.allowedValues.add(admission.normalized);
+  const verdict = checkAction(
+    { type: 'type', ref: '1', text: 'Marseille' },
+    { elements: [element({ ref: '1', tag: 'input', label: 'Destination' })], task }
+  );
+  assert.strictEqual(verdict.verdict, 'allow', verdict.reason);
+});
+
+check('the answer is matched the way the guard matches it', () => {
+  // `checkAction` normalises before comparing, so an answer that comes back from
+  // a speech recogniser in a different case must still resolve. Otherwise the
+  // agent asks, is answered, and blocks itself anyway — the original bug, one
+  // layer further down.
+  const task = admittedTask();
+  const admission = admitUserValue('Marseille', { count: 0, allowedValues: task.allowedValues });
+  task.allowedValues.add(admission.normalized);
+
+  const verdict = checkAction(
+    { type: 'type', ref: '1', text: 'MARSEILLE' },
+    { elements: [element({ ref: '1', tag: 'input', label: 'Destination' })], task }
+  );
+  assert.strictEqual(verdict.verdict, 'allow', verdict.reason);
+});
+
+check('a dictated paragraph cannot become a sanctioned value', () => {
+  const long = 'a'.repeat(MAX_USER_VALUE_CHARS + 1);
+  const admission = admitUserValue(long, { count: 0 });
+  assert.ok(!admission.admitted);
+  assert.strictEqual(admission.reason, 'too_long');
+});
+
+check('the allowance cannot grow without bound over a long conversation', () => {
+  const admission = admitUserValue('Nice', { count: MAX_USER_VALUES });
+  assert.ok(!admission.admitted);
+  assert.strictEqual(admission.reason, 'budget_exhausted');
+});
+
+check('an empty or whitespace answer authorises nothing', () => {
+  // `checkAction` already refuses an empty value; this stops one being recorded
+  // as a parameter, where it would reach the planner's prompt as noise.
+  for (const value of ['', '   ', null, undefined]) {
+    assert.ok(!admitUserValue(value, { count: 0 }).admitted, JSON.stringify(value));
+  }
+});
+
+check('an already-typeable value does not spend the budget', () => {
+  const task = admittedTask();
+  // 'Paris' is one of the original parameters.
+  const admission = admitUserValue('paris', { count: 0, allowedValues: task.allowedValues });
+  assert.ok(!admission.admitted);
+  assert.strictEqual(admission.reason, 'already_allowed');
+});
+
+check('widening what may be typed never widens what may be clicked', () => {
+  // THE LIMIT THAT MATTERS MOST. A user can end up authorising the word
+  // "payer" — they might be answering a question about a field that
+  // legitimately contains it — and that must not make the pay button clickable.
+  const task = admittedTask();
+  const admission = admitUserValue('payer', { count: 0, allowedValues: task.allowedValues });
+  assert.ok(admission.admitted);
+  task.allowedValues.add(admission.normalized);
+
+  const verdict = checkAction(
+    { type: 'click', ref: '9' },
+    { elements: [element({ ref: '9', tag: 'button', label: 'Payer maintenant' })], task }
+  );
+  assert.strictEqual(verdict.verdict, 'stop', 'a terminal button must still stop the agent');
+});
+
+check('a user value cannot unlock a sensitive field', () => {
+  // No answer, no parameter and no confirmation makes the agent typing into a
+  // password box acceptable. The widening is about WHAT, never about WHERE.
+  const task = admittedTask();
+  const admission = admitUserValue('hunter2', { count: 0, allowedValues: task.allowedValues });
+  assert.ok(admission.admitted);
+  task.allowedValues.add(admission.normalized);
+
+  const verdict = checkAction(
+    { type: 'type', ref: '3', text: 'hunter2' },
+    {
+      elements: [element({ ref: '3', tag: 'input', type: 'password', sensitive: true })],
+      task,
+    }
+  );
+  assert.strictEqual(verdict.verdict, 'block');
+  assert.strictEqual(verdict.reason, 'sensitive_field');
+});
+
+check('a user value cannot unlock a forbidden action', () => {
+  const task = admittedTask();
+  const admission = admitUserValue('supprimer', { count: 0, allowedValues: task.allowedValues });
+  assert.ok(admission.admitted);
+  task.allowedValues.add(admission.normalized);
+
+  const verdict = checkAction(
+    { type: 'click', ref: '4' },
+    { elements: [element({ ref: '4', tag: 'button', label: 'Supprimer mon compte' })], task }
+  );
+  assert.strictEqual(verdict.verdict, 'block');
+  assert.strictEqual(verdict.reason, 'forbidden_action');
 });
 
 console.log(`\n${checks} checks passed`);

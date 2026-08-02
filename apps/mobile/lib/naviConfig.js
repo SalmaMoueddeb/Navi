@@ -23,6 +23,8 @@ const RAW_EYE_TRACKING_URL = process.env.EXPO_PUBLIC_NAVI_EYE_TRACKING_URL;
 // different shape of patience.
 const DEFAULT_TIMEOUT_MS = 15000;
 const CHAT_TIMEOUT_MS = 60000;
+// Browser planner is a model call; 15s falsely reads as "réseau a coupé".
+const PLAN_TIMEOUT_MS = 45000;
 
 function trimTrailingSlash(url) {
   if (typeof url !== 'string') return null;
@@ -51,6 +53,7 @@ const naviConfig = {
   eyeTrackingUrl,
   requestTimeoutMs: DEFAULT_TIMEOUT_MS,
   chatTimeoutMs: CHAT_TIMEOUT_MS,
+  planTimeoutMs: PLAN_TIMEOUT_MS,
 
   /**
    * False when no backend has been configured. Callers check this and stay
@@ -72,4 +75,4 @@ if (typeof __DEV__ !== 'undefined' && __DEV__ && !apiBaseUrl) {
   );
 }
 
-module.exports = { naviConfig, DEFAULT_TIMEOUT_MS, CHAT_TIMEOUT_MS };
+module.exports = { naviConfig, DEFAULT_TIMEOUT_MS, CHAT_TIMEOUT_MS, PLAN_TIMEOUT_MS };

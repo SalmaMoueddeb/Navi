@@ -128,6 +128,88 @@ def test_supplied_markup_yields_ref_selectors_not_class_selectors(client, stub_a
     assert extracted["forms"][0]["submit_selector"] == '[data-navi-ref="4"]'
 
 
+@pytest.fixture
+def stub_only_the_model(monkeypatch):
+    """
+    Stub the Mistral call and NOTHING else, so the real `_validate_response` runs.
+
+    `stub_analyzer` above cannot catch a structure bug: it replaces
+    `analyze_content` wholesale and returns `structure: extracted_data` itself,
+    which is the very thing under test. Reaching the analyzer module through the
+    function's `__globals__` is deliberate — `agent6_runtime.load()` restores
+    `sys.modules` after importing, so `analyzer` is not importable by name here.
+    """
+    modules = agent6_runtime.load()
+    if modules is None:
+        pytest.skip("Agent 6 could not be loaded")
+
+    analyzer_globals = modules.analyze_content.__globals__
+
+    class FakeMessage:
+        # Deliberately claims an EMPTY structure. If the model's version can win,
+        # this test fails — which is the whole point.
+        content = (
+            '{"site_type": "booking", "page_summary": "Recherche de billets",'
+            ' "structure": {"headings": [], "main_content_text": "",'
+            ' "forms": [], "interactive_elements": []},'
+            ' "accessibility_notes": ["Contraste faible"]}'
+        )
+
+    class FakeChat:
+        def complete(self, **kwargs):
+            return type("R", (), {"choices": [type("C", (), {"message": FakeMessage()})()]})()
+
+    monkeypatch.setitem(analyzer_globals, "get_mistral_api_key", lambda: "sk-test-key")
+    monkeypatch.setitem(
+        analyzer_globals, "_make_mistral_client", lambda api_key: type("Cl", (), {"chat": FakeChat()})()
+    )
+    return modules
+
+
+def test_structure_reaches_the_client_through_the_unified_route(client, stub_only_the_model):
+    """
+    The regression this fixes: `structure` came back empty through
+    /api/v1/web/analyze, because `_validate_response` inserted a blank
+    PageStructure and only the standalone Agent6/main.py re-attached the real
+    one. Agent 8 therefore planned every step knowing nothing about the form.
+    """
+    response = client.post(
+        "/api/v1/web/analyze",
+        json={"url": "https://sncf-connect.com/search", "html": PAGE, "user_intent": "billet"},
+        headers=auth(),
+    )
+
+    assert response.status_code == 200
+    structure = response.json()["structure"]
+
+    assert structure["forms"], "forms must survive the unified route"
+    assert structure["forms"][0]["fields"][0]["name"] == "depart"
+    assert structure["forms"][0]["fields"][0]["required"] is True
+    assert structure["forms"][0]["submit_selector"] == '[data-navi-ref="4"]'
+    assert "Paris - Lyon" in structure["headings"]
+    assert structure["interactive_elements"], "buttons and links must survive too"
+
+
+def test_the_parser_beats_the_model_on_structure(client, stub_only_the_model):
+    """
+    A selector invented by a language model points at an element that does not
+    exist, which is worse than no selector at all. The model supplies site_type,
+    page_summary and accessibility_notes; the parser supplies structure.
+    """
+    body = client.post(
+        "/api/v1/web/analyze",
+        json={"url": "https://sncf-connect.com/search", "html": PAGE},
+        headers=auth(),
+    ).json()
+
+    # The stubbed model claimed an empty structure and it did not win.
+    assert body["structure"]["forms"] != []
+    # What the model IS trusted for still comes through.
+    assert body["site_type"] == "booking"
+    assert body["page_summary"] == "Recherche de billets"
+    assert body["accessibility_notes"] == ["Contraste faible"]
+
+
 def test_a_page_that_skipped_redaction_is_refused(client, stub_analyzer):
     """Implausibly large markup means redaction did not run. Refuse it."""
     from routers.web import MAX_HTML_CHARS

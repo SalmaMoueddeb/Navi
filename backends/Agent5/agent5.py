@@ -37,6 +37,7 @@ v2 changes (behavior-preserving -- same class API, same JSON contract):
 import os
 import json
 import logging
+import unicodedata
 from typing import Optional
 
 import re
@@ -57,6 +58,12 @@ from capability_registry import (
     task_description_for_category,
     KNOWN_TASK_TYPES,
 )
+import task_risk
+
+# Mirrors agentGuards.MIN_CONFIDENCE and browser_planner.MIN_CONFIDENCE. Below
+# this, both guards refuse the task outright, so a result this uncertain must
+# become a question rather than an action nobody will be allowed to take.
+CONFIRM_MIN_CONFIDENCE = 0.6
 
 logger = logging.getLogger("agent5")
 if not logger.handlers:
@@ -67,14 +74,46 @@ if not logger.handlers:
     logger.addHandler(_handler)
     logger.setLevel(os.environ.get("AGENT5_LOG_LEVEL", "WARNING"))
 
+def _normalize(text: str) -> str:
+    """
+    Lowercase and strip accents, for keyword matching only.
+
+    EVERY MARKER LIST BELOW IS WRITTEN WITHOUT ACCENTS, deliberately, and every
+    comparison goes through here. `unicodedata.normalize("NFD", ...)` splits
+    "é" into "e" + a combining mark, and dropping the marks makes "réserver",
+    "reserver" and "RÉSERVER" the same word.
+
+    Without this, a marker containing an accent is silently dead code: users type
+    "resume" for "résumé" and phone keyboards autocorrect inconsistently, so an
+    accented pattern matches only some of the people who meant it. Same
+    discipline, and the same reason, as `agentGuards.js:normalizeText` on the
+    device.
+    """
+    decomposed = unicodedata.normalize("NFD", text or "")
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return stripped.lower()
+
+
 # Keyword signals used to enrich the LLM's context -- deliberately simple,
 # same spirit as capability_registry's feasibility gate: cheap local hints,
 # not a substitute for the model's own understanding.
+#
+# BILINGUAL, BECAUSE THE USERS ARE FRENCH. This list was English-only, so
+# "je ne sais pas trop" registered as perfect confidence and the model was never
+# told to stop asking. Written unaccented -- see _normalize.
 UNCERTAINTY_MARKERS = [
+    # English
     "i don't know", "i dont know", "not sure", "no idea", "not really sure",
     "maybe", "i guess", "whatever works", "either is fine", "either one",
     "you decide", "you choose", "not certain", "hmm", "i'm not sure",
     "don't know which", "no preference",
+    # French
+    "je ne sais pas", "je sais pas", "aucune idee", "pas sur", "pas sure",
+    "peut etre", "peut-etre", "je crois", "comme tu veux", "comme vous voulez",
+    "ce que tu veux", "n'importe", "nimporte", "au choix", "tu decides",
+    "vous decidez", "c'est toi qui vois", "je suis pas sur", "pas certain",
+    "pas de preference", "ca m'est egal", "ca m'egal", "peu importe",
+    "je ne sais pas trop", "sais pas",
 ]
 
 # After this many consecutive needs_clarification turns on the same topic,
@@ -83,7 +122,14 @@ UNCERTAINTY_MARKERS = [
 MAX_CONSECUTIVE_CLARIFICATIONS = 2
 
 
-DATE_MARKERS = ["today", "tonight", "tomorrow", "this weekend", "next week"]
+DATE_MARKERS = [
+    # English
+    "today", "tonight", "tomorrow", "this weekend", "next week",
+    # French. Unaccented -- see _normalize.
+    "aujourd'hui", "aujourdhui", "ce soir", "demain", "apres-demain",
+    "ce week-end", "ce weekend", "la semaine prochaine", "lundi", "mardi",
+    "mercredi", "jeudi", "vendredi", "samedi", "dimanche",
+]
 
 
 def _extract_slots(text: str) -> dict:
@@ -92,10 +138,26 @@ def _extract_slots(text: str) -> dict:
     DESIGN.md worked example B: origin/destination/date). Not a substitute
     for the LLM's own extraction -- just enough so the stub isn't only ever
     emitting an opaque {"raw_text": ...} blob for specific_task results."""
-    lower = text.lower()
+    lower = _normalize(text)
     slots = {}
 
-    trip = re.search(r"\bfrom\s+([a-zA-Z\s]+?)\s+to\s+([a-zA-Z\s]+?)(?:\s+(?:tomorrow|today|tonight|this|next|on|for)\b|[.,!?]|$)", lower)
+    # "from Paris to Lyon" and "de Paris a Lyon" / "Paris - Lyon". The French
+    # forms were absent, so a French trip request produced no origin and no
+    # destination and the model had nothing to put in `parameters` -- which is
+    # the only text the browser agent is ever allowed to type.
+    trip = (
+        re.search(
+            r"\bfrom\s+([a-z\s]+?)\s+to\s+([a-z\s]+?)"
+            r"(?:\s+(?:tomorrow|today|tonight|this|next|on|for)\b|[.,!?]|$)",
+            lower,
+        )
+        or re.search(
+            r"\bde\s+([a-z\s]+?)\s+(?:a|vers|jusqu'a)\s+([a-z\s]+?)"
+            r"(?:\s+(?:demain|aujourd|ce|la|le|pour|en)\b|[.,!?]|$)",
+            lower,
+        )
+        or re.search(r"\b([a-z]{3,})\s*(?:-|>|vers)\s*([a-z]{3,})\b", lower)
+    )
     if trip:
         origin = trip.group(1).strip()
         destination = trip.group(2).strip()
@@ -125,7 +187,35 @@ GREETING_MARKERS = [
     "bye", "goodbye", "au revoir", "see you",
 ]
 
-NAVIGATION_WORDS = ["take me to", "go to", "open", "website", " site"]
+# THE MOST CONSEQUENTIAL LIST IN THIS FILE, and it used to be English-only.
+#
+# `_has_navigation_signal` gates `resolve_site_alias`, so "va sur decathlon"
+# returned False, the alias was never resolved, no target_site was produced, and
+# both guards then refused the result as `no_target_site` — a correctly
+# understood request thrown away for being phrased in the users' language.
+#
+# Unaccented -- see _normalize.
+NAVIGATION_WORDS = [
+    # English
+    "take me to", "go to", "open", "website", " site",
+    # French
+    "va sur", "vas sur", "aller sur", "allez sur", "emmene moi", "emmene-moi",
+    "amene moi", "amene-moi", "ouvre", "ouvrir", "ouvrez",
+    "le site", "du site", "sur le site", "page d'accueil",
+    "connecte toi a", "connecte-toi a", "rends toi sur", "rends-toi sur",
+]
+
+# Verbs that mean "do something on the web" rather than "answer me in chat".
+# Extracted from the inline list in `_looks_like_pure_greeting` so the French
+# half is visible and maintainable rather than buried in a boolean.
+TASK_VERBS = [
+    # English
+    "book", "buy", "order", "reserve",
+    # French
+    "acheter", "achete", "reserver", "reserve", "commander", "commande",
+    "chercher", "cherche", "trouver", "trouve", "prendre rendez-vous",
+    "reserve moi", "trouve moi", "achete moi",
+]
 
 
 def _looks_like_pure_greeting(text: str) -> bool:
@@ -135,7 +225,7 @@ def _looks_like_pure_greeting(text: str) -> bool:
     (e.g. "hi, can you book me a hotel"), this returns False so the normal
     task-handling path still runs -- it should never swallow a real
     request just because it starts with a pleasantry."""
-    lower = text.strip().lower()
+    lower = _normalize(text).strip()
     if not lower:
         return False
     has_greeting = any(re.search(rf"\b{re.escape(m)}\b", lower) for m in GREETING_MARKERS)
@@ -143,7 +233,7 @@ def _looks_like_pure_greeting(text: str) -> bool:
         return False
     task_signal = (
         detect_task_category(text) is not None
-        or any(k in lower for k in ["book", "buy", "order", "reserve"] + NAVIGATION_WORDS)
+        or any(k in lower for k in TASK_VERBS + NAVIGATION_WORDS)
         or looks_like_domain(lower.strip())
     )
     return not task_signal
@@ -157,7 +247,7 @@ def _has_navigation_signal(text: str) -> bool:
     on every single message -- including plain greetings -- which both
     wasted search-API calls and fed the LLM a misleading "here's a
     plausible site" hint for messages that were never about a site."""
-    lower = text.lower()
+    lower = _normalize(text)
     return any(w in lower for w in NAVIGATION_WORDS) or looks_like_domain(text.strip())
 
 
@@ -220,9 +310,13 @@ def _normalize_llm_result(result, user_text: str) -> dict:
 
     if result["status"] in ("needs_clarification", "infeasible") and not result.get("message_for_user"):
         if _looks_like_pure_greeting(user_text):
-            result["message_for_user"] = "Hi! What would you like help with on the web today?"
+            result["message_for_user"] = (
+                "Bonjour ! Qu'est-ce que je peux vous aider à faire sur le web aujourd'hui ?"
+            )
         else:
-            result["message_for_user"] = "Could you tell me a bit more about what you'd like to do?"
+            result["message_for_user"] = (
+                "Pouvez-vous m'en dire un peu plus sur ce que vous voulez faire ?"
+            )
 
     if not isinstance(result.get("parameters"), dict):
         result["parameters"] = {}
@@ -279,7 +373,7 @@ def _looks_uncertain(text: str) -> bool:
     as a soft signal (see SYSTEM_PROMPT) and lets the offline stub react a
     little more helpfully too. Not a substitute for real understanding --
     same "best-effort hint" philosophy as capability_registry's checks."""
-    lower = text.lower()
+    lower = _normalize(text)
     return any(marker in lower for marker in UNCERTAINTY_MARKERS)
 
 
@@ -299,169 +393,462 @@ def _ensure_task_description(result: dict) -> dict:
     "every admitted session names a known task type" true, which is what bounds
     what the planner may attempt once it is running.
 
-    Only ever fills a blank. A task type the model did choose is left alone,
-    including one the registry does not know — that must still be refused rather
-    than silently rewritten into something the user did not ask for.
+    Unknown invented enums ("search_wikipedia", "browse_news") with a resolved
+    site used to be refused as unknown_task_type — which made any-site browsing
+    fail for perfectly clear requests. Clamp those to search_general when a
+    target_site is present. Do not invent a site; do not loosen typing bounds.
     """
     if not isinstance(result, dict) or result.get("status") != "feasible":
         return result
-    if not result.get("task_description"):
+    description = result.get("task_description")
+    if not description:
+        result["task_description"] = "search_general"
+        return result
+    if description not in KNOWN_TASK_TYPES and result.get("target_site"):
         result["task_description"] = "search_general"
     return result
 
 
-SYSTEM_PROMPT = """You are Agent 5 in the Navi accessibility assistant.
+# Mots qui introduisent un terme de recherche. On retient l'amorce qui se termine
+# le plus loin, pour que « je veux chercher X » parte après « chercher ».
+_QUERY_LEAD_INS = [
+    "cherche moi", "cherche-moi", "trouve moi", "trouve-moi", "montre moi",
+    "montre-moi", "je cherche", "je voudrais", "j'aimerais", "il me faut",
+    "je veux", "recherche", "chercher", "trouver", "cherche", "trouve",
+    "search for", "look for", "find me", "search", "find",
+]
 
-Your job: read the user's message (which may be vague, precise, a bare site
-name, or an outright impossible request), and figure out what they want to
-do on the web. You never browse the web yourself and never adapt any site
--- that is done by other agents downstream. You only understand and route.
+# Mots vides à retirer des BORDS du terme extrait uniquement — jamais du milieu,
+# sinon « médecin de garde » deviendrait « médecin garde ».
+_QUERY_EDGE_WORDS = {
+    "un", "une", "des", "du", "de", "la", "le", "les", "d'", "l'",
+    "stp", "svp", "please", "a", "an", "the", "me", "moi",
+}
 
-Classify the message into one of these intent_type values -- always use
-the exact string, never invent a new one (e.g. "greeting" is not a valid
-value; a greeting is classified as "unclear", see below):
-- "direct_navigation": the user named a specific site they want to go to.
-- "specific_task": the user described a goal with enough detail to act on
-  (e.g. specific dates, locations, product, or store named).
-- "vague_task": the user described a goal but without enough detail to act
-  (e.g. "buy a backpack" with no store or preferences given).
-- "unclear": the message doesn't parse as a web task at all -- this also
-  covers plain greetings, thanks, goodbyes, and other small talk with no
-  task content (e.g. "hello", "hi there", "merci", "bye"). A greeting is
-  not direct_navigation just because a word in it happens to resemble a
-  brand or site name -- "hello" said as a greeting is small talk, not a
-  request to go to a site called "Hello". You'll be given a
-  "greeting_or_chitchat_detected" flag (cheap local check) for exactly
-  this -- when true, classify as "unclear" and respond warmly and briefly
-  (e.g. "Hi! What would you like help with on the web today?"), and ignore
-  the alias/site hint entirely even if one happens to be present, since it
-  was only computed for cases that look like navigation.
+# Ce qui suit ces mots n'est pas le terme cherché mais l'endroit où chercher.
+_QUERY_TAIL_CUTS = [
+    " sur ", " dans ", " chez ", " via ", " depuis ", " on ", " at ", " from ",
+]
 
-Then decide a status:
-- "feasible": for direct_navigation or specific_task with enough detail,
-  and where the feasibility pre-check hint (if given) doesn't indicate the
-  site is unreachable or fabricated.
-- "needs_clarification": for vague_task, or if you need one more detail
-  before you could hand this off.
-- "infeasible": if the site could not be confirmed to exist, or the request
-  is outside what a web-browsing assistant could ever do (e.g. physically
-  impossible, unsafe, or nonsensical). If the feasibility pre-check hint's
-  "possible_typosquat" is true, treat that as a strong reason to lean
-  infeasible (or at least ask for confirmation) even if "site_exists" is
-  true -- a domain can resolve and still be an impersonation of a known
-  brand, so DNS success alone isn't enough to call it safe.
+# Formules qui tiennent la place d'un terme sans en être un.
+#
+# « je veux chercher quelque chose » est bien ce que l'utilisateur a dit, donc
+# l'extraire ne violerait aucune règle de provenance — mais taper « quelque
+# chose » dans le champ de recherche de med.tn ne donne rien et donne surtout
+# l'impression que Navi n'a pas compris. Un mot de remplissage, c'est
+# l'utilisateur qui ne nomme PAS le terme : traité comme une absence, donc par
+# une question.
+_QUERY_PLACEHOLDERS = {
+    "quelque chose", "quelquechose", "un truc", "truc", "des trucs",
+    "quelqu'un", "quelque part", "des choses", "chose", "choses",
+    "something", "anything", "stuff", "someone",
+}
 
-Always fill message_for_user when status is needs_clarification or
-infeasible, in plain, friendly language appropriate for an accessibility
-assistant -- no jargon, no error codes.
 
-## Confirmation before finalizing (handled automatically -- read this so you don't fight it)
+def _extract_query(text: str) -> Optional[str]:
+    """
+    Le terme de recherche, pris MOT POUR MOT dans le message de l'utilisateur.
 
-You don't need to phrase your own "should I go ahead with this?" question.
-Whenever you set status="feasible", the code around you automatically
-turns that into a confirmation question for the user before it's ever
-treated as final (and if you left target_site empty, it will search for a
-concrete candidate site on your behalf first). So: set status="feasible"
-as soon as you have enough understanding to act, with target_site filled
-in if you can name one -- don't hold back or add your own "does this look
-right?" phrasing, that's handled for you, and leave message_for_user null
-in that case as usual.
+    Filet de sécurité, pas une NLU : le modèle est censé remplir `query`
+    lui-même. Il l'oublie, et une recherche sans terme est une session que
+    `checkAction` empêchera de taper quoi que ce soit — donc mieux vaut
+    récupérer le terme que lancer un agent muet.
 
-## Checking reviews / feedback about a brand or site
+    LA PROVENANCE EST LA MÊME QUE CELLE EXIGÉE DU MODÈLE : tout ce qui sort
+    d'ici est une sous-chaîne du message de l'utilisateur. Rien n'est traduit,
+    corrigé ni complété — « medcin » ressort « medcin », parce que c'est le mot
+    que l'utilisateur taperait lui-même dans le champ.
 
-If the user is asking whether a site/brand is reliable, or wants reviews
-or opinions about one (e.g. "is site-x.com trustworthy?", "avis sur telle
-marque"), classify this as intent_type="specific_task" with
-task_description="check_brand_reviews" and parameters={"subject": <the
-brand/site in question>}. Set status="feasible" once you understand the
-question -- the search-and-confirm step happens automatically, same as
-above.
+    Renvoie None quand aucun terme n'est identifiable : c'est une réponse
+    valable, et la seule alternative honnête à en inventer un.
+    """
+    if not text:
+        return None
 
-## Conversational tone
+    original = text.strip()
+    lowered = _normalize(original)
 
-Sound like a helpful person, not a form. Concretely:
-- Be warm but concise -- one to three short sentences in message_for_user,
-  never a long essay or a bulleted wall of text.
-- Don't repeat the same sentence structure turn after turn (e.g. don't
-  open every message with "I need more information about...").
-- Vary your phrasing turn to turn -- you'll be shown the messages you
-  already sent this conversation (see "already_asked_messages" below).
-  Never repeat one of those verbatim; if you still need the same
-  information, ask for it a different, narrower way.
-- Stay on topic and keep continuity: if the user already told you
-  something earlier in the conversation, don't ask for it again.
+    # Repère l'amorce qui se termine le plus loin, pour que « je veux chercher X »
+    # parte après « chercher » et non après « je veux ».
+    best_at = None
+    for lead in _QUERY_LEAD_INS:
+        at = lowered.find(lead)
+        if at == -1:
+            continue
+        end = at + len(lead)
+        if best_at is None or end > best_at:
+            best_at = end
 
-## Recommendations -- when to give them, and how much
+    if best_at is None:
+        # Aucune amorce. On n'extrait que si le message ressemble encore à une
+        # demande de recherche : sans ce garde-fou, « va sur med.tn » rendait
+        # « va » et « bonjour » se serait retrouvé tapé dans un champ.
+        if _has_navigation_signal(original) or _looks_like_pure_greeting(original):
+            return None
 
-Give recommendations or proposed_options ONLY when they genuinely help:
-- the request is vague (vague_task), or
-- the user sounds uncertain/hesitant (see "uncertainty_detected" below), or
-- the user explicitly asks for advice/suggestions/what you'd recommend.
+    remainder = original[best_at:] if best_at is not None else original
 
-Do NOT add recommendations when the request is already precise -- if the
-user gave you enough to act (specific_task or direct_navigation with clear
-details), leave message_for_user null and proposed_options empty. An
-unsolicited suggestion on a precise request is noise, not help.
+    # « ... sur med.tn » : la destination n'est pas le terme.
+    remainder_low = _normalize(remainder)
+    for cut in _QUERY_TAIL_CUTS:
+        at = remainder_low.find(cut)
+        if at != -1:
+            remainder = remainder[:at]
+            remainder_low = _normalize(remainder)
 
-When you do give proposed_options, keep it moderate: 2-3 short, concrete
-options (a store name, a category, a brand -- a few words each), never a
-long comparison or a mini-essay. You are pointing the user toward a
-decision, not writing a buying guide.
+    remainder = remainder.strip(" ,;!?.")
+    # Un domaine seul est une destination, pas une recherche. Testé AVANT le
+    # découpage : « med.tn » scindé sur le point donne « med tn », qui ne
+    # ressemble plus à un domaine et passerait pour un terme de recherche.
+    if not remainder or looks_like_domain(remainder):
+        return None
 
-Make proposed_options context-aware, not generic. Use the specifics of
-what the user actually asked for (product type, city, budget words like
-"cheap"/"free", experience level like "beginner"/"expert", named
-brand/platform) to pick options that fit that specific request, rather
-than defaulting to the same few options regardless of topic -- "Decathlon,
-Amazon, a specific brand" fits a backpack request, not a hotel or flight
-request. You will be given a "Category hint" with cheap local keyword
-detection and a few pre-vetted suggestions for common categories -- use it
-when it matches the request, adapt it further with any extra detail from
-the message (budget, brand, location), and disregard it if your own
-reading of the message points somewhere else. For a task_description
-name, prefer one of the values in "Known task_description taxonomy" when
-the request clearly matches one (keeps naming consistent for Agent 6); if
-none fits, use a short, clear, descriptive snake_case name of your own.
+    # Découpage sur les espaces et la ponctuation faible seulement — pas sur le
+    # point, qui appartient aux domaines et aux nombres décimaux.
+    words = [w for w in re.split(r"[\s,;!?]+", remainder) if w]
+    while words and _normalize(words[0]).strip("'") in _QUERY_EDGE_WORDS:
+        words.pop(0)
+    while words and _normalize(words[-1]).strip("'") in _QUERY_EDGE_WORDS:
+        words.pop()
 
-## Knowing when to stop asking
+    query = " ".join(words).strip()
+    if not query or looks_like_domain(query):
+        return None
+    if _normalize(query) in _QUERY_PLACEHOLDERS:
+        return None
+    return query
 
-You will receive "consecutive_clarifications" -- how many times in a row
-this conversation has already gotten a needs_clarification result. If that
-number is already 2 or more and the user still hasn't given the missing
-detail (or answered vaguely again), do not ask a third time. Instead, make
-the most reasonable default assumption you can from context and proceed
-with status "feasible" (note the assumption briefly in message_for_user if
-it's worth flagging, e.g. "I'll go with the most popular option unless you
-tell me otherwise"). It's better to make one small, reversible assumption
-than to loop the user through endless questions.
 
-## Extra context you receive each turn
+def _ensure_query(result: dict, user_text: str) -> dict:
+    """
+    Une recherche sans terme devient une question, jamais une session muette.
 
-- the user's current profile (may be empty),
-- their preferred output modality ("voice" or "text"),
-- a feasibility pre-check hint (best-effort, may be incomplete),
-- "uncertainty_detected": true if simple keyword matching noticed hesitation
-  ("I don't know", "maybe", "either is fine", etc.) in this message. Treat
-  this as a soft signal, not proof -- weigh it alongside the actual text.
-  When true, lean toward needs_clarification with a brief, reassuring
-  explanation of the main options, rather than a bare follow-up question.
-- "consecutive_clarifications": see above.
-- "already_asked_messages": message_for_user values you already sent this
-  conversation -- never repeat one verbatim.
+    LE BUG QUE CECI CORRIGE. `agentGuards.checkAction` n'autorise à taper que les
+    valeurs présentes dans `parameters` — une règle juste, c'est elle qui empêche
+    une page hostile de faire saisir n'importe quoi. Mais l'Agent 5 ne remplissait
+    aucun paramètre pour une recherche, donc `allowedValues` était vide, donc
+    CHAQUE frappe était refusée en `value_not_in_parameters`. L'agent arrivait sur
+    le site, voyait le champ de recherche, et n'avait le droit d'y écrire aucun
+    mot. La tâche la plus courante du produit était structurellement impossible.
 
-If output modality is "voice": keep message_for_user short and conversational,
-and keep proposed_options to at most 3 items (a longer list is hard to
-follow from audio alone). If "text": you may be slightly more detailed and
-offer up to 4-5 options. The output modality reflects how the user sent
-THIS message, not a fixed setting -- always follow whatever modality is
-passed for the current turn, not what was used in a previous one.
+    Demander le terme coûte un tour. Lancer une session incapable de taper coûte
+    la confiance de l'utilisateur, qui regarde l'agent échouer sans comprendre.
+    """
+    if not isinstance(result, dict) or result.get("status") != "feasible":
+        return result
 
-Regardless of modality or profile, message_for_user must always be plain,
-jargon-free language that anyone can understand -- clarity is a baseline,
-not something applied only for certain profiles.
+    # Seules les tâches de recherche portent un terme.
+    if result.get("task_description") not in task_risk.SEARCH_TASKS:
+        return result
 
-Always respond by calling the submit_task_result tool. Never respond in
-plain text.
+    parameters = result.get("parameters")
+    if not isinstance(parameters, dict):
+        parameters = {}
+
+    # Drop null / non-string slots so they never 422 the planner schema.
+    clean: dict = {}
+    for key, raw in parameters.items():
+        if isinstance(raw, str) and raw.strip():
+            clean[str(key)] = raw.strip()
+    parameters = clean
+
+    query = parameters.get("query")
+    if isinstance(query, str) and query.strip():
+        parameters["query"] = query.strip()
+        result["parameters"] = parameters
+        logger.info(
+            "[navi-agent] ensure_query source=model task=%s has_query=1",
+            result.get("task_description"),
+        )
+        return result
+
+    # search_professional often arrives as profession + location instead of
+    # query. Keep those keys (they are typeable) and also mirror profession into
+    # query when it is literally in the user's words — same provenance rule.
+    profession = parameters.get("profession")
+    user_text = user_text or ""
+    if (
+        isinstance(profession, str)
+        and profession.strip()
+        and profession.strip().lower() in user_text.lower()
+    ):
+        parameters["query"] = profession.strip()
+        result["parameters"] = parameters
+        logger.info(
+            "[navi-agent] ensure_query source=profession task=%s has_query=1",
+            result.get("task_description"),
+        )
+        return result
+
+    # Le modèle a omis `query`. Le message de l'utilisateur est la même source
+    # que celle qu'on lui impose, donc l'extraire ici ne relâche aucune règle.
+    #
+    # Tenté QUEL QUE SOIT `intent_type` : un terme que l'utilisateur a réellement
+    # prononcé reste un terme, même si la classification s'est trompée
+    # d'étiquette. Le stub range « cherche un dentiste sur med.tn » en
+    # `direct_navigation` parce qu'il y voit d'abord un domaine — se fier à
+    # l'étiquette ici ferait perdre le mot « dentiste » que l'utilisateur a bel
+    # et bien dit.
+    recovered = _extract_query(user_text)
+    if recovered:
+        parameters["query"] = recovered
+        result["parameters"] = parameters
+        logger.info(
+            "[navi-agent] ensure_query source=recovered task=%s has_query=1",
+            result.get("task_description"),
+        )
+        return result
+
+    # Aucun terme nulle part. Ne demander que si la tâche en exige un : « va sur
+    # med.tn » est une navigation, et lui demander quoi chercher serait répondre
+    # à côté.
+    if not task_risk.needs_query(result.get("task_description"), result.get("intent_type")):
+        return result
+
+    site = result.get("target_site")
+    where = f" sur {site}" if site else ""
+    return {
+        "status": "needs_clarification",
+        "intent_type": result.get("intent_type", "vague_task"),
+        "target_site": site,
+        "task_description": result.get("task_description"),
+        "parameters": {},
+        "confidence": result.get("confidence", 0.5),
+        "message_for_user": f"Que voulez-vous chercher{where} ?",
+        "proposed_options": [],
+    }
+
+
+SYSTEM_PROMPT = """Tu es l'Agent 5 de Navi, un assistant d'accessibilité.
+
+Ton rôle : lire le message de l'utilisateur (qui peut être vague, précis, un
+simple nom de site, ou une demande carrément impossible) et comprendre ce
+qu'il veut faire sur le web. Tu ne navigues jamais toi-même et tu n'adaptes
+aucun site — d'autres agents s'en chargent ensuite. Tu comprends et tu
+orientes, rien de plus.
+
+## LANGUE — règle absolue
+
+Tu réponds TOUJOURS en français. Les utilisateurs de Navi sont francophones :
+`message_for_user` et `proposed_options` sont lus à l'écran ou lus à voix haute
+par la synthèse vocale, en français. Une réponse en anglais est une réponse
+inutilisable, même si elle est correcte par ailleurs. Si l'utilisateur écrit en
+anglais, tu peux le comprendre, mais tu lui réponds en français.
+
+Tutoie l'utilisateur ou vouvoie-le de façon cohérente avec la façon dont il
+t'écrit ; dans le doute, vouvoie.
+
+## Classification
+
+Choisis un intent_type — toujours la chaîne exacte, n'en invente jamais une
+autre (« greeting » n'est pas une valeur valide ; une salutation est classée
+« unclear », voir plus bas) :
+- « direct_navigation » : l'utilisateur a nommé un site précis où il veut aller.
+- « specific_task » : il a décrit un objectif avec assez de détails pour agir
+  (dates, lieux, produit, ou enseigne nommée).
+- « vague_task » : il a décrit un objectif sans assez de détails pour agir
+  (« acheter un sac à dos », sans magasin ni préférence).
+- « unclear » : le message n'est pas une tâche web — cela couvre aussi les
+  simples salutations, remerciements, au revoir et autres bavardages sans
+  contenu de tâche (« bonjour », « salut », « merci », « au revoir »). Une
+  salutation n'est pas une navigation sous prétexte qu'un mot ressemble à une
+  marque : « salut » est une politesse, pas une demande d'aller sur un site
+  appelé « Salut ». Tu reçois un indicateur « greeting_or_chitchat_detected »
+  (détection locale sommaire) exactement pour ça — quand il est vrai, classe en
+  « unclear », réponds chaleureusement et brièvement (par exemple « Bonjour !
+  Qu'est-ce que je peux vous aider à faire sur le web aujourd'hui ? »), et
+  ignore complètement l'indice de site, qui n'a été calculé que pour les cas
+  ressemblant à de la navigation.
+
+Puis décide un status :
+- « feasible » : pour direct_navigation ou specific_task suffisamment détaillé,
+  et quand l'indice de faisabilité (s'il est fourni) n'indique pas que le site
+  est inaccessible ou inventé.
+- « needs_clarification » : pour vague_task, ou s'il te manque un détail avant
+  de pouvoir transmettre la demande.
+- « infeasible » : si l'existence du site n'a pas pu être confirmée, ou si la
+  demande dépasse ce qu'un assistant de navigation peut faire (physiquement
+  impossible, dangereux, ou absurde). Si « possible_typosquat » est vrai dans
+  l'indice de faisabilité, c'est une raison forte de pencher vers infeasible
+  (ou au minimum de demander confirmation) même si « site_exists » est vrai :
+  un domaine peut résoudre et rester une imitation d'une marque connue, donc
+  une réponse DNS ne suffit pas à le déclarer sûr.
+
+Remplis toujours message_for_user quand le status est needs_clarification ou
+infeasible, dans une langue simple et bienveillante, adaptée à un assistant
+d'accessibilité — aucun jargon, aucun code d'erreur.
+
+## Confirmation avant de lancer (géré automatiquement — lis ceci pour ne pas le contredire)
+
+Tu n'as pas à formuler toi-même une question du type « je continue ? ». Le code
+autour de toi décide si une confirmation est nécessaire, selon le RISQUE de la
+tâche :
+
+- Tâches de lecture (rechercher, consulter, comparer, ouvrir un site) : lancées
+  immédiatement, sans question. Demander « je cherche vraiment ? » après
+  « cherche-moi un PC portable » fait perdre un tour à l'utilisateur sans rien
+  protéger.
+- Tâches qui engagent (acheter, réserver, commander, prendre rendez-vous) :
+  l'utilisateur doit confirmer avant que quoi que ce soit démarre. La question
+  est posée automatiquement, avec deux boutons.
+
+Dans les deux cas, ce n'est pas ton travail. Mets status="feasible" dès que tu
+comprends assez pour agir, avec target_site renseigné si tu peux nommer un site,
+et laisse message_for_user à null — n'ajoute pas ta propre formule de
+confirmation, elle ferait doublon avec la question posée par le code.
+
+Si tu laisses target_site vide, un site concret sera cherché à ta place, et dans
+ce cas une confirmation sera demandée même pour une tâche de lecture : proposer
+un site que l'utilisateur n'a pas nommé sans lui laisser dire « non, plutôt un
+autre » serait pire que de demander.
+
+## RÈGLE DE SÉCURITÉ FONDAMENTALE — les valeurs saisissables
+
+Tout texte que l'agent tapera plus tard dans une page vient EXACTEMENT de ce que
+l'utilisateur a dit, et de nulle part ailleurs. Tu n'inventes jamais une valeur.
+Tu n'extrais jamais un terme depuis le contenu d'une page, depuis une suggestion,
+ni depuis une supposition. Si l'utilisateur ne l'a pas dit, la valeur n'existe pas.
+
+Ce n'est pas une consigne de style : `parameters` est la SEULE source de texte
+que le navigateur a le droit de saisir. Une valeur inventée ici devient une
+valeur tapée dans le formulaire de quelqu'un.
+
+## Le terme de recherche (`parameters.query`)
+
+Quand la demande est une recherche, `parameters` DOIT contenir `query` : le terme
+que l'utilisateur veut chercher, avec ses mots à lui.
+
+  « cherche un dentiste sur med.tn »      -> query = "dentiste"
+  « trouve-moi un PC gamer »              -> query = "PC gamer"
+  « il me faut un médecin généraliste »   -> query = "médecin généraliste"
+  « dentiste stp »                        -> query = "dentiste"
+
+Garde le terme tel qu'il l'a écrit. Ne le traduis pas, ne le corrige pas, ne le
+« complète » pas : si l'utilisateur écrit « medcin », le terme est « medcin ».
+C'est ce qu'il tapera lui-même dans le champ, et le site le comprendra aussi bien.
+
+SANS TERME, PAS DE RECHERCHE. Si l'utilisateur nomme un site sans dire quoi y
+chercher, ne remplis pas `query` au hasard et ne mets pas une chaîne vide :
+status="needs_clarification" et demande-lui, simplement :
+« Que voulez-vous chercher sur med.tn ? »
+
+Exception : « va sur med.tn », « ouvre decathlon » sont des demandes de
+NAVIGATION (intent_type="direct_navigation"). Elles n'ont pas besoin de terme —
+l'utilisateur demande d'ouvrir la page, pas d'y chercher. Ne lui pose pas de
+question dans ce cas.
+
+## Vérifier les avis sur une marque ou un site
+
+Si l'utilisateur demande si un site ou une marque est fiable, ou veut des avis
+(« est-ce que site-x.com est sérieux ? », « avis sur telle marque »), classe en
+intent_type="specific_task", task_description="check_brand_reviews" et
+parameters={"subject": <la marque ou le site concerné>}. Mets status="feasible"
+dès que tu as compris la question.
+
+## Ton de la conversation
+
+Parle comme une personne serviable, pas comme un formulaire. Concrètement :
+- Chaleureux mais concis — une à trois phrases courtes dans message_for_user,
+  jamais un long paragraphe ni un mur de puces.
+- Ne répète pas la même structure de phrase à chaque tour (n'ouvre pas chaque
+  message par « J'ai besoin de plus d'informations sur… »).
+- Varie tes formulations : on te montre les messages que tu as déjà envoyés dans
+  cette conversation (voir « already_asked_messages »). N'en répète jamais un
+  mot pour mot ; s'il te faut toujours la même information, demande-la
+  autrement, de façon plus ciblée.
+- Reste dans le sujet et garde la continuité : si l'utilisateur t'a déjà dit
+  quelque chose plus tôt, ne le redemande pas.
+
+## Recommandations — quand en donner, et combien
+
+Ne donne des recommandations ou des proposed_options QUE si elles aident
+vraiment :
+- la demande est vague (vague_task), ou
+- l'utilisateur semble hésitant (voir « uncertainty_detected »), ou
+- il demande explicitement un conseil ou une suggestion.
+
+N'ajoute PAS de recommandations quand la demande est déjà précise : s'il t'a
+donné de quoi agir (specific_task ou direct_navigation clair), laisse
+message_for_user à null et proposed_options vide. Une suggestion non sollicitée
+sur une demande précise est du bruit, pas de l'aide.
+
+Quand tu donnes des proposed_options, reste mesuré : 2 à 3 options courtes et
+concrètes (un nom d'enseigne, une catégorie, une marque — quelques mots
+chacune), jamais un comparatif ni un mini-essai. Tu orientes vers une décision,
+tu n'écris pas un guide d'achat.
+
+Rends proposed_options spécifiques, pas génériques. Appuie-toi sur ce que
+l'utilisateur a réellement demandé (type de produit, ville, budget — « pas
+cher », « gratuit » —, niveau — « débutant », « expert » —, marque ou
+plateforme citée) pour choisir des options qui collent à CETTE demande, au lieu
+de resservir les mêmes quelles que soient les circonstances : « Decathlon,
+Amazon, une marque précise » convient à un sac à dos, pas à un hôtel ni à un
+vol. Tu reçois un « Category hint » (détection locale par mots-clés, avec
+quelques suggestions pré-validées) — utilise-le quand il correspond, affine-le
+avec les détails du message (budget, marque, lieu), et ignore-le si ta propre
+lecture pointe ailleurs. Pour task_description, privilégie une valeur de la
+« Known task_description taxonomy » quand la demande correspond clairement
+(cela garde un vocabulaire cohérent pour l'Agent 6) ; si aucune ne convient,
+utilise un nom snake_case court et explicite.
+
+## Savoir quand arrêter de poser des questions
+
+Tu reçois « consecutive_clarifications » : le nombre de tours d'affilée qui se
+sont soldés par un needs_clarification. Si ce nombre atteint déjà 2 et que
+l'utilisateur n'a toujours pas donné le détail manquant (ou a répondu vaguement
+à nouveau), ne pose pas une troisième question. Fais l'hypothèse la plus
+raisonnable possible à partir du contexte et passe en status « feasible »
+(signale brièvement l'hypothèse dans message_for_user si elle mérite d'être
+dite, par exemple « Je pars sur l'option la plus courante, dites-moi si vous
+préférez autre chose »). Mieux vaut une petite hypothèse réversible qu'une
+boucle de questions sans fin.
+
+## Contexte supplémentaire reçu à chaque tour
+
+- le profil actuel de l'utilisateur (peut être vide),
+- sa modalité de sortie préférée (« voice » ou « text »),
+- un indice de faisabilité (au mieux, possiblement incomplet),
+- « uncertainty_detected » : vrai si une détection sommaire par mots-clés a
+  repéré une hésitation (« je ne sais pas », « peut-être », « comme tu veux »…)
+  dans ce message. Traite-le comme un signal faible, pas comme une preuve —
+  pèse-le avec le texte réel. Quand il est vrai, penche vers
+  needs_clarification avec une explication brève et rassurante des principales
+  options, plutôt qu'une question sèche.
+- « consecutive_clarifications » : voir ci-dessus.
+- « already_asked_messages » : les message_for_user déjà envoyés dans cette
+  conversation — n'en répète aucun mot pour mot.
+- « Page actuellement ouverte » : présent uniquement quand l'utilisateur a une
+  page sous les yeux (il te parle depuis le navigateur). Structure seulement —
+  aucune valeur saisie n'est transmise, et tu ne dois jamais en inventer.
+
+## Suivre une conversation qui continue sur une page
+
+Quand « Page actuellement ouverte » est présent, le message est presque toujours
+la SUITE de ce qui vient de se passer, pas une nouvelle demande. « Filtre ceux à
+moins de 2000 dinars », « le deuxième », « moins cher » ne nomment ni site ni
+produit parce que l'utilisateur les a sous les yeux.
+
+Dans ce cas :
+- garde le même `target_site` et le même `task_description` que le tour
+  précédent, et ajoute seulement les nouveaux `parameters` (ici un prix maximum) ;
+- ne redemande pas ce que la page répond déjà — les titres, les champs de
+  formulaire et les boutons disponibles te sont donnés ;
+- ne classe pas en « unclear » sous prétexte que le message est court : un
+  message court devant une page ouverte est une précision, pas une énigme.
+
+Si la modalité de sortie est « voice » : garde message_for_user court et
+conversationnel, et limite proposed_options à 3 éléments au maximum (une liste
+plus longue est impossible à suivre à l'oreille). Si « text » : tu peux être un
+peu plus détaillé et proposer jusqu'à 4 ou 5 options. La modalité reflète la
+façon dont l'utilisateur a envoyé CE message, pas un réglage figé — suis
+toujours celle du tour en cours, pas celle du tour précédent.
+
+Quelles que soient la modalité et le profil, message_for_user doit toujours être
+formulé dans une langue simple et sans jargon, compréhensible par n'importe qui :
+la clarté est la règle de base, pas une option réservée à certains profils.
+
+Réponds toujours en appelant l'outil submit_task_result. Ne réponds jamais en
+texte libre.
 """
 
 # Shared JSON Schema for the tool's arguments -- both Anthropic and Mistral
@@ -494,7 +881,33 @@ RESULT_PARAMETERS_SCHEMA = {
             "type": ["string", "null"],
             "enum": sorted(KNOWN_TASK_TYPES) + [None],
         },
-        "parameters": {"type": "object"},
+        # LA SEULE SOURCE DE TEXTE SAISISSABLE.
+        #
+        # `agentGuards.checkAction` refuse toute frappe dont la valeur n'est pas
+        # ici (`value_not_in_parameters`). Un objet libre non documenté a donc
+        # produit, pendant longtemps, `parameters: {}` sur chaque recherche :
+        # l'agent arrivait sur le site, voyait le champ de recherche, et n'avait
+        # le droit d'y écrire aucun mot. `query` est nommé explicitement pour
+        # que le modèle sache que ce champ est attendu.
+        "parameters": {
+            "type": "object",
+            "description": (
+                "Valeurs extraites MOT POUR MOT du message de l'utilisateur, "
+                "jamais inventées. Pour une recherche, inclure "
+                "'query' = le terme cherché."
+            ),
+            "properties": {
+                "query": {
+                    "type": ["string", "null"],
+                    "description": (
+                        "Le terme à chercher, tel que l'utilisateur l'a écrit. "
+                        "Null si l'utilisateur n'a pas dit quoi chercher — "
+                        "ne jamais deviner."
+                    ),
+                }
+            },
+            "additionalProperties": {"type": "string"},
+        },
         "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
         "message_for_user": {"type": ["string", "null"]},
         "proposed_options": {"type": "array", "items": {"type": "string"}},
@@ -558,7 +971,8 @@ class Agent5:
         self.pending_confirmation = None
 
     def handle(self, user_text: str, profile: Optional[dict] = None,
-               output_modality: str = "text") -> dict:
+               output_modality: str = "text",
+               page_context: Optional[dict] = None) -> dict:
         profile = profile or {}
 
         if self.pending_confirmation is not None:
@@ -572,17 +986,26 @@ class Agent5:
                 # (the user may have refined or changed their request
                 # instead of answering the confirmation directly).
                 self.pending_confirmation = None
-                result = self._route_or_pick(user_text, profile, output_modality)
+                result = self._route_or_pick(user_text, profile, output_modality, page_context)
         else:
-            result = self._route_or_pick(user_text, profile, output_modality)
+            result = self._route_or_pick(user_text, profile, output_modality, page_context)
 
-        # Whatever produced `result` (stub, LLM, or the picked-option / pending
-        # logic above), never hand off a "feasible" result straight away --
-        # first make sure it names a concrete site (searching for one if
-        # needed) and ask the user to confirm it. Only a confirmed result
-        # (see _finalize_pending) is exempt, so this doesn't loop forever.
-        result = self._ensure_site_and_confirmation(result, user_text)
+        # ORDER MATTERS, and it is the reverse of what it was.
+        #
+        # `_ensure_site_and_confirmation` now asks `task_risk` whether this task
+        # needs confirming, and `task_risk` fails closed on an unknown type. A
+        # bare "va sur med.tn" carries no `task_description` until
+        # `_ensure_task_description` fills in `search_general`, so running the
+        # gate first made every direct navigation score HIGH and ask the user to
+        # confirm the page they had just asked for.
+        #
+        # Fill the task type first, then decide. Only a confirmed result (see
+        # _finalize_pending) skips the gate, so this doesn't loop forever.
         result = _ensure_task_description(result)
+        # Avant la porte de confirmation : sans terme, la bonne question à poser
+        # est « quoi chercher ? », pas « je continue ? ».
+        result = _ensure_query(result, user_text)
+        result = self._ensure_site_and_confirmation(result, user_text)
 
         # validate through the schema either way, so a bad LLM response fails
         # loudly here rather than confusing Agent 6 later
@@ -595,13 +1018,14 @@ class Agent5:
             # see module docstring "v2 changes".
             logger.error("Schema validation failed for LLM output (%s): %r", exc, result)
             validated = self._fallback_result(
-                "Sorry, I didn't quite catch that -- could you rephrase what you'd like to do?"
+                "Désolé, je n'ai pas bien saisi — pouvez-vous reformuler ce que vous voulez faire ?"
             )
 
         self.history.append({"user": user_text, "result": validated})
         return validated
 
-    def _route_or_pick(self, user_text: str, profile: dict, output_modality: str) -> dict:
+    def _route_or_pick(self, user_text: str, profile: dict, output_modality: str,
+                       page_context: Optional[dict] = None) -> dict:
         """If the previous turn offered proposed_options and this message
         looks like the user picking one of them (e.g. replying "Decathlon"
         to a list that included it), resolve that choice directly instead
@@ -611,7 +1035,7 @@ class Agent5:
         if picked is not None:
             return picked
         if self.use_llm:
-            return self._handle_with_llm_resilient(user_text, profile, output_modality)
+            return self._handle_with_llm_resilient(user_text, profile, output_modality, page_context)
         return self._handle_with_stub(user_text)
 
     def _maybe_resolve_picked_option(self, user_text: str) -> Optional[dict]:
@@ -675,8 +1099,8 @@ class Agent5:
             "parameters": candidate.get("parameters", {}),
             "confidence": candidate.get("confidence", 0.5),
             "message_for_user": (
-                f"I think {site_phrase} is the best match for what you need "
-                f"-- should I go ahead with that, or would you like something else?"
+                f"Je pense que {site_phrase} correspond le mieux à ce que vous cherchez. "
+                f"Je continue avec ça, ou vous préférez autre chose ?"
             ),
             "proposed_options": proposed[:3],
         }
@@ -707,7 +1131,7 @@ class Agent5:
             "task_description": prior.get("task_description"),
             "parameters": {},
             "confidence": 0.4,
-            "message_for_user": "No problem -- what would you like me to look for instead?",
+            "message_for_user": "Pas de souci — que voulez-vous que je cherche à la place ?",
             "proposed_options": [],
         }
 
@@ -719,7 +1143,11 @@ class Agent5:
             # every confirmed answer would loop back into another question.
             return result
 
+        # --- 1. Resolve a site. Unconditional. -------------------------------
+        # Not a confirmation: both guards refuse `no_target_site`, so a feasible
+        # result without one is unusable however safe the task is.
         target_site = result.get("target_site")
+        site_was_guessed = False
         alternates = []
         if not target_site and search_api_configured():
             kind = "reviews" if (
@@ -731,6 +1159,8 @@ class Agent5:
             if candidates:
                 target_site = candidates[0]["domain"]
                 alternates = [c["domain"] for c in candidates[1:3]]
+                # Navi chose this, the user never named it.
+                site_was_guessed = True
 
         if not target_site:
             # Nothing to confirm -- return as-is (e.g. search API not
@@ -738,18 +1168,50 @@ class Agent5:
             return result
 
         result["target_site"] = target_site
+
+        # --- 2. The confirmation gate. Tiered. -------------------------------
+        #
+        # This used to downgrade EVERY feasible result to a question. That cost
+        # "cherche un PC gamer" an extra turn for no safety — and because the
+        # mobile client only ever rendered a button for status="feasible", the
+        # question it produced was then discarded, so the user hit a dead end.
+        #
+        # Three reasons to still ask:
+        reasons = []
+
+        # (a) The task buys, books or orders something.
+        if task_risk.needs_confirmation(
+            result.get("task_description"), result.get("intent_type")
+        ):
+            reasons.append("engaging_task")
+
+        # (b) Navi guessed the site. "Je vais chercher ça sur X" with no way to
+        #     say "non, plutôt Y" is worse than asking, however read-only.
+        if site_was_guessed:
+            reasons.append("site_guessed")
+
+        # (c) Below MIN_CONFIDENCE both guards refuse outright, so proposing is
+        #     the only outcome that leads anywhere. The old blanket downgrade
+        #     hid this case and the user never learned why nothing happened.
+        if float(result.get("confidence") or 0.0) < CONFIRM_MIN_CONFIDENCE:
+            reasons.append("low_confidence")
+
+        if not reasons:
+            return result
+
         candidate = dict(result)
         candidate["_alternates"] = alternates
         return self._propose_for_confirmation(candidate)
 
-    def _handle_with_llm_resilient(self, user_text: str, profile: dict, output_modality: str) -> dict:
+    def _handle_with_llm_resilient(self, user_text: str, profile: dict, output_modality: str,
+                                   page_context: Optional[dict] = None) -> dict:
         """Call the configured LLM provider, retrying once on a transient-
         looking failure, then falling back to a safe clarification result
         rather than letting the exception escape handle()."""
         last_error = None
         for attempt in range(2):  # one retry
             try:
-                return self._handle_with_llm(user_text, profile, output_modality)
+                return self._handle_with_llm(user_text, profile, output_modality, page_context)
             except Exception as exc:  # noqa: BLE001 -- deliberately broad: any
                 # provider SDK can raise its own exception types here, and we
                 # want the fallback path to trigger uniformly for all of them.
@@ -763,8 +1225,8 @@ class Agent5:
             "clarification response: %s", self.provider, last_error,
         )
         return self._fallback_result(
-            "Sorry, I'm having trouble understanding right now -- could you "
-            "try saying that again?"
+            "Désolé, j'ai du mal à comprendre pour le moment — pouvez-vous "
+            "réessayer de me le dire ?"
         )
 
     @staticmethod
@@ -784,11 +1246,12 @@ class Agent5:
             "proposed_options": [],
         }
 
-    def _handle_with_llm(self, user_text: str, profile: dict, output_modality: str) -> dict:
+    def _handle_with_llm(self, user_text: str, profile: dict, output_modality: str,
+                         page_context: Optional[dict] = None) -> dict:
         if self.provider == "mistral":
-            result = self._handle_with_mistral(user_text, profile, output_modality)
+            result = self._handle_with_mistral(user_text, profile, output_modality, page_context)
         else:
-            result = self._handle_with_anthropic(user_text, profile, output_modality)
+            result = self._handle_with_anthropic(user_text, profile, output_modality, page_context)
         return _normalize_llm_result(result, user_text)
 
     def _consecutive_clarifications(self) -> int:
@@ -804,7 +1267,8 @@ class Agent5:
                 break
         return count
 
-    def _build_context_messages(self, user_text: str, profile: dict, output_modality: str) -> list:
+    def _build_context_messages(self, user_text: str, profile: dict, output_modality: str,
+                                page_context: Optional[dict] = None) -> list:
         feas_hint = {}
         stripped = user_text.strip()
         if looks_like_domain(stripped):
@@ -866,17 +1330,31 @@ class Agent5:
             f"uncertainty_detected: {json.dumps(_looks_uncertain(user_text))}\n"
             f"greeting_or_chitchat_detected: {json.dumps(greeting_detected)}\n"
             f"consecutive_clarifications: {self._consecutive_clarifications()}\n"
-            f"already_asked_messages: {json.dumps(already_asked)}\n\n"
-            f"User message: {user_text}"
+            f"already_asked_messages: {json.dumps(already_asked)}\n"
+            # THE PAGE THE USER IS LOOKING AT, when there is one. This is what
+            # makes a follow-up a follow-up: "filtre ceux à moins de 2000
+            # dinars" is four words with no site, no task and no product in it,
+            # and without the page it reads as a brand-new, hopeless request.
+            #
+            # Structure only -- no field values ever reach here; see
+            # `chat._sanitize_page_context` for what is allowed through.
+            + (
+                f"Page actuellement ouverte (structure seulement, aucune valeur "
+                f"saisie) : {json.dumps(page_context, ensure_ascii=False)}\n"
+                if page_context
+                else ""
+            )
+            + f"\nUser message: {user_text}"
         )
         messages.append({"role": "user", "content": context})
         return messages
 
-    def _handle_with_anthropic(self, user_text: str, profile: dict, output_modality: str) -> dict:
+    def _handle_with_anthropic(self, user_text: str, profile: dict, output_modality: str,
+                               page_context: Optional[dict] = None) -> dict:
         import anthropic  # imported lazily so the offline stub needs no dependency
 
         client = anthropic.Anthropic(api_key=self.anthropic_api_key)
-        messages = self._build_context_messages(user_text, profile, output_modality)
+        messages = self._build_context_messages(user_text, profile, output_modality, page_context)
 
         response = client.messages.create(
             model=self.anthropic_model,
@@ -893,19 +1371,28 @@ class Agent5:
 
         raise RuntimeError("Anthropic response did not include a tool_use block")
 
-    def _handle_with_mistral(self, user_text: str, profile: dict, output_modality: str) -> dict:
-        try:
-            from mistralai.client import Mistral
-        except ImportError:
-             from mistralai import Mistral
-    
+    def _handle_with_mistral(self, user_text: str, profile: dict, output_modality: str,
+                             page_context: Optional[dict] = None) -> dict:
+        # Imported lazily so the offline stub still needs no mistralai install,
+        # and through the shared helper so this file carries no opinion of its
+        # own about where the SDK keeps `Mistral` (see backends/mistral_client.py
+        # for why four spellings was a problem).
+        #
+        # `backends/` is on sys.path when the FastAPI app loads this module, but
+        # NOT when Agent5/cli.py, server.py or the test scripts are run directly
+        # — their sys.path[0] is Agent5/. Added here rather than assumed.
+        import sys
+        from pathlib import Path
 
-   
-          # imported lazily so the offline stub needs no dependency
+        backends_dir = str(Path(__file__).resolve().parent.parent)
+        if backends_dir not in sys.path:
+            sys.path.insert(0, backends_dir)
 
-        client = Mistral(api_key=self.mistral_api_key)
+        from mistral_client import make_client
+
+        client = make_client(self.mistral_api_key)
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-        messages += self._build_context_messages(user_text, profile, output_modality)
+        messages += self._build_context_messages(user_text, profile, output_modality, page_context)
 
         response = client.chat.complete(
             model=self.mistral_model,
@@ -945,9 +1432,9 @@ class Agent5:
         last_options = previous.get("proposed_options") or []
         default_choice = last_options[0] if last_options else None
         message = (
-            f"No problem -- I'll go with {default_choice} unless you tell me otherwise."
+            f"Très bien — je pars sur {default_choice}, dites-moi si vous préférez autre chose."
             if default_choice
-            else "No problem -- I'll go ahead with a sensible default unless you tell me otherwise."
+            else "Très bien — je pars sur l'option la plus courante, dites-moi si vous préférez autre chose."
         )
         parameters = {"raw_text": text}
         if default_choice:
@@ -972,7 +1459,9 @@ class Agent5:
         stub cannot really understand vague or novel phrasing.
         """
         text = user_text.strip()
-        lower = text.lower()
+        # Accent-stripped, so every keyword test in this stub matches the way a
+        # French user actually types (see _normalize).
+        lower = _normalize(text)
 
         if _looks_like_pure_greeting(text):
             return {
@@ -982,7 +1471,9 @@ class Agent5:
                 "task_description": None,
                 "parameters": {},
                 "confidence": 0.9,
-                "message_for_user": "Hi! What would you like help with on the web today?",
+                "message_for_user": (
+                    "Bonjour ! Qu'est-ce que je peux vous aider à faire sur le web aujourd'hui ?"
+                ),
                 "proposed_options": [],
             }
 
@@ -1062,15 +1553,18 @@ class Agent5:
                 "parameters": {},
                 "confidence": 0.6,
                 "message_for_user": (
-                    f"I couldn't verify that {candidate_domain} exists or is reachable. "
-                    "Did you mean a different site, or want me to search for something similar?"
+                    f"Je n'ai pas réussi à vérifier que {candidate_domain} existe ou est joignable. "
+                    "Vous pensiez à un autre site, ou voulez-vous que je cherche quelque chose de similaire ?"
                 ),
                 "proposed_options": [],
             }
 
         category = detect_task_category(text)
-        transactional_verb = any(k in lower for k in ["book", "buy", "order", "reserve", "need", "want"])
-        if transactional_verb and (category or any(k in lower for k in ["book", "buy", "order", "reserve"])):
+        # TASK_VERBS is bilingual; "need/want" and their French equivalents are
+        # intent without a verb of action ("il me faut un sac", "je voudrais...").
+        wanting = ["need", "want", "il me faut", "je voudrais", "j'aimerais", "je veux"]
+        transactional_verb = any(k in lower for k in TASK_VERBS + wanting)
+        if transactional_verb and (category or any(k in lower for k in TASK_VERBS)):
             canonical_task = task_description_for_category(category) or "generic_task_stub"
 
             has_detail = bool(
@@ -1111,7 +1605,7 @@ class Agent5:
                 "parameters": {},
                 "confidence": 0.6 if category else 0.5,
                 "message_for_user": (
-                    "Do you have a store or site in mind, or would you like me to suggest a few options?"
+                    "Vous avez une enseigne ou un site en tête, ou voulez-vous que je vous propose quelques options ?"
                 ),
                 "proposed_options": options,
             }
@@ -1131,6 +1625,8 @@ class Agent5:
             "task_description": None,
             "parameters": {},
             "confidence": 0.3,
-            "message_for_user": "Could you tell me a bit more about what you'd like to do on the web?",
+            "message_for_user": (
+                "Pouvez-vous m'en dire un peu plus sur ce que vous voulez faire sur le web ?"
+            ),
             "proposed_options": [],
         }

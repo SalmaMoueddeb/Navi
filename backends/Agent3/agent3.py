@@ -3,7 +3,6 @@ import os
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
-from mistralai.client import Mistral
 from pydantic import ValidationError
 
 from agent3_models import Agent3Output
@@ -11,6 +10,26 @@ from agent3_prompt import AGENT3_SYSTEM_PROMPT
 
 
 load_dotenv()
+
+
+def _make_mistral_client(api_key):
+    """
+    Client Mistral construit via le helper partagé (backends/mistral_client.py),
+    qui est le seul endroit à savoir où le SDK range `Mistral`.
+
+    `backends/` est sur sys.path quand l'app FastAPI charge ce module, mais pas
+    quand Agent3/app.py est lancé seul — d'où l'ajout explicite.
+    """
+    import sys
+    from pathlib import Path
+
+    backends_dir = str(Path(__file__).resolve().parent.parent)
+    if backends_dir not in sys.path:
+        sys.path.insert(0, backends_dir)
+
+    from mistral_client import make_client
+
+    return make_client(api_key)
 
 
 class Agent3:
@@ -48,7 +67,7 @@ class Agent3:
                 "La variable MISTRAL_API_KEY est absente du fichier .env."
             )
 
-        self.client = Mistral(api_key=api_key)
+        self.client = _make_mistral_client(api_key)
         self.model = model
 
     def analyze(

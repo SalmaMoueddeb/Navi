@@ -4,17 +4,17 @@ import NaviAuthScreen from '@/components/NaviAuthScreen';
 import NaviFloatingMic from '@/components/NaviFloatingMic';
 import NaviTouchCapture from '@/components/NaviTouchCapture';
 import NaviUserStateBackground from '@/components/NaviUserStateBackground';
-import naviVoice from '@/components/NaviVoice';
 import NaviWelcomeScreen from '@/components/NaviWelcomeScreen';
 import { NaviAdaptationProvider, useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { supabase } from '@/lib/supabase';
+import { submitUserTurn } from '@/services/NaviBrowserConversation';
 import { capabilitiesFromMiniGames } from '@/services/NaviCapabilitySync';
 import { createMiniGamesSessionStore } from '@/services/MiniGamesSessionStore';
 import { saveResultsLocally } from '@/services/MiniGamesResultsService';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { claimAnonymousSync, startNaviSync } from '@/services/naviSyncClient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Stack } from 'expo-router';
+import { Stack, router } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
 
@@ -174,10 +174,22 @@ function RootNavigator() {
           <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
         </Stack>
       </NaviTouchCapture>
+      {/* THE MICROPHONE IS NOW WIRED TO SOMETHING.
+          This used to be `naviVoice.speak("Tu as dit : " + text)` — Navi
+          repeated the command back and did nothing with it. Every spoken
+          instruction in the app died on this line.
+
+          `submitUserTurn` decides where the words belong: a question the browser
+          agent is waiting on, a follow-up for the page it is working on, or a
+          new request for Agent 5. When it starts a task and the Navigator tab is
+          not mounted, the task is left in the handoff singleton and the user is
+          taken there — otherwise the agent would begin on a WebView nobody is
+          looking at. */}
       <NaviFloatingMic
         style={{}}
-        onVoiceResult={(text) => {
-          naviVoice.speak("Tu as dit : " + text);
+        onVoiceResult={async (text) => {
+          const result = await submitUserTurn(text, { interactionMode: 'voice' });
+          if (result?.started === 'handoff') router.push('/(tabs)/');
         }}
       />
       {/* Eye tracking is off: it held the front camera open for the whole

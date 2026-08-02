@@ -15,11 +15,18 @@ import {
   View,
 } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviChatbotService } from '@/services/NaviChatbotService';
+import {
+  getMessages,
+  isSending,
+  resetChatSession,
+  subscribeMessages,
+} from '@/services/naviChatSession';
+import { submitUserTurn } from '@/services/NaviBrowserConversation';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { offerTask } from '@/services/naviTaskHandoff';
 import { admitTask } from '@/services/calculations/agentGuards';
 import NaviMascot, { NaviMini } from './NaviMascot';
+import NaviMessageBubble from './NaviMessageBubble';
 import naviVoice from './NaviVoice';
 
 // ── Pinch-to-zoom for the conversation ─────
@@ -29,8 +36,8 @@ import naviVoice from './NaviVoice';
 // at the same width, which is the point of zooming a conversation.
 const TEXT_ZOOM_MIN = 1;
 const TEXT_ZOOM_MAX = 2.2;
-const BASE_BUBBLE_FONT = 15;
-const BASE_BUBBLE_LINE = 22;
+// The bubble's own base font/line sizes moved to NaviMessageBubble with the
+// markup; this screen only computes the multiplier and passes it down.
 
 function touchDistance(touches) {
   const [a, b] = touches;
@@ -51,13 +58,15 @@ function touchDistance(touches) {
 export default function NaviIntakeScreen() {
   const router = useRouter();
   const [inputText, setInputText] = useState('');
-  const [messages, setMessages] = useState([]);
-  const [isTyping, setIsTyping] = useState(false);
+  // The transcript lives in `naviChatSession`, not here. The chat dock over the
+  // browser tab shows the SAME conversation, and two copies of it would mean the
+  // confirmation Navi asked for on one surface is unanswerable on the other.
+  const [messages, setMessagesState] = useState(getMessages);
+  const [isTyping, setIsTyping] = useState(isSending);
   const [mood, setMood] = useState('idle');
   const [attachedImage, setAttachedImage] = useState(null);
   const [textZoom, setTextZoom] = useState(1);
   const scrollRef = useRef(null);
-  const chatRef = useRef(null);
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
   const { colors } = tokens;
@@ -165,6 +174,22 @@ export default function NaviIntakeScreen() {
 
   const scrollDown = () => setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 150);
 
+  // Follow the shared transcript. Plain subscribe + setState rather than
+  // `useSyncExternalStore`: the store hands out a mutable array, and
+  // getSnapshot would have to return a stable identity for it — the subscribe
+  // form is the one that matches how `subscribePendingTask` is already used.
+  useEffect(() => {
+    const unsubscribe = subscribeMessages((next) => {
+      setMessagesState(next);
+      setIsTyping(isSending());
+      scrollDown();
+    });
+    // A reply that arrived while this tab was unmounted is already in the store.
+    setMessagesState(getMessages());
+    setIsTyping(isSending());
+    return unsubscribe;
+  }, []);
+
   // ── Image picking ────────────────────────
 
   const pickImage = () => {
@@ -209,110 +234,82 @@ export default function NaviIntakeScreen() {
 
   // ── Envoyer un message ───────────────────
 
-  const getChat = () => {
-    if (!chatRef.current) chatRef.current = new NaviChatbotService({});
-    return chatRef.current;
-  };
-
-  const onSend = async () => {
-    const text = inputText.trim();
-    if ((!text && !attachedImage) || isTyping) return;
-
-    const displayText = text || 'Analyse cette image';
-    const image = attachedImage?.base64 || null;
-
-    // The empty Navi bubble is appended up front and then filled in place as
-    // tokens arrive, so the answer appears to be written rather than to appear
-    // all at once after a wait.
-    let replyIndex = -1;
-    setMessages((p) => {
-      const next = [
-        ...p,
-        { role: 'user', text: displayText, image: attachedImage?.uri || null },
-        { role: 'navi', text: '' },
-      ];
-      replyIndex = next.length - 1;
-      return next;
-    });
+  /**
+   * Send a turn through the shared session.
+   *
+   * The transcript, the streaming, the concurrency guard and the speaking all
+   * live in `naviChatSession` now, so the dock does the same thing without a
+   * second copy of it. What stays here is what is genuinely this screen's:
+   * the composer, the mascot's mood, and the decision to change tab.
+   */
+  const send = async (text, { image = null, imageUri = null, interactionMode = 'text' } = {}) => {
+    if (isSending()) return;
 
     setInputText('');
     setAttachedImage(null);
-    setIsTyping(true);
     setMood('thinking');
     scrollDown();
 
-    const response = await getChat().sendMessage(displayText, {
-      image,
-      onToken: (accumulated) => {
-        setMessages((p) => {
-          if (replyIndex < 0 || replyIndex >= p.length) return p;
-          const next = [...p];
-          next[replyIndex] = { ...next[replyIndex], text: accumulated };
-          return next;
-        });
-        // Only the first token needs to clear the indicator; after that the
-        // growing text is its own progress signal.
-        setIsTyping(false);
-        scrollDown();
-      },
-    });
+    // ROUTED, NOT SENT DIRECTLY. This screen used to call `sendChatMessage` and
+    // then decide about the Navigator itself. It is not the only surface that
+    // has to make that decision any more — the dock, the mic and the agent
+    // overlay all send turns too — and three copies of "is this a new task or an
+    // answer to a question the agent is waiting on?" is three chances to
+    // disagree. `submitUserTurn` owns it; this screen keeps what is genuinely
+    // its own: the composer, the mascot's mood, and changing tab.
+    const result = await submitUserTurn(text, { image, imageUri, interactionMode });
 
-    setIsTyping(false);
+    if (result.route === 'agent') {
+      // The words went to the browser agent — the user answered a question it
+      // asked, or told it what to do next on the page it is already on.
+      setMood('happy');
+      setTimeout(() => setMood('idle'), 2000);
+      scrollDown();
+      return;
+    }
 
-    if (response.isError) {
-      setMessages((p) => {
-        const next = [...p];
-        if (replyIndex >= 0 && replyIndex < next.length) {
-          next[replyIndex] = { ...next[replyIndex], text: response.errorMessage };
-        }
-        return next;
-      });
-      naviVoice.speak(response.errorMessage);
+    const response = result.response;
+    if (!response || response.isError) {
       setMood('idle');
       scrollDown();
       return;
     }
 
-    // Agent 5 found something the Navigator tab can actually do.
+    // Agent 5 found something the Navigator tab can actually do, and
+    // `submitUserTurn` has already armed it.
     //
     // An admitted task opens the Navigator itself rather than waiting for a tap:
     // mentioning a site IS the instruction, and making someone confirm what they
-    // just asked for is a step that earns nothing. `admitTask` is still the gate
-    // — a vague, low-confidence or unknown-site classification never gets here,
-    // and every individual action is checked again by `checkAction` once the
-    // agent is running.
-    //
-    // The message is still posted, and still carries `webTask`, so the button
-    // remains available for a task that was NOT admitted automatically and for
-    // returning to one after leaving the tab.
-    if (response.hasWebTask) {
-      const task = response.webTask;
-      setMessages((p) => [
-        ...p,
-        {
-          role: 'navi',
-          text: `Je peux ouvrir ${task.target_site} pour ${task.task_description || 'cette démarche'}.`,
-          webTask: task,
-        },
-      ]);
-
-      if (task.status === 'feasible' && admitTask(task).admitted) {
-        offerTask(task, { origin: 'chat' });
-        router.push('/(tabs)/');
-      }
+    // just asked for is a step that earns nothing. `admitTask` is still the gate,
+    // inside the router — a vague, low-confidence or unknown-site classification
+    // never gets there, and every individual action is checked again by
+    // `checkAction` once the agent is running.
+    if (result.started === 'handoff') {
+      router.push('/(tabs)/');
     }
 
     setMood('happy');
-    naviVoice.chatResponse(response.text);
     setTimeout(() => setMood('idle'), 2000);
     scrollDown();
   };
 
+  const onSend = () => {
+    const text = inputText.trim();
+    if (!text && !attachedImage) return;
+    send(text, { image: attachedImage?.base64 || null, imageUri: attachedImage?.uri || null });
+  };
+
+  // Tapping a confirmation button sends a synthetic user turn rather than acting
+  // directly. The pending state lives on the SERVER, in
+  // `Agent5.pending_confirmation`, and only `handle()` seeing a yes clears it —
+  // short-circuiting to `offerTask` would leave it armed, so the user's next
+  // real message would be swallowed as the answer to a question already gone.
+  const onConfirmTask = () => send('oui');
+  const onRejectTask = () => send('non');
+  const onPickOption = (option) => send(option);
+
   const onReset = () => {
-    naviVoice.stop();
-    chatRef.current?.reset();
-    setMessages([]);
-    setIsTyping(false);
+    resetChatSession();
     setMood('idle');
     setAttachedImage(null);
   };
@@ -324,76 +321,20 @@ export default function NaviIntakeScreen() {
   // you end up with a user who set "grand" still pinching every message.
   const effectiveZoom = textZoom * tokens.fontScale;
 
-  const renderMsg = (msg, i) => {
-    const isNavi = msg.role === 'navi';
-    // An empty Navi bubble is one that is still being written into.
-    const awaitingFirstToken = isNavi && !msg.text;
-
-    return (
-      <View key={i} style={[s.msgRow, isNavi ? s.naviRow : s.userRow]}>
-        {isNavi && <NaviMini size={30} style={s.miniWrap} />}
-        <View style={[s.bubble, isNavi ? s.naviBubble : s.userBubble]}>
-          {isNavi && <Text style={s.naviLabel}>Navi</Text>}
-          {msg.image && (
-            <Image source={{ uri: msg.image }} style={s.msgImage} resizeMode="cover" />
-          )}
-
-          {awaitingFirstToken ? (
-            <View style={s.dots} accessibilityLabel="Navi écrit une réponse">
-              {[0, 1, 2].map((d) => (
-                <Animated.View
-                  key={d}
-                  style={[
-                    s.dot,
-                    {
-                      opacity: pulseAnim.interpolate({ inputRange: [0, 1], outputRange: [0.3, 1] }),
-                      transform: [
-                        { scale: pulseAnim.interpolate({ inputRange: [0, 1], outputRange: [0.8, 1.2] }) },
-                      ],
-                    },
-                  ]}
-                />
-              ))}
-            </View>
-          ) : (
-            <Text
-              style={[
-                s.bubbleText,
-                isNavi ? s.naviText : s.userText,
-                { fontSize: BASE_BUBBLE_FONT * effectiveZoom, lineHeight: BASE_BUBBLE_LINE * effectiveZoom },
-              ]}
-            >
-              {msg.text}
-            </Text>
-          )}
-
-          {isNavi && !awaitingFirstToken && (
-            <TouchableOpacity
-              style={[s.speakBtn, { minHeight: tokens.minTouchTarget / 1.5 }]}
-              onPress={() => naviVoice.chatResponse(msg.text)}
-              accessibilityRole="button"
-              accessibilityLabel="Lire la réponse à voix haute"
-            >
-              <Ionicons name="volume-medium-outline" size={16} color={colors.primary} />
-            </TouchableOpacity>
-          )}
-
-          {isNavi && msg.webTask?.status === 'feasible' && (
-            <TouchableOpacity
-              style={[s.webTaskBtn, { minHeight: tokens.minTouchTarget }]}
-              onPress={() => onOpenWebTask(msg.webTask)}
-              accessibilityRole="button"
-              accessibilityLabel="Ouvrir et faire pour toi"
-              accessibilityHint={`Ouvre ${msg.webTask.target_site} et laisse Navi avancer pour vous`}
-            >
-              <Ionicons name="compass-outline" size={18} color="#FFFFFF" />
-              <Text style={s.webTaskBtnText}>Ouvrir et faire pour toi</Text>
-            </TouchableOpacity>
-          )}
-        </View>
-      </View>
-    );
-  };
+  // The bubble itself lives in NaviMessageBubble so the chat dock renders the
+  // identical thing — including the confirmation buttons, which is the whole
+  // point: a question asked here must be answerable there.
+  const renderMsg = (msg, i) => (
+    <NaviMessageBubble
+      key={i}
+      message={msg}
+      zoom={effectiveZoom}
+      onConfirm={onConfirmTask}
+      onReject={onRejectTask}
+      onPickOption={onPickOption}
+      onOpenTask={onOpenWebTask}
+    />
+  );
 
   return (
     <KeyboardAvoidingView style={s.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined} keyboardVerticalOffset={90}>

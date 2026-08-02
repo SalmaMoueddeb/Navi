@@ -1,22 +1,29 @@
 """
-The chat pipeline: Agent 3, then the reply, then Agent 5 if there is a web task.
+The chat pipeline: Agent 3, then Agent 5 when the turn looks like a web task,
+then the chat model only when Agent 5 did not already own the reply.
 
-WHY IT STREAMS. The original design ran Agent 3 -> Agent 4 -> Agent 5 and only
-then responded — three sequential model calls with the user watching a typing
-indicator for the sum of all three. Here the reply starts streaming as soon as
-the model produces its first token, and the slower analysis rides behind it:
+WHY AGENT 5 CAN SHORT-CIRCUIT THE CHAT MODEL. When the user asks to open a site
+or search, a free-form chat reply used to deny navigation (« Je ne peux pas
+naviguer… ») while the WebView was about to open. For feasible /
+needs_clarification classifications we therefore emit Agent 5's message (or a
+short French confirm) and skip the chat model entirely.
 
-    event: token     the reply, as it is generated
-    event: web_task  Agent 5's classification, once the reply is on screen
+Order of events on a web turn:
+
+    event: token     Agent 5 message_for_user, or a short confirm if null
+    event: web_task  Agent 5's classification
     event: done      session id and a note of what was persisted
 
+On a non-web (or infeasible) turn the chat model still streams tokens; a denial
+clamp rewrites phrases that claim Navi cannot use the web when the user clearly
+asked for a web action.
+
 WHY THE KEY LIVES HERE. The mobile app used to call api.mistral.ai directly
-with the key compiled into its bundle, which put a working credential on every
-installed device. The model is only reachable from the server now.
+with the key compiled into its bundle. The model is only reachable from the
+server now.
 
 WHAT NEVER BLOCKS A REPLY. Writing `current_state` and running the profile
-merge are background work. The user is owed their answer; the profiling can
-happen a second later and nobody notices.
+merge are background work.
 """
 
 import json
@@ -24,6 +31,7 @@ import os
 import sys
 import threading
 import time
+import unicodedata
 from typing import Any, AsyncIterator, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends
@@ -62,11 +70,9 @@ def _sse(event: str, data: Any) -> str:
 
 
 def _mistral_client():
-    from mistralai.client import Mistral
+    from mistral_client import make_client
 
-    if not config.MISTRAL_API_KEY:
-        raise RuntimeError("MISTRAL_API_KEY is not configured")
-    return Mistral(api_key=config.MISTRAL_API_KEY)
+    return make_client(config.MISTRAL_API_KEY)
 
 
 def _analyse_conversation(turn: ChatTurn, profile: dict) -> Optional[dict]:
@@ -142,34 +148,227 @@ def _agent5_for(session_key: str):
         return agent
 
 
-def _classify_web_intent(turn: ChatTurn, profile: dict, session_key: str) -> Optional[dict]:
+# What the client may tell Agent 5 about the page on screen, and how much of it.
+#
+# AN ALLOW-LIST, NOT A FILTER. The device already caps these lists in
+# `NaviBrowserAgent.getPageContext`, but the device is not the authority on what
+# the server accepts — the same posture `routers/web.py` takes with
+# MAX_HTML_CHARS. Anything not named here is dropped without comment.
+#
+# `main_content_text` is absent on purpose: it is up to 2000 characters of page
+# prose, the field most likely to carry something personal, and it would crowd
+# out the actual question in Agent 5's prompt.
+PAGE_CONTEXT_KEYS = (
+    "url", "title", "site_type", "page_summary",
+    "headings", "form_fields", "controls", "agent_status",
+)
+PAGE_CONTEXT_LIST_CAP = 20
+PAGE_CONTEXT_FIELD_KEYS = ("name", "type", "label", "required")
+PAGE_CONTEXT_MAX_CHARS = 2000
+
+
+def _normalize(text: str) -> str:
+    """Lowercase and strip accents, so "réserve" and "reserve" are one word."""
+    decomposed = unicodedata.normalize("NFD", text or "")
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+
+
+# STEMS, NOT INFINITIVES.
+#
+# This list held "acheter", "réserver", "chercher" — the dictionary forms. Nobody
+# types those. "cherche-moi un PC gamer" and "réserve un hôtel" are how people
+# actually write, and neither contains its own infinitive, so the gate said no
+# and Agent 5 never ran on the most natural phrasing of a web task.
+#
+# Matched against accent-stripped text (see _normalize), so every stem here is
+# written without accents — "réserve" and "reserve" both reduce to "reserv".
+WEB_TASK_STEMS = (
+    "achet",       # acheter, achète, achetez
+    "reserv",      # réserver, réserve, réservation
+    "command",     # commander, commande
+    "cherch",      # chercher, cherche, cherchez
+    "trouv",       # trouver, trouve
+    "ouvr",        # ouvrir, ouvre, ouvrez
+    "ouvre-moi", "ouvre moi",
+    "va sur", "vas sur", "aller sur", "allez sur", "go to",
+    "visite", "visiter",
+    "emmene",      # emmène-moi
+    "connect",     # connecte, connecter, connexion
+    "inscri",      # inscrire, inscris, inscription
+    "pay",         # payer, paye
+    "paie",
+    "rendez-vous", "rdv",
+    "billet", "panier", "devis",
+    "site",
+    # English, kept because the guards are bilingual and so is some of the UI.
+    "buy", "book", "order", "search", "find", "open ", "browse",
+)
+
+
+def _sanitize_page_context(raw: Optional[dict]) -> Optional[dict]:
+    """
+    Keep the structure, drop everything else.
+
+    A form field may say it is called `depart`, is a date, and is required. It
+    may never say what is currently in it: `valueLength` and `filled` are
+    dropped along with anything else unrecognised, because a length is a weak
+    side-channel and Agent 5 has no use for one.
+    """
+    if not isinstance(raw, dict):
+        return None
+
+    clean: dict[str, Any] = {}
+    for key in PAGE_CONTEXT_KEYS:
+        value = raw.get(key)
+        if value is None:
+            continue
+
+        if key in ("headings", "controls"):
+            clean[key] = [str(item)[:200] for item in value if item][:PAGE_CONTEXT_LIST_CAP]
+        elif key == "form_fields":
+            fields = []
+            for field in value[:PAGE_CONTEXT_LIST_CAP]:
+                if not isinstance(field, dict) or not field.get("name"):
+                    continue
+                fields.append({k: field[k] for k in PAGE_CONTEXT_FIELD_KEYS if k in field})
+            clean[key] = fields
+        else:
+            clean[key] = str(value)[:500]
+
+    if not clean:
+        return None
+
+    # A last bound on the whole thing, so no combination of allowed fields can
+    # push the page out of proportion with the message it is context for.
+    if len(json.dumps(clean, ensure_ascii=False)) > PAGE_CONTEXT_MAX_CHARS:
+        clean.pop("controls", None)
+        clean["headings"] = clean.get("headings", [])[:5]
+    return clean
+
+
+def _classify_web_intent(
+    turn: ChatTurn,
+    profile: dict,
+    session_key: str,
+    page_context: Optional[dict] = None,
+) -> Optional[dict]:
     """Agent 5. Only worth running when the message looks like a web request."""
     try:
-        result = _agent5_for(session_key).handle(turn.message, profile=profile)
+        result = _agent5_for(session_key).handle(
+            turn.message,
+            profile=profile,
+            # Was hardcoded to the default "text", which made the voice branch of
+            # Agent 5's prompt unreachable through the API: a user speaking to
+            # Navi got answers written to be read.
+            output_modality="voice" if turn.interaction_mode == "voice" else "text",
+            page_context=page_context,
+        )
         return result.to_dict() if hasattr(result, "to_dict") else dict(result)
     except Exception as exc:  # noqa: BLE001
         print(f"[chat] Agent 5 unavailable: {exc}")
         return None
 
 
-def _looks_like_web_task(analysis: Optional[dict], message: str) -> bool:
+def _looks_like_web_task(
+    analysis: Optional[dict],
+    message: str,
+    page_context: Optional[dict] = None,
+) -> bool:
     """
     Cheap gate in front of a second model call.
 
     Agent 5 costs a round-trip, so it only runs when there is a reason to think
     the user wants something DONE on the web rather than answered in chat.
     """
+    # A page is open and the user is talking to the dock over it. Follow-ups are
+    # exactly the messages that carry no verb — "filtre ceux à moins de 2000
+    # dinars" matches nothing below, and refusing to run Agent 5 on it is what
+    # would make the conversation restart instead of continue.
+    if page_context:
+        return True
+
     if analysis:
         summary = json.dumps(analysis, ensure_ascii=False).lower()
         if any(word in summary for word in ("navigation", "web", "site", "task", "tâche")):
             return True
 
-    lowered = message.lower()
-    verbs = (
-        "acheter", "réserver", "commander", "chercher", "trouver", "ouvrir",
-        "aller sur", "connecte", "rendez-vous", "billet", "payer", "inscrire",
-    )
-    return any(verb in lowered for verb in verbs)
+    return any(stem in _normalize(message) for stem in WEB_TASK_STEMS)
+
+
+# French labels for task_description — keep in sync with mobile taskLabels.js.
+_TASK_LABELS_FR = {
+    "buy_train_ticket": "acheter un billet de train",
+    "buy_plane_ticket": "acheter un billet d'avion",
+    "buy_backpack": "acheter un sac à dos",
+    "buy_product": "acheter un produit",
+    "book_hotel": "réserver un hôtel",
+    "order_food": "commander à manger",
+    "search_general": "faire une recherche",
+    "search_professional": "chercher un professionnel",
+    "book_appointment": "prendre rendez-vous",
+    "check_brand_reviews": "vérifier les avis",
+}
+
+_DENIAL_PHRASES = (
+    "je ne peux pas naviguer",
+    "je n'ai pas accès à internet",
+    "je n’ai pas accès à internet",
+    "je ne peux pas accéder à internet",
+    "je ne peux pas aller sur internet",
+    "je ne peux pas ouvrir de site",
+    "je ne peux pas ouvrir des sites",
+    "je ne peux pas ouvrir le site",
+    "je ne peux pas naviguer directement",
+    "pas capable d'acceder",
+    "pas capable d’accéder",
+    "je ne suis pas capable d'acceder",
+    "je ne suis pas capable d’accéder",
+    "je n'ai pas acces au web",
+    "je n’ai pas accès au web",
+    "je ne peux pas surfer",
+)
+
+
+def _french_task_label(task_description: Optional[str]) -> str:
+    if not task_description:
+        return "cette démarche"
+    return _TASK_LABELS_FR.get(task_description, "cette démarche")
+
+
+def _confirm_web_task_message(web_task: dict) -> str:
+    site = web_task.get("target_site") or "le site"
+    label = _french_task_label(web_task.get("task_description"))
+    return f"Je vais essayer d'ouvrir {site} pour {label}."
+
+
+def _looks_like_nav_denial(text: str) -> bool:
+    low = _normalize(text)
+    return any(_normalize(phrase) in low for phrase in _DENIAL_PHRASES)
+
+
+def _clamp_nav_denial(
+    reply: str,
+    turn: ChatTurn,
+    web_task: Optional[dict],
+    analysis: Optional[dict] = None,
+    page_context: Optional[dict] = None,
+) -> str:
+    """
+    Replace a chat reply that denies web access when the user asked for the web.
+
+    Prompt alone is not enough: one wrong sentence poisons conversation_history.
+    Must see page_context too — follow-ups on an open page often carry no verb.
+    """
+    if not reply or not _looks_like_nav_denial(reply):
+        return reply
+    if web_task and web_task.get("status") == "feasible":
+        return _confirm_web_task_message(web_task)
+    if _looks_like_web_task(analysis, turn.message, page_context):
+        return (
+            "Navi peut ouvrir des sites et agir pour vous. "
+            "Dites-moi quel site ou ce que vous voulez chercher."
+        )
+    return reply
 
 
 def _persist_analysis(user_id: str, analysis: Optional[dict], turn: ChatTurn) -> None:
@@ -224,37 +423,108 @@ async def _stream_turn(
         )
     content.append({"type": "text", "text": turn.message or "Analyse cette image"})
 
-    messages = [{"role": "system", "content": config.CHAT_SYSTEM_PROMPT}]
+    # The reply is shaped by how it will be received, not just by what was asked.
+    # `interaction_mode` already reached Agent 5 as `output_modality`; the chat
+    # model itself was never told, so a spoken question got an answer written to
+    # be read — headings, bullets and all.
+    system_prompt = config.CHAT_SYSTEM_PROMPT
+    if turn.interaction_mode == "voice":
+        system_prompt += config.VOICE_SYSTEM_PROMPT_SUFFIX
+
+    messages = [{"role": "system", "content": system_prompt}]
     for entry in turn.conversation_history[-20:]:
         role = entry.get("role")
         if role in ("user", "assistant") and entry.get("content"):
             messages.append({"role": role, "content": entry["content"]})
     messages.append({"role": "user", "content": content})
 
-    try:
-        client = _mistral_client()
-        stream = client.chat.stream(model=config.CHAT_MODEL, messages=messages, max_tokens=1024)
-        for chunk in stream:
-            delta = getattr(chunk.data.choices[0].delta, "content", None)
-            if delta:
-                yield _sse("token", {"text": delta})
-    except Exception as exc:  # noqa: BLE001
-        yield _sse("error", {"message": f"Le modèle est indisponible : {exc}"})
-        yield _sse("done", {"session_id": turn.session_id, "current_state_saved": bool(analysis)})
-        return
+    page_context = _sanitize_page_context(turn.page_context)
+    web_task = None
 
-    # Only now, with the reply already on screen, is a second model call worth
-    # the latency it costs.
-    if _looks_like_web_task(analysis, turn.message):
+    if _looks_like_web_task(analysis, turn.message, page_context):
         # Scoped by user AND session: session ids come from the client, so two
         # accounts that generate the same one must never share a pending
         # confirmation. Falling back to the user id keeps a client that sends no
         # session_id on one conversation rather than a new one every turn — which
         # would reproduce exactly the bug this key exists to fix.
         session_key = f"{user.user_id}:{turn.session_id or 'default'}"
-        web_task = _classify_web_intent(turn, profile, session_key)
+        web_task = _classify_web_intent(turn, profile, session_key, page_context)
+
         if web_task:
+            params = web_task.get("parameters") or {}
+            print(
+                "[navi-agent] agent5",
+                json.dumps(
+                    {
+                        "status": web_task.get("status"),
+                        "task": web_task.get("task_description"),
+                        "site": web_task.get("target_site"),
+                        "param_keys": list(params.keys()) if isinstance(params, dict) else [],
+                        "has_query": bool(
+                            isinstance(params, dict) and (params.get("query") or "").strip()
+                        ),
+                        "short_circuit": web_task.get("status")
+                        in ("feasible", "needs_clarification"),
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+
+        # Agent 5 statuses are only feasible | needs_clarification | infeasible.
+        # (needs_confirmation was never a schema value — confirmation uses
+        # needs_clarification via _propose_for_confirmation.)
+        if web_task and web_task.get("status") in ("feasible", "needs_clarification"):
+            token_text = web_task.get("message_for_user")
+            if not token_text and web_task.get("status") == "feasible":
+                token_text = _confirm_web_task_message(web_task)
+            if token_text:
+                yield _sse("token", {"text": token_text})
             yield _sse("web_task", web_task)
+            yield _sse(
+                "done",
+                {
+                    "session_id": turn.session_id or user.user_id,
+                    "current_state_saved": bool(analysis),
+                },
+            )
+            return
+
+    # Buffer only when this turn looked like a web task (Agent 5 infeasible /
+    # skipped short-circuit): that is when denial poison is likely. Ordinary
+    # chat still streams token-by-token.
+    buffer_for_clamp = _looks_like_web_task(analysis, turn.message, page_context)
+    reply_chunks: list[str] = []
+    try:
+        client = _mistral_client()
+        stream = client.chat.stream(model=config.CHAT_MODEL, messages=messages, max_tokens=1024)
+        for chunk in stream:
+            delta = getattr(chunk.data.choices[0].delta, "content", None)
+            if not delta:
+                continue
+            if buffer_for_clamp:
+                reply_chunks.append(delta)
+            else:
+                yield _sse("token", {"text": delta})
+    except Exception as exc:  # noqa: BLE001
+        yield _sse("error", {"message": f"Le modèle est indisponible : {exc}"})
+        yield _sse("done", {"session_id": turn.session_id, "current_state_saved": bool(analysis)})
+        return
+
+    if buffer_for_clamp:
+        reply = "".join(reply_chunks)
+        clamped = _clamp_nav_denial(
+            reply, turn, web_task, analysis=analysis, page_context=page_context
+        )
+        if clamped != reply:
+            print("[navi-agent] denial_clamped", {"had_web_task": bool(web_task)})
+            reply = clamped
+        if reply:
+            yield _sse("token", {"text": reply})
+
+    # If Agent 5 returned infeasible, still pass the web_task so the client can
+    # render its message / state.
+    if web_task:
+        yield _sse("web_task", web_task)
 
     yield _sse(
         "done",

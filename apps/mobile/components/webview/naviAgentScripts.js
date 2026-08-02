@@ -141,6 +141,16 @@ export const NAVI_AGENT_SCRIPT = `
     var value = typeof el.value === 'string' ? el.value : '';
     var sensitive = isSensitive(el);
 
+    var selectedIndex = -1;
+    if (tag === 'select' && typeof el.selectedIndex === 'number') {
+      selectedIndex = el.selectedIndex;
+      // Native selects often report value even when the placeholder option is
+      // chosen; treat a non-empty selected option as filled for progress.
+      if (!value && el.options && el.selectedIndex >= 0 && el.options[el.selectedIndex]) {
+        value = String(el.options[el.selectedIndex].text || '').trim();
+      }
+    }
+
     return {
       ref: entry.ref,
       tag: tag,
@@ -152,6 +162,10 @@ export const NAVI_AGENT_SCRIPT = `
       // still needs filling; it never needs to know what is in it.
       filled: value.length > 0,
       valueLength: value.length,
+      // For <select> only: which option index is chosen. Used by the no-progress
+      // fingerprint so changing Spécialité counts as progress without sending
+      // the option text to the server.
+      selectedIndex: selectedIndex,
       sensitive: sensitive,
       disabled: !!el.disabled,
       inViewport: inViewport(el),
@@ -230,12 +244,37 @@ export const NAVI_AGENT_SCRIPT = `
             break;
           }
 
-          case 'select':
+          case 'select': {
             el.focus();
-            el.value = String(action.value == null ? '' : action.value);
+            var wanted = String(action.value == null ? '' : action.value);
+            if (el.tagName && el.tagName.toLowerCase() === 'select' && el.options) {
+              // Match by value OR visible label so "Médecin généraliste" works
+              // when the option value is a code. Only the planner-supplied
+              // string is tried — never page suggestions.
+              var matched = false;
+              var wantLow = wanted.toLowerCase();
+              for (var oi = 0; oi < el.options.length; oi++) {
+                var opt = el.options[oi];
+                var optVal = String(opt.value || '');
+                var optText = String(opt.text || '').trim();
+                if (optVal === wanted || optText === wanted
+                    || optText.toLowerCase() === wantLow
+                    || optText.toLowerCase().indexOf(wantLow) !== -1) {
+                  el.selectedIndex = oi;
+                  el.value = optVal;
+                  matched = true;
+                  break;
+                }
+              }
+              if (!matched) el.value = wanted;
+            } else {
+              el.value = wanted;
+            }
             el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new Event('input', { bubbles: true }));
             result.ok = true;
             break;
+          }
 
           case 'scroll':
             window.scrollBy({
@@ -269,12 +308,19 @@ export const NAVI_AGENT_SCRIPT = `
     },
 
     /** A visible outline, so the user can see what is about to be operated. */
-    highlight: function (ref) {
+    highlight: function (ref, color) {
       try {
         var previous = document.getElementById('navi-agent-outline');
         if (previous) previous.remove();
         var el = document.querySelector('[' + REF_ATTR + '="' + String(ref).replace(/"/g, '') + '"]');
         if (!el) return;
+        // Only ever a colour the app passed in. Sanitised rather than trusted:
+        // this string is concatenated into a style attribute inside a page we do
+        // not control, so anything outside hex/rgb/named-colour characters could
+        // close the declaration and add its own.
+        var outline = /^[#a-zA-Z0-9(),.\s%]{1,32}$/.test(String(color || ''))
+          ? String(color)
+          : 'rebeccapurple';
         var r = el.getBoundingClientRect();
         var box = document.createElement('div');
         box.id = 'navi-agent-outline';
@@ -284,7 +330,7 @@ export const NAVI_AGENT_SCRIPT = `
           'top:' + (r.top - 4) + 'px',
           'width:' + (r.width + 8) + 'px',
           'height:' + (r.height + 8) + 'px',
-          'border:3px solid #7B61FF',
+          'border:3px solid ' + outline,
           'border-radius:8px',
           'pointer-events:none',
           'z-index:2147483647',
@@ -322,8 +368,19 @@ export function performActionJs(requestId, action) {
   return `window.__navi && window.__navi.act(${JSON.stringify(String(requestId))}, ${JSON.stringify(action)}); true;`;
 }
 
-export function highlightJs(ref) {
-  return `window.__navi && window.__navi.highlight(${JSON.stringify(String(ref))}); true;`;
+/**
+ * JS that outlines one element.
+ *
+ * The colour is a parameter because this module is plain JS injected into a
+ * page — it has no React context and so cannot reach `useNaviTheme()`. The
+ * caller (NaviBrowserAgent, constructed by a themed screen) passes the token
+ * down. Without that, the one visible mark the agent makes on a page was the
+ * single colour in the app that ignored high contrast.
+ */
+export function highlightJs(ref, color) {
+  return `window.__navi && window.__navi.highlight(${JSON.stringify(String(ref))}, ${JSON.stringify(
+    String(color || '')
+  )}); true;`;
 }
 
 export function clearHighlightJs() {

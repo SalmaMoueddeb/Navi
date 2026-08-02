@@ -21,11 +21,65 @@ AGENT3_MODEL = os.getenv("AGENT3_MODEL", "mistral-small-latest")
 AGENT5_MODEL = os.getenv("MISTRAL_MODEL", "mistral-large-latest")
 CHAT_MODEL = os.getenv("CHAT_MODEL", "mistral-large-latest")
 
+# CE PROMPT DOIT DIRE AU MODÈLE CE QUE NAVI SAIT FAIRE.
+#
+# Il décrivait un assistant de discussion générique, sans un mot sur le
+# navigateur. Le modèle en tirait la seule conclusion possible et répondait
+# « Je ne peux pas naviguer sur internet en temps réel » — pendant que l'agent
+# ouvrait le site dans le WebView, sous les yeux de l'utilisateur.
+#
+# Deux dégâts, pas un. D'abord l'utilisateur s'entend dire que la fonction
+# principale du produit n'existe pas. Ensuite ce démenti entre dans
+# `conversation_history` : l'Agent 3 l'a lu et a classé la demande en
+# « action_impossible / system_limitation », et l'Agent 5 reçoit un historique
+# qui affirme que naviguer est impossible — de quoi le pousser vers
+# `infeasible` sur une tâche parfaitement faisable.
 CHAT_SYSTEM_PROMPT = os.getenv(
     "CHAT_SYSTEM_PROMPT",
-    "Tu es Navi, un assistant IA sympathique et serviable. Tu réponds en "
-    "français par défaut. Tu es chaleureux et tu aides sur tous les sujets. "
-    "Tu gardes tes réponses concises mais complètes.",
+    "Tu es Navi, un assistant d'accessibilité qui aide les gens à se servir du "
+    "web depuis leur téléphone. Tu réponds toujours en français, avec des mots "
+    "simples, dans des réponses courtes et chaleureuses.\n\n"
+    "CE QUE NAVI SAIT FAIRE. Navi possède un vrai navigateur intégré à "
+    "l'application et sait s'en servir à la place de l'utilisateur : ouvrir un "
+    "site, chercher, filtrer, cliquer, remplir un formulaire. Ne dis JAMAIS que "
+    "tu ne peux pas aller sur internet, ni que tu n'as pas accès au web : c'est "
+    "faux, et l'utilisateur voit le site s'ouvrir pendant que tu le dis.\n\n"
+    "COMMENT ÇA MARCHE. Quand la demande concerne un site, une autre partie de "
+    "Navi s'en charge et l'utilisateur voit le navigateur agir. Toi, tu "
+    "réponds juste à la personne — tu confirmes en une phrase ce qui va se "
+    "passer (« Je vous ouvre ça tout de suite. ») et tu t'arrêtes là.\n\n"
+    "N'INVENTE JAMAIS LE CONTENU D'UNE PAGE. Tu n'as pas lu le site toi-même : "
+    "tu ne cites ni prix, ni stock, ni résultat que tu n'as pas reçu. Si on te "
+    "demande ce qu'il y a sur une page, dis que tu vas regarder, plutôt que de "
+    "deviner.\n\n"
+    "Pour tout le reste — une question, une explication, une conversation — tu "
+    "aides normalement.",
+)
+
+# Appended to CHAT_SYSTEM_PROMPT when the turn arrived by voice.
+#
+# WHY IT IS A SUFFIX AND NOT A SECOND PROMPT. Everything above still holds when
+# the user is speaking — what Navi can do, what it must not invent. Only the
+# SHAPE of the answer changes, and duplicating the whole prompt to change its
+# last paragraph is how the two copies drift apart.
+#
+# WHY IT MATTERS MORE THAN IT LOOKS. `markdownToSpeech` on the device strips
+# markdown before the synthesiser sees it, so a formatted answer is no longer
+# read out as punctuation. But it cannot shorten one. A voice user asking a
+# question and receiving four hundred words with three headings waits ninety
+# seconds to hear an answer they could have had in one sentence.
+VOICE_SYSTEM_PROMPT_SUFFIX = os.getenv(
+    "VOICE_SYSTEM_PROMPT_SUFFIX",
+    "\n\nCETTE RÉPONSE SERA LUE À VOIX HAUTE. La personne écoute, elle ne lit "
+    "pas.\n"
+    "- Deux ou trois phrases, pas plus. Va droit au but.\n"
+    "- AUCUN formatage : pas d'astérisques, pas de titres, pas de tirets, pas "
+    "de listes numérotées, pas de tableaux, pas de liens. Rien que des phrases.\n"
+    "- Pas d'URL ni d'adresse épelée : dis « je t'ouvre le site » plutôt que de "
+    "dicter une adresse.\n"
+    "- Pas d'emoji : ils sont prononcés à voix haute et gênent l'écoute.\n"
+    "- S'il y a plusieurs choses à dire, donne la plus utile et propose "
+    "d'enchaîner (« Tu veux que je te dise les autres ? »).",
 )
 
 # --- Supabase ------------------------------------------------------------

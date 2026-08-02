@@ -121,16 +121,16 @@ export default function OcrScreen() {
             }
             openCamera();
           }} activeOpacity={0.8}>
-            <View style={[s.actionIcon, { backgroundColor: '#FCE7F3' }]}>
-              <Ionicons name="camera-outline" size={28} color="#EC4899" />
+            <View style={[s.actionIcon, { backgroundColor: colors.surfaceAlt }]}>
+              <Ionicons name="camera-outline" size={28} color={colors.accent} />
             </View>
             <Text style={s.actionTitle}>Photo</Text>
             <Text style={s.actionSub}>Prendre une photo du texte</Text>
           </TouchableOpacity>
 
           <TouchableOpacity style={s.actionCard} onPress={pickFromGallery} activeOpacity={0.8}>
-            <View style={[s.actionIcon, { backgroundColor: '#DBEAFE' }]}>
-              <Ionicons name="images-outline" size={28} color="#3B82F6" />
+            <View style={[s.actionIcon, { backgroundColor: colors.surfaceAlt }]}>
+              <Ionicons name="images-outline" size={28} color={colors.secondary} />
             </View>
             <Text style={s.actionTitle}>Galerie</Text>
             <Text style={s.actionSub}>Choisir une image existante</Text>
@@ -182,7 +182,7 @@ export default function OcrScreen() {
     <ScrollView style={s.container} contentContainerStyle={s.resultContent}>
       <View style={s.resultHeader}>
         <TouchableOpacity onPress={reset} style={s.backBtn}>
-          <Ionicons name="arrow-back" size={22} color="#1877F2" />
+          <Ionicons name="arrow-back" size={22} color={colors.primary} />
         </TouchableOpacity>
         <Text style={s.resultTitle}>Résultat OCR</Text>
         <View style={{ width: 36 }} />
@@ -196,14 +196,14 @@ export default function OcrScreen() {
 
       <View style={s.textCard}>
         <View style={s.textCardHeader}>
-          <Ionicons name="document-text-outline" size={18} color="#1877F2" />
+          <Ionicons name="document-text-outline" size={18} color={colors.primary} />
           <Text style={s.textCardTitle}>Texte reconnu</Text>
         </View>
         {loading ? (
           <View style={s.loadingWrap}>
             <NaviMascot size={80} mood="thinking" style={{}} />
             <Text style={s.loadingText}>Navi analyse l'image...</Text>
-            <ActivityIndicator size="small" color="#8B5CF6" style={{ marginTop: 12 }} />
+            <ActivityIndicator size="small" color={colors.accent} style={{ marginTop: 12 }} />
           </View>
         ) : (
           <Text style={s.recognizedText}>{text}</Text>
@@ -213,11 +213,11 @@ export default function OcrScreen() {
       {!loading && (
         <View style={s.resultActions}>
           <TouchableOpacity style={s.resultBtn} onPress={() => {}}>
-            <Ionicons name="copy-outline" size={18} color="#8B5CF6" />
+            <Ionicons name="copy-outline" size={18} color={colors.accent} />
             <Text style={s.resultBtnText}>Copier</Text>
           </TouchableOpacity>
           <TouchableOpacity style={s.resultBtn} onPress={() => {}}>
-            <Ionicons name="share-outline" size={18} color="#8B5CF6" />
+            <Ionicons name="share-outline" size={18} color={colors.accent} />
             <Text style={s.resultBtnText}>Partager</Text>
           </TouchableOpacity>
           <TouchableOpacity style={[s.resultBtn, s.resultBtnPrimary]} onPress={() => {}}>

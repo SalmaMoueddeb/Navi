@@ -12,6 +12,7 @@ you build them out.
 import re
 import socket
 import os
+import unicodedata
 import urllib.parse
 
 try:
@@ -66,45 +67,95 @@ KNOWN_SITE_ALIASES = {
 # Extend this table as the team identifies more real task categories -- same
 # spirit as KNOWN_TASK_TYPES/KNOWN_SITE_ALIASES above.
 # ---------------------------------------------------------------------------
+# BILINGUAL KEYWORDS, FRENCH OPTIONS.
+#
+# These lists were English-only, so `detect_task_category("je veux un sac à
+# dos")` returned None and every French request fell through to GENERIC_OPTIONS
+# -- meaning the "context-aware options" the SYSTEM_PROMPT describes at length
+# effectively never fired for the users this product is built for.
+#
+# Keywords are matched against text lowercased AND stripped of accents (see
+# agent5._normalize), so every French keyword here is written WITHOUT accents:
+# an accented keyword would only match users who typed the accent. The options
+# are what the user reads, so those keep their accents.
 TASK_CATEGORIES = {
     "backpack_or_bag": {
-        "keywords": ["backpack", "bag", "rucksack", "suitcase", "luggage"],
+        "keywords": [
+            "backpack", "bag", "rucksack", "suitcase", "luggage",
+            "sac a dos", "sac", "sacoche", "valise", "bagage", "cartable",
+        ],
         "task_description": "buy_backpack",
-        "options": ["Decathlon (sport/outdoor gear)", "Amazon (widest selection)", "a specific brand you have in mind"],
+        "options": ["Decathlon (sport et plein air)", "Amazon (le plus grand choix)", "une marque précise que vous avez en tête"],
     },
     "hotel": {
-        "keywords": ["hotel", "accommodation", "place to stay", "room for the night"],
+        "keywords": [
+            "hotel", "accommodation", "place to stay", "room for the night",
+            "hebergement", "chambre", "logement", "ou dormir", "nuit d'hotel",
+            "gite", "auberge",
+        ],
         "task_description": "book_hotel",
-        "options": ["Booking.com", "a specific hotel chain", "an apartment/Airbnb-style rental instead"],
+        "options": ["Booking.com", "une chaîne d'hôtels précise", "plutôt une location de type Airbnb"],
     },
     "flight": {
-        "keywords": ["flight", "plane ticket", "airline", "fly to", "fly from"],
+        "keywords": [
+            "flight", "plane ticket", "airline", "fly to", "fly from",
+            "vol", "avion", "billet d'avion", "compagnie aerienne", "voler",
+            "aeroport",
+        ],
         "task_description": "buy_plane_ticket",
-        "options": ["a specific airline", "a flight comparison site (e.g. Skyscanner-style)", "cheapest available regardless of airline"],
+        "options": ["une compagnie aérienne précise", "un comparateur de vols", "le moins cher, peu importe la compagnie"],
     },
     "train": {
-        "keywords": ["train", "rail"],
+        "keywords": [
+            "train", "rail", "sncf", "tgv", "billet de train", "gare",
+            "ferroviaire",
+        ],
         "task_description": "buy_train_ticket",
-        "options": ["SNCF Connect", "a regional/local rail operator", "the cheapest option regardless of operator"],
+        "options": ["SNCF Connect", "un opérateur régional", "le moins cher, peu importe l'opérateur"],
     },
     "food": {
-        "keywords": ["food", "restaurant", "meal", "dinner", "lunch", "takeaway", "takeout"],
+        "keywords": [
+            "food", "restaurant", "meal", "dinner", "lunch", "takeaway", "takeout",
+            "manger", "repas", "diner", "dejeuner", "livraison", "a emporter",
+            "commander a manger", "pizza", "sushi",
+        ],
         "task_description": "order_food",
-        "options": ["a delivery app (e.g. Uber Eats-style)", "a specific restaurant you have in mind", "pickup instead of delivery"],
+        "options": ["une application de livraison", "un restaurant précis que vous avez en tête", "à emporter plutôt qu'en livraison"],
     },
 }
 
 # Fallback used only when the request is a generic purchase/booking with no
 # recognizable category -- kept intentionally short and non-committal, but
 # this should be the exception, not the default, once a category matches.
-GENERIC_OPTIONS = ["a well-known general store", "a specialty store", "tell me a specific brand"]
+GENERIC_OPTIONS = [
+    "une grande enseigne généraliste",
+    "une boutique spécialisée",
+    "dites-moi une marque précise",
+]
+
+
+def _normalize(text: str) -> str:
+    """
+    Lowercase and strip accents, for keyword matching only.
+
+    Mirrors `agent5._normalize`. Kept here as well rather than imported, because
+    `capability_registry` is deliberately importable on its own — `browser_planner`
+    puts Agent5/ on sys.path just to read KNOWN_TASK_TYPES from it, and pulling in
+    agent5.py for a four-line helper would drag the whole agent along with it.
+    """
+    decomposed = unicodedata.normalize("NFD", text or "")
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return stripped.lower()
 
 
 def detect_task_category(text: str):
     """Cheap keyword match against TASK_CATEGORIES. Returns the category key,
     or None if nothing matched -- callers should fall back to GENERIC_OPTIONS
-    in that case rather than guessing further."""
-    lower = text.lower()
+    in that case rather than guessing further.
+
+    Accent-insensitive: "sac à dos" and "sac a dos" are the same request, and
+    the keyword lists are written unaccented so both reach the same category."""
+    lower = _normalize(text)
     for category, info in TASK_CATEGORIES.items():
         if any(kw in lower for kw in info["keywords"]):
             return category

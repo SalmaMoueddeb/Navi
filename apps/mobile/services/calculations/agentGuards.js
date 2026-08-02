@@ -222,7 +222,7 @@ function admitTask(agent5Output) {
   }
 
   const { status, intent_type: intentType, target_site: targetSite } = agent5Output;
-  const taskDescription = agent5Output.task_description;
+  let taskDescription = agent5Output.task_description;
   const confidence = Number(agent5Output.confidence);
 
   if (status !== 'feasible') {
@@ -238,8 +238,14 @@ function admitTask(agent5Output) {
     return refuse('intent_too_vague', 'Pouvez-vous préciser ce que vous voulez faire ?');
   }
 
+  // Any resolvable site with an unknown/missing task type is still "go look
+  // around" — refuse only when there is no site to bound the session to.
   if (!taskDescription || !KNOWN_TASK_TYPES.has(taskDescription)) {
-    return refuse('unknown_task_type', 'Navi ne sait pas encore faire cela tout seul.');
+    if (targetSite) {
+      taskDescription = 'search_general';
+    } else {
+      return refuse('unknown_task_type', 'Navi ne sait pas encore faire cela tout seul.');
+    }
   }
 
   if (!Number.isFinite(confidence) || confidence < MIN_CONFIDENCE) {
@@ -387,8 +393,66 @@ function checkAction(action, { elements = [], task = null } = {}) {
   return allow();
 }
 
+/**
+ * Caps on how far a user's own words may widen the typing bound.
+ *
+ * `MAX_USER_VALUES` bounds the growth over a long conversation;
+ * `MAX_USER_VALUE_CHARS` keeps a dictated paragraph — or something a page talked
+ * the user into pasting — from becoming a sanctioned value.
+ */
+const MAX_USER_VALUES = 10;
+const MAX_USER_VALUE_CHARS = 120;
+
+/**
+ * Gate 3: may what the user just said become something the agent can type?
+ *
+ * WHY THERE IS A THIRD GATE AT ALL. `checkAction` allows the agent to type only
+ * values drawn from Agent 5's `parameters`. That rule is aimed at two specific
+ * sources: the PLANNER, which is a language model and may invent a value, and
+ * the PAGE, which is hostile input and may suggest one. It was never aimed at
+ * the user — but because the parameters were fixed at admission, a user
+ * answering the agent's own question ("quelle destination ?") produced a value
+ * the agent was then forbidden to type. The agent asked, was answered, and
+ * blocked itself.
+ *
+ * WHY WIDENING IS SAFE HERE AND ONLY HERE. The text this admits comes from
+ * `NaviBrowserAgent.continueWithUserInput`, whose only callers are composers the
+ * user typed or spoke into. It has the same provenance as the original
+ * parameters — the user, in their own words — arriving one turn later. Nothing
+ * derived from the page can reach it.
+ *
+ * WHAT IS STILL ENFORCED AFTERWARDS. Everything. This decides what may be
+ * typed, never where: `sensitive`, `disabled`, FORBIDDEN_PATTERNS and
+ * TERMINAL_PATTERNS all still run on the action that would use the value.
+ * Authorising the word "confirmer" does not authorise clicking a pay button.
+ */
+function admitUserValue(text, { count = 0, allowedValues = null } = {}) {
+  const refuse = (reason) => ({ admitted: false, reason });
+
+  const trimmed = String(text == null ? '' : text).trim();
+  if (!trimmed) return refuse('empty');
+  if (trimmed.length > MAX_USER_VALUE_CHARS) return refuse('too_long');
+  if (count >= MAX_USER_VALUES) return refuse('budget_exhausted');
+
+  const normalized = normalizeText(trimmed);
+  if (!normalized) return refuse('empty');
+  // Already typeable. Not a refusal in spirit — there is simply nothing to add,
+  // and re-adding it would burn one of the ten for no gain.
+  if (allowedValues && allowedValues.has(normalized)) return refuse('already_allowed');
+
+  return {
+    admitted: true,
+    value: trimmed,
+    normalized,
+    // Named so it is obvious in the planner's prompt, and in any log, that this
+    // value came from the person rather than from Agent 5's extraction.
+    key: `reponse_utilisateur_${count + 1}`,
+  };
+}
+
 module.exports = {
   admitTask,
+  admitUserValue,
   checkAction,
   looksLikeTyposquat,
   isSameSite,
@@ -397,6 +461,8 @@ module.exports = {
   KNOWN_TASK_TYPES,
   ACTIONABLE_INTENTS,
   MIN_CONFIDENCE,
+  MAX_USER_VALUES,
+  MAX_USER_VALUE_CHARS,
   TERMINAL_PATTERNS,
   FORBIDDEN_PATTERNS,
   ACTION_TYPES,

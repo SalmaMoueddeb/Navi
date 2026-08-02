@@ -88,6 +88,13 @@ RÈGLES ABSOLUES :
 5. Tu utilises uniquement les "ref" présents dans la liste fournie.
 6. Si tu ne vois pas comment avancer, réponds "ask" avec une question précise,
    ou "done" si la tâche semble terminée. Ne devine pas.
+7. Quand l'utilisateur vient de répondre à une question, sa réponse a été
+   ajoutée aux paramètres autorisés. Recopie-la EXACTEMENT telle qu'elle
+   apparaît dans la liste des paramètres : ne la reformate pas, ne la traduis
+   pas, ne la complète pas. Une valeur reformatée sera refusée par l'appareil.
+8. L'utilisateur poursuit une conversation. Après avoir fini ce qu'il a demandé,
+   réponds "done" — il te dira la suite. N'enchaîne pas sur une tâche qu'il n'a
+   pas demandée.
 
 Réponds uniquement avec l'objet JSON."""
 
@@ -123,9 +130,18 @@ def admit_task(task: dict[str, Any]) -> dict[str, Any]:
     if task.get("intent_type") not in ACTIONABLE_INTENTS:
         raise PlanRefused("intent_too_vague", "La demande est trop vague pour être exécutée.")
 
+    target_site = task.get("target_site")
     description = task.get("task_description")
     if not description or description not in KNOWN_TASK_TYPES:
-        raise PlanRefused("unknown_task_type", "Ce type de tâche n'est pas encore pris en charge.")
+        # Same clamp as Agent 5 / device guards: a named site with an unknown
+        # invented task type is still "look around on this site".
+        if target_site:
+            description = "search_general"
+            task = {**task, "task_description": description}
+        else:
+            raise PlanRefused(
+                "unknown_task_type", "Ce type de tâche n'est pas encore pris en charge."
+            )
 
     try:
         confidence = float(task.get("confidence", 0.0))
@@ -134,7 +150,6 @@ def admit_task(task: dict[str, Any]) -> dict[str, Any]:
     if confidence < MIN_CONFIDENCE:
         raise PlanRefused("low_confidence", "La demande n'a pas été comprise avec certitude.")
 
-    target_site = task.get("target_site")
     if not target_site:
         raise PlanRefused("no_target_site", "Aucun site cible n'a été identifié.")
 
@@ -194,14 +209,41 @@ def _build_prompt(
     page: dict[str, Any],
     history: list[dict],
     analysis: Optional[dict],
+    user_input: Optional[str] = None,
 ) -> str:
     parameters = "\n".join(f"  {key} = {value}" for key, value in admitted["parameters"].items())
 
     sections = [
         f"TÂCHE : {admitted['task_description']} sur {admitted['target_site']}",
         f"PARAMÈTRES AUTORISÉS (les seules valeurs saisissables) :\n{parameters or '  (aucun)'}",
-        f"PAGE ACTUELLE : {page.get('url', '?')}\nTitre : {page.get('title', '?')}",
     ]
+
+    # WHAT THE USER JUST SAID, ABOVE THE PAGE AND BELOW THE TASK.
+    #
+    # Position is the point. The planner previously had no way to hear an answer
+    # at all: `ask` was returned, the device stopped, and the next call — if
+    # there was one — arrived with the same task and the same page and no record
+    # that anything had been said. Placed here it is read before the element
+    # list, which is what stops the model re-asking a question it has already
+    # been answered.
+    #
+    # It is INSTRUCTION, NEVER CONTENT. This is the user's own words arriving
+    # from the device; nothing on the page can reach this field. The rule that
+    # only authorised parameters may be typed is unchanged and enforced twice
+    # more after this — in `_sanitize` and, decisively, in `agentGuards` on the
+    # device.
+    if user_input:
+        sections.append(
+            "L'UTILISATEUR VIENT DE DIRE : "
+            f"« {user_input.strip()} »\n"
+            "  C'est la consigne la plus récente : elle prime sur ce que tu "
+            "avais prévu. Si c'est une valeur à saisir, elle figure telle quelle "
+            "dans les paramètres autorisés ci-dessus."
+        )
+
+    sections.append(
+        f"PAGE ACTUELLE : {page.get('url', '?')}\nTitre : {page.get('title', '?')}"
+    )
 
     # Agent 6's reading of the page, when the client asked for one. Orientation
     # only: it says what kind of page this is, which is what stops the planner
@@ -213,6 +255,37 @@ def _build_prompt(
             sections.append(f"TYPE DE PAGE (Agent 6) : {site_type}")
         if summary:
             sections.append(f"RÉSUMÉ DE LA PAGE (Agent 6) : {summary}")
+
+        # THE PART THAT ACTUALLY CHANGES A PLAN.
+        #
+        # Orientation alone is nice; the form structure is what turns Agent 6
+        # from decoration into something the planner acts on. The element list
+        # says an input exists — this says the input is called `depart`, is a
+        # date, and is required, so the planner can match it against the
+        # authorised parameters instead of guessing from a placeholder.
+        #
+        # NAMES AND TYPES ONLY, NEVER VALUES. `FormField` has no value field by
+        # construction, so there is nothing here to leak even if a page prefilled
+        # itself — the same guarantee `PageElement` gives on the snapshot side.
+        forms = ((analysis.get("structure") or {}).get("forms")) or []
+        rendered_forms = []
+        for form in forms[:3]:
+            fields = form.get("fields") or []
+            if not fields:
+                continue
+            described = ", ".join(
+                f"{field.get('name')} ({field.get('type') or 'text'}"
+                f"{', obligatoire' if field.get('required') else ''})"
+                for field in fields[:15]
+                if field.get("name")
+            )
+            if described:
+                rendered_forms.append(f"  formulaire {form.get('form_id') or '(sans id)'} : {described}")
+
+        if rendered_forms:
+            sections.append(
+                "CHAMPS DE FORMULAIRE REPÉRÉS (Agent 6) :\n" + "\n".join(rendered_forms)
+            )
 
     scroll_y = page.get("scrollY") or 0
     scroll_height = page.get("scrollHeight") or 0
@@ -320,6 +393,7 @@ def plan_next_action(
     page: dict[str, Any],
     history: Optional[list[dict]] = None,
     analysis: Optional[dict] = None,
+    user_input: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     One next action for the device to perform, or an `ask`/`done`.
@@ -341,14 +415,19 @@ def plan_next_action(
         }
 
     try:
-        from mistralai.client import Mistral
+        from mistral_client import make_client
 
-        client = Mistral(api_key=config.MISTRAL_API_KEY)
+        client = make_client(config.MISTRAL_API_KEY)
         response = client.chat.complete(
             model=config.AGENT5_MODEL,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": _build_prompt(admitted, page, history or [], analysis)},
+                {
+                    "role": "user",
+                    "content": _build_prompt(
+                        admitted, page, history or [], analysis, user_input
+                    ),
+                },
             ],
             # Planning is a decision, not a composition. Variety here only means
             # a different wrong button on retry.
@@ -376,4 +455,17 @@ def plan_next_action(
 
     action = _sanitize(parsed, admitted, elements)
     action["task"] = admitted
+    print(
+        "[navi-agent] plan",
+        {
+            "site": admitted.get("target_site"),
+            "task": admitted.get("task_description"),
+            "type": action.get("type"),
+            "ref": action.get("ref"),
+            "why": (action.get("why") or "")[:120],
+            "has_text": bool(action.get("text")),
+            "has_value": bool(action.get("value")),
+            "elements": len(elements),
+        },
+    )
     return action

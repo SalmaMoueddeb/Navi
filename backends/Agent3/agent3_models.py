@@ -1,6 +1,39 @@
-from typing import List, Literal, Optional
+from typing import List, Literal, Optional, get_args
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+# Plafond de confiance d'une cause NON VÉRIFIÉE (voir PossibleCause).
+# Énoncé aussi dans agent3_prompt.py ; appliqué ici, parce qu'un modèle peut
+# ignorer une consigne et ne peut pas ignorer un validateur.
+MAX_UNVERIFIED_CAUSE_CONFIDENCE = 0.74
+
+# Valeurs acceptées pour BlockingStage, dérivées du Literal plus bas afin que la
+# liste ne puisse pas diverger de lui.
+_BLOCKING_STAGE_VALUES: frozenset = frozenset()
+
+
+def _coerce_blocking_stage(value):
+    """
+    Une étape de blocage non reconnue devient « unknown » au lieu de tout casser.
+
+    OBSERVÉ EN PRODUCTION : le modèle a écrit `blocking_stage:
+    "action_impossible"` — une valeur de ProblemCategory placée dans le champ
+    d'à côté. Les deux énumérations se ressemblent, l'une décrit CE QUI bloque
+    et l'autre OÙ ça bloque, et le modèle les confond.
+
+    Pydantic rejetait, `_analyse_conversation` avalait l'exception, et une
+    analyse complète et par ailleurs juste (l'intention, les obstacles, la
+    frustration détectée, le résumé pour l'Agent 4) était jetée à cause d'un mot
+    mal rangé.
+
+    « unknown » EXISTE DÉJÀ dans l'énumération, précisément pour dire « on ne
+    sait pas où ça bloque ». Y ramener une valeur incomprise, c'est dire la
+    vérité : on ignore l'étape. Jeter l'analyse entière ferait perdre aussi tout
+    ce que le modèle avait correctement identifié.
+    """
+    if isinstance(value, str) and value not in _BLOCKING_STAGE_VALUES:
+        return "unknown"
+    return value
 
 
 # ==================================================
@@ -49,6 +82,10 @@ BlockingStage = Literal[
     "unknown",
     "no_blockage",
 ]
+
+# Renseigné ici, une fois le Literal défini, pour que _coerce_blocking_stage
+# n'ait pas sa propre copie de la liste.
+_BLOCKING_STAGE_VALUES = frozenset(get_args(BlockingStage))
 
 ProblemCategory = Literal[
     # Compréhension
@@ -210,6 +247,8 @@ class ProblemAnalysis(StrictBaseModel):
         description="Étape précise à laquelle le blocage se produit."
     )
 
+    _fix_stage = field_validator("blocking_stage", mode="before")(_coerce_blocking_stage)
+
     expected_result: Optional[str] = Field(
         default=None,
         description="Ce que l'utilisateur voulait obtenir."
@@ -256,6 +295,8 @@ class Obstacle(StrictBaseModel):
     blocking_stage: BlockingStage = Field(
         description="Étape à laquelle cet obstacle intervient."
     )
+
+    _fix_stage = field_validator("blocking_stage", mode="before")(_coerce_blocking_stage)
 
     evidence: str = Field(
         description=(
@@ -454,12 +495,42 @@ class PossibleCause(StrictBaseModel):
 
     confidence: float = Field(
         ge=0.0,
-        le=0.74,
+        le=1.0,
         description=(
             "Confiance concernant cette hypothèse. "
-            "Une cause non vérifiée ne doit pas dépasser 0.74."
+            "Une cause non vérifiée ne doit pas dépasser 0.74 : "
+            "toute valeur supérieure est ramenée à 0.74."
         )
     )
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _cap_unverified_confidence(cls, value):
+        """
+        Le plafond est une RÈGLE, pas un test d'entrée.
+
+        `le=0.74` rejetait la valeur, et comme `_analyse_conversation` avale
+        l'exception, une seule confiance trop haute faisait perdre TOUTE
+        l'analyse — chaque tour, en silence. Observé en production : le modèle
+        renvoyait 0.98 sur `possible_causes[0]`, et l'intégralité d'un
+        Agent3Output par ailleurs valide (intention, obstacles, état, résumé
+        pour l'Agent 4) partait à la poubelle.
+
+        Le prompt énonce déjà la règle à trois endroits (agent3_prompt.py:814,
+        1159, 1172) et le modèle passe outre quand même. Une règle qu'on ne peut
+        pas obtenir par la persuasion doit être appliquée par le code.
+
+        Ce que la règle veut dire : une hypothèse non vérifiée ne doit pas
+        s'annoncer comme une certitude. Ramener 0.98 à 0.74 EST cette règle
+        appliquée. Jeter l'analyse entière ne l'est pas — c'est en faire payer
+        le prix à l'Agent 4, qui perd la seule trace de ce que l'utilisateur
+        vivait à ce moment-là.
+        """
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return value  # Laisse Pydantic produire l'erreur de type habituelle.
+        return min(numeric, MAX_UNVERIFIED_CAUSE_CONFIDENCE)
 
 
 # ==================================================

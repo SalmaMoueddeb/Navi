@@ -20,6 +20,11 @@ const ROOT = path.resolve(__dirname, '../..');
 const PALETTE_FILES = [
   'constants/naviPalette.js',
   'components/mini-games/theme.js',
+  // Third-party brand marks (YouTube red, Facebook blue). Not Navi colours and
+  // not adaptable — recolouring a logo makes it a different company's logo —
+  // and never used behind text, so the contrast rules do not apply. See the
+  // file's own header for why the exemption is this narrow.
+  'constants/brandColors.js',
 ];
 
 const SEARCH_DIRS = ['app', 'components', 'lib', 'services', 'constants', 'hooks'];
