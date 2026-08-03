@@ -1,3 +1,14 @@
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { submitUserTurn } from '@/services/NaviBrowserConversation';
+import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
+import { admitTask } from '@/services/calculations/agentGuards';
+import {
+  getMessages,
+  isSending,
+  resetChatSession,
+  subscribeMessages,
+} from '@/services/naviChatSession';
+import { offerTask } from '@/services/naviTaskHandoff';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { useRouter } from 'expo-router';
@@ -14,17 +25,6 @@ import {
   Text, TextInput, TouchableOpacity,
   View,
 } from 'react-native';
-import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import {
-  getMessages,
-  isSending,
-  resetChatSession,
-  subscribeMessages,
-} from '@/services/naviChatSession';
-import { submitUserTurn } from '@/services/NaviBrowserConversation';
-import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
-import { offerTask } from '@/services/naviTaskHandoff';
-import { admitTask } from '@/services/calculations/agentGuards';
 import NaviMascot, { NaviMini } from './NaviMascot';
 import NaviMessageBubble from './NaviMessageBubble';
 import naviVoice from './NaviVoice';
@@ -92,21 +92,21 @@ export default function NaviIntakeScreen() {
   const textZoomRef = useRef(1);
   const pinchStartRef = useRef(null);
 
-  // Two fingers zoom, one finger still scrolls. Claiming the responder only when
+// Two fingers zoom, one finger still scrolls. Claiming the responder only when
   // a second finger lands is what keeps ordinary scrolling untouched — the
   // ScrollView never sees the gesture taken away from it.
   const pinchResponder = useMemo(
     () =>
       PanResponder.create({
         onStartShouldSetPanResponder: () => false,
-        onMoveShouldSetPanResponder: (evt) => evt.nativeEvent.touches.length === 2,
+        onMoveShouldSetPanResponder: (evt) => (evt?.nativeEvent?.touches?.length ?? 0) === 2,
         onPanResponderGrant: (evt) => {
-          const touches = evt.nativeEvent.touches;
+          const touches = evt?.nativeEvent?.touches || [];
           if (touches.length !== 2) return;
           pinchStartRef.current = { distance: touchDistance(touches), zoom: textZoomRef.current };
         },
         onPanResponderMove: (evt) => {
-          const touches = evt.nativeEvent.touches;
+          const touches = evt?.nativeEvent?.touches || [];
           const start = pinchStartRef.current;
           if (touches.length !== 2 || !start || start.distance <= 0) return;
           const ratio = touchDistance(touches) / start.distance;
@@ -116,8 +116,6 @@ export default function NaviIntakeScreen() {
         },
         onPanResponderRelease: () => {
           pinchStartRef.current = null;
-          // Same signal the browser reports, tagged with its own surface so the
-          // profiling agent can tell in-app magnification from web magnification.
           try {
             getSharedNaviUserStateAgent()?.recordZoom(textZoomRef.current, 'chat');
           } catch {
