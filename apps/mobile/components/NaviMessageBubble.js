@@ -45,6 +45,8 @@ export default function NaviMessageBubble({
   onReject,
   onPickOption,
   onOpenTask,
+  /** When true, hide re-admit — an agent is already driving the WebView. */
+  agentLive = false,
 }) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
@@ -183,9 +185,9 @@ export default function NaviMessageBubble({
           </View>
         )}
 
-        {/* Kept for a task that was not auto-started, and for returning to one
-            after leaving the Navigator tab. */}
-        {isNavi && status === 'feasible' && (
+        {/* Only when the task has not been started and no agent is live.
+            Otherwise the button fights the running session ("2 chats" look). */}
+        {isNavi && status === 'feasible' && !task?.started && !agentLive && (
           <TouchableOpacity
             style={[s.webTaskBtn, { minHeight: tokens.minTouchTarget }]}
             onPress={() => onOpenTask?.(task)}
@@ -196,6 +198,11 @@ export default function NaviMessageBubble({
             <Ionicons name="compass-outline" size={18} color="#FFFFFF" />
             <Text style={s.webTaskBtnText}>Ouvrir et essayer pour toi</Text>
           </TouchableOpacity>
+        )}
+        {isNavi && status === 'feasible' && task?.started && agentLive && (
+          <Text style={s.webTaskStartedHint} accessibilityLiveRegion="polite">
+            Navi s’en occupe…
+          </Text>
         )}
       </View>
     </View>
@@ -272,5 +279,11 @@ function makeStyles(t) {
       backgroundColor: c.primary,
     },
     webTaskBtnText: { color: c.textOnPrimary, fontWeight: '700', fontSize: font(15) },
+    webTaskStartedHint: {
+      marginTop: 8,
+      fontSize: font(13),
+      fontWeight: '600',
+      color: c.primary,
+    },
   });
 }

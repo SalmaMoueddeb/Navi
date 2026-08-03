@@ -101,7 +101,7 @@ export function routeFor({ hasImage = false } = {}) {
 
 /**
  * A user turn, from anywhere: the dock composer, the floating mic, the chat tab,
- * or the answer field in the agent overlay.
+ * or the answer field in the dock's agent-status header.
  *
  * Returns a small record of what happened, so a caller that wants to react —
  * scrolling a transcript, clearing an input — can, without having to re-derive

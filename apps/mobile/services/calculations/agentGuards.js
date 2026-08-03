@@ -133,28 +133,13 @@ const ACTION_TYPES = new Set([
   'done',
 ]);
 
-function normalizeText(value) {
-  return String(value == null ? '' : value)
-    .toLowerCase()
-    .normalize('NFD')
-    // Strip accents so "résilier" and "resilier" are the same word to a guard.
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-/**
- * Normalize an identifier — a name, id, href or test id — for matching.
- *
- * On top of the accent and case handling, separators become spaces. Element names
- * are `snake_case`, `kebab-case` and paths, and `\bdelete\b` does NOT match
- * inside `delete_account`, because an underscore is a word character. Without
- * this, every word-boundary guard silently stopped working on exactly the
- * attribute most likely to name the dangerous action honestly.
- */
-function normalizeIdentifier(value) {
-  return normalizeText(value).replace(/[_\-./]+/g, ' ').replace(/\s+/g, ' ').trim();
-}
+// The two normalisers live in ./textNormalize so that ./fieldBinding can share
+// them without this file and that one requiring each other. A require cycle
+// here would resolve to a half-initialised module under Metro, and a guard
+// function that is undefined does not throw — it just stops checking. Both are
+// re-exported below, since they are part of this module's public surface.
+const { normalizeText, normalizeIdentifier } = require('./textNormalize');
+const { boundRefForValue } = require('./fieldBinding');
 
 function matchesAny(patterns, ...texts) {
   const haystack = texts.filter(Boolean).join(' ');
@@ -289,7 +274,7 @@ function admitTask(agent5Output) {
  * Resolving the ref here rather than trusting the plan's own description is the
  * point: the guard classifies the element the action will actually hit.
  */
-function checkAction(action, { elements = [], task = null } = {}) {
+function checkAction(action, { elements = [], task = null, bindings = null } = {}) {
   const allow = () => ({ verdict: 'allow' });
   const block = (reason, message) => ({ verdict: 'block', reason, message });
   const stop = (reason, message) => ({ verdict: 'stop', reason, message });
@@ -385,6 +370,31 @@ function checkAction(action, { elements = [], task = null } = {}) {
         'value_not_in_parameters',
         'Navi ne saisit que ce que vous avez demandé. Il va vous demander cette information.'
       );
+    }
+
+    // THE RIGHT VALUE IS NOT ENOUGH; IT HAS TO GO IN THE RIGHT BOX.
+    //
+    // Everything above bounds WHAT may be typed and says nothing about WHERE, so
+    // `Paris` — an authorised value — could be typed into « Destination » and
+    // every check in this file would pass. The user would watch the agent book
+    // a journey in the wrong direction with no rule violated.
+    //
+    // ADVISORY BY CONSTRUCTION. `bindings` is derived by label matching on
+    // arbitrary third-party markup, which is heuristic and always will be. So a
+    // binding that EXISTS constrains the agent, and a binding that could not be
+    // derived constrains nothing: an unrecognised layout behaves exactly as it
+    // did before this check existed. Only a confident match can refuse.
+    if (Array.isArray(bindings) && bindings.length > 0) {
+      const expectedRef = boundRefForValue(bindings, text);
+      if (expectedRef && String(expectedRef) !== String(action.ref)) {
+        const target = bindings.find((binding) => String(binding.ref) === String(expectedRef));
+        return block(
+          'wrong_field',
+          target?.label
+            ? `Cette valeur va dans « ${target.label} », pas ici. Navi vérifie.`
+            : 'Navi allait écrire cette valeur dans le mauvais champ. Il vérifie.'
+        );
+      }
     }
 
     return allow();

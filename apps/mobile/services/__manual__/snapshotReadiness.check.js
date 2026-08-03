@@ -143,6 +143,68 @@ async function main() {
     assert.ok(page.state.attempts > 1, 'should have retried before giving up');
   });
 
+  await check('a page that already returned 503 is not waited out', async () => {
+    // THE 16 WASTED SECONDS. In the run that prompted this, a product page came
+    // back HTTP 503, the script never loaded, and the agent made ten identical
+    // silent attempts before giving up and blaming its own script. The host knew
+    // the status the whole time; the agent had no way to hear about it.
+    //
+    // Silence is only ambiguous while the page might still be loading. Once the
+    // load has FAILED, the retry policy is buying nothing.
+    const page = fakePage({ becomesReadyAtMs: Infinity });
+    const snapshot = await waitForSnapshot({
+      ...page,
+      isPageDead: () => 'http_503',
+    });
+
+    assert.strictEqual(snapshot, null);
+    assert.strictEqual(page.state.attempts, 0, 'must not ask a page that already failed');
+    assert.strictEqual(page.now(), 0, 'must not spend any of the budget');
+  });
+
+  await check('a load that fails mid-wait stops the retries there', async () => {
+    // The navigation is still in flight when the first attempt goes out, so the
+    // failure can land after the loop has started. Checked at the top of every
+    // pass rather than once, for exactly this.
+    const page = fakePage({ becomesReadyAtMs: Infinity });
+    let failed = false;
+    const snapshot = await waitForSnapshot({
+      ...page,
+      isPageDead: () => failed,
+      attempt: async (timeoutMs) => {
+        const result = await page.attempt(timeoutMs);
+        if (page.state.attempts >= 2) failed = true;
+        return result;
+      },
+    });
+
+    assert.strictEqual(snapshot, null);
+    assert.strictEqual(page.state.attempts, 2, 'should stop as soon as the load fails');
+    assert.ok(page.now() < READY_BUDGET_MS, 'must not run the budget out');
+  });
+
+  await check('a healthy page is unaffected by the dead-page check', async () => {
+    // The regression that matters in the other direction: a working page must
+    // not be abandoned because the predicate is present.
+    const page = fakePage({ becomesReadyAtMs: 2000 });
+    const snapshot = await waitForSnapshot({ ...page, isPageDead: () => false });
+    assert.ok(snapshot, 'a page that comes up must still be read');
+  });
+
+  await check('the dead-page outcome is reported for the log', async () => {
+    // `snapshot_wait{outcome:"page_unavailable"}` is what replaces ten lines of
+    // `outcome:"silence"` in the trace.
+    const page = fakePage({ becomesReadyAtMs: Infinity });
+    const outcomes = [];
+    await waitForSnapshot({
+      ...page,
+      isPageDead: () => 'http_503',
+      onAttempt: ({ outcome, error }) => outcomes.push([outcome, error]),
+    });
+
+    assert.deepStrictEqual(outcomes, [['page_unavailable', 'http_503']]);
+  });
+
   console.log(`\n${checks} checks passed.`);
 }
 

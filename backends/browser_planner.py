@@ -95,6 +95,14 @@ RÈGLES ABSOLUES :
 8. L'utilisateur poursuit une conversation. Après avoir fini ce qu'il a demandé,
    réponds "done" — il te dira la suite. N'enchaîne pas sur une tâche qu'il n'a
    pas demandée.
+9. NE REMPLIS JAMAIS DEUX FOIS LE MÊME CHAMP. Un élément marqué "filled" contient
+   déjà sa valeur, et « ACTIONS DÉJÀ EFFECTUÉES » te dit ce que tu as déjà tapé.
+   Une fois le champ de recherche rempli, l'étape suivante est de LANCER la
+   recherche : "click" sur le bouton de recherche, ou "submit". Retaper la même
+   valeur ne fait pas avancer la page.
+10. Si l'action que tu envisages est identique à la dernière de l'historique et
+   qu'elle a réussi, c'est qu'elle est déjà faite. Passe à l'étape suivante, ou
+   réponds "done" si le but est atteint.
 
 Réponds uniquement avec l'objet JSON."""
 
@@ -204,12 +212,133 @@ def _describe_elements(elements: list[dict]) -> str:
     return "\n".join(lines) if lines else "  (aucun élément interactif visible)"
 
 
+# How many past steps reach the prompt. The full history of a long flow crowds out
+# the page itself, and what matters is whether the last few worked.
+HISTORY_IN_PROMPT = 6
+
+
+def _normalize_history_entry(entry: dict) -> Optional[dict]:
+    """
+    One past step, in whatever shape the device sent it.
+
+    THIS FUNCTION IS THE FIX FOR THE BUG THAT CAUSED THIS FILE TO BE REWRITTEN.
+    The device pushed `{action: {...}, result: {...}}` and this module read
+    `entry["type"]` / `entry["ref"]` / `entry["ok"]` off the top level, so every
+    past action rendered as `None -> échec`. The planner was told, on every call,
+    that nothing had ever worked — and dutifully re-proposed the same first step.
+    Fourteen times, in the log that prompted this.
+
+    WHY IT ACCEPTS BOTH SHAPES RATHER THAN DEMANDING THE NEW ONE. The device is
+    also being fixed to send the flat shape, so this leniency is not load-bearing
+    today. It is here because the failure mode is SILENT: a shape mismatch does
+    not raise, it just quietly empties the planner's memory. Accepting both means
+    a client that drifts again degrades to worse prompts, not to a blind planner.
+
+    Returns None for an entry that carries no recognisable action, so the caller
+    can count how much of the history actually survived.
+    """
+    if not isinstance(entry, dict):
+        return None
+
+    action = entry.get("action")
+    if not isinstance(action, dict):
+        action = {}
+
+    # Flat (canonical) first, nested second.
+    kind = entry.get("type") or action.get("type")
+    if not kind:
+        return None
+
+    ref = entry.get("ref")
+    if ref is None:
+        ref = action.get("ref")
+
+    result = entry.get("result")
+    if not isinstance(result, dict):
+        result = {}
+
+    ok = entry.get("ok")
+    if ok is None:
+        ok = result.get("ok")
+
+    error = entry.get("error") or result.get("error")
+    blocked = entry.get("blocked") or result.get("blocked")
+
+    text_length = entry.get("textLength")
+    if text_length is None and isinstance(action.get("text"), str):
+        text_length = len(action["text"])
+
+    return {
+        "type": str(kind),
+        "ref": None if ref is None else str(ref),
+        "ok": bool(ok),
+        "error": error,
+        "blocked": blocked,
+        "text_length": text_length,
+        "question": entry.get("question") or action.get("question"),
+    }
+
+
+def render_history(history: Optional[list[dict]]) -> tuple[str, int, int]:
+    """
+    The past steps, as the planner reads them.
+
+    Returns `(rendered, usable, total)`. `usable` is what makes the RC1 class of
+    bug observable rather than inferable: when it is 0 while `total` is not, the
+    planner is about to plan with no memory, and `plan_next_action` says so out
+    loud instead of leaving it to be deduced from odd model output.
+    """
+    entries = list(history or [])
+    total = len(entries)
+    if total == 0:
+        return "  (aucune, c'est la première étape)", 0, 0
+
+    recent = entries[-HISTORY_IN_PROMPT:]
+    lines = []
+    usable = 0
+
+    for index, raw in enumerate(recent):
+        normalized = _normalize_history_entry(raw)
+        if normalized is None:
+            # Kept in the list rather than dropped: a gap the model can see beats
+            # a renumbered history that hides one.
+            lines.append(f"  {index + 1}. (étape illisible)")
+            continue
+
+        usable += 1
+
+        if normalized["type"] == "user_answer":
+            lines.append(f"  {index + 1}. l'utilisateur a répondu")
+            continue
+
+        target = f" ref={normalized['ref']}" if normalized["ref"] else ""
+        # The LENGTH of what was typed, never the text. Enough for the planner to
+        # tell "I filled this" from "I tried and it did not take".
+        typed = (
+            f" ({normalized['text_length']} caractères)"
+            if normalized["text_length"]
+            else ""
+        )
+
+        if normalized["ok"]:
+            outcome = "ok"
+        elif normalized["blocked"]:
+            outcome = f"refusé ({normalized['blocked']})"
+        else:
+            outcome = normalized["error"] or "échec"
+
+        lines.append(f"  {index + 1}. {normalized['type']}{target}{typed} -> {outcome}")
+
+    return "\n".join(lines), usable, total
+
+
 def _build_prompt(
     admitted: dict[str, Any],
     page: dict[str, Any],
     history: list[dict],
     analysis: Optional[dict],
     user_input: Optional[str] = None,
+    field_bindings: Optional[list[dict]] = None,
 ) -> str:
     parameters = "\n".join(f"  {key} = {value}" for key, value in admitted["parameters"].items())
 
@@ -296,21 +425,33 @@ def _build_prompt(
             f"DÉFILEMENT : {int(scroll_y)}px parcourus, {int(remaining)}px restants sous l'écran"
         )
 
+    # WHICH VALUE GOES WHERE, worked out on the device from the page's own
+    # labels. Placed immediately before the element list so it is read as an
+    # instruction about that list rather than as background.
+    #
+    # The planner previously got two unrelated lists — authorised values, and
+    # page elements — and had to infer the mapping. It usually guessed right on a
+    # one-field search and had nothing to go on for a real form, which is how a
+    # departure city ends up in a destination box.
+    if field_bindings:
+        rendered_bindings = "\n".join(
+            f"  ref={binding.get('ref')} « {(binding.get('label') or '?')[:60]} »"
+            f"  -> {binding.get('key')}"
+            for binding in field_bindings[:15]
+            if binding.get("ref") and binding.get("key")
+        )
+        if rendered_bindings:
+            sections.append(
+                "CHAMPS REPÉRÉS (mets CHAQUE valeur dans le champ indiqué) :\n"
+                + rendered_bindings
+                + "\n  Ne mets pas une valeur dans un autre champ que celui-ci : "
+                  "l'appareil refusera."
+            )
+
     sections.append(f"ÉLÉMENTS INTERACTIFS :\n{_describe_elements(page.get('elements') or [])}")
 
-    if history:
-        # Only the last few. The full history of a long flow crowds out the page
-        # itself, and what matters is whether the previous step worked.
-        recent = history[-6:]
-        rendered = "\n".join(
-            f"  {index + 1}. {entry.get('type')} "
-            f"{entry.get('ref') or entry.get('question') or ''} "
-            f"-> {'ok' if entry.get('ok') else entry.get('error') or entry.get('verdict') or 'échec'}"
-            for index, entry in enumerate(recent)
-        )
-        sections.append(f"ACTIONS DÉJÀ EFFECTUÉES :\n{rendered}")
-    else:
-        sections.append("ACTIONS DÉJÀ EFFECTUÉES :\n  (aucune, c'est la première étape)")
+    rendered, _usable, _total = render_history(history)
+    sections.append(f"ACTIONS DÉJÀ EFFECTUÉES :\n{rendered}")
 
     sections.append("Quelle est la prochaine action ? Réponds avec un seul objet JSON.")
     return "\n\n".join(sections)
@@ -394,6 +535,7 @@ def plan_next_action(
     history: Optional[list[dict]] = None,
     analysis: Optional[dict] = None,
     user_input: Optional[str] = None,
+    field_bindings: Optional[list[dict]] = None,
 ) -> dict[str, Any]:
     """
     One next action for the device to perform, or an `ask`/`done`.
@@ -407,12 +549,59 @@ def plan_next_action(
     elements = page.get("elements") or []
 
     if not config.MISTRAL_API_KEY:
+        # Misconfiguration, not a question and not worth retrying — the key will
+        # not appear between two calls.
         return {
-            "type": "ask",
-            "question": "Navi ne peut pas planifier cette étape pour le moment.",
+            "type": "error",
+            "reason": "planner_unconfigured",
+            "retryable": False,
+            "message": "Navi ne peut pas planifier cette étape pour le moment.",
             "why": "MISTRAL_API_KEY absente",
             "task": admitted,
         }
+
+    prompt = _build_prompt(
+        admitted, page, history or [], analysis, user_input, field_bindings
+    )
+    rendered_history, usable, total = render_history(history)
+
+    # THE LOG THAT WOULD HAVE CAUGHT RC1 ON ITS FIRST RUN.
+    #
+    # Both sides already logged the action the planner PRODUCED, and both agreed,
+    # and both were downstream of the bug. Nothing logged what the planner was
+    # GIVEN — so a history rendering as `None -> échec` was invisible for as long
+    # as it existed. The rule this encodes: when a decision is wrong, log the
+    # thing the decision was made from.
+    #
+    # Lengths and counts only. The rendered history carries refs and character
+    # counts by construction (see `render_history`), never typed text.
+    print(
+        "[navi-agent] plan_input",
+        {
+            "site": admitted.get("target_site"),
+            "task": admitted.get("task_description"),
+            "history_entries": total,
+            "history_usable": usable,
+            "history_rendered": rendered_history.replace("\n", " | ")[:200],
+            "elements": len(elements),
+            "prompt_chars": len(prompt),
+            "has_analysis": analysis is not None,
+            "has_user_input": bool(user_input),
+            "bindings": len(field_bindings or []),
+        },
+    )
+
+    # A contract violation, not a bad day. Loud, because the symptom downstream is
+    # a model that looks stupid rather than an error anyone would go looking for.
+    if total and not usable:
+        print(
+            "[navi-agent] WARNING plan_input_history_unusable",
+            {
+                "entries": total,
+                "hint": "device sent a history shape this planner cannot read; "
+                "the model is planning with no memory of its own actions",
+            },
+        )
 
     try:
         from mistral_client import make_client
@@ -422,12 +611,7 @@ def plan_next_action(
             model=config.AGENT5_MODEL,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {
-                    "role": "user",
-                    "content": _build_prompt(
-                        admitted, page, history or [], analysis, user_input
-                    ),
-                },
+                {"role": "user", "content": prompt},
             ],
             # Planning is a decision, not a composition. Variety here only means
             # a different wrong button on retry.
@@ -437,18 +621,38 @@ def plan_next_action(
         raw = response.choices[0].message.content
     except Exception as exc:  # noqa: BLE001
         print(f"[browser_planner] planning failed: {type(exc).__name__}: {exc}")
+        # AN OUTAGE IS NOT A QUESTION.
+        #
+        # This used to return `{"type": "ask", "why": "SDKError"}` — so a model
+        # failure arrived at the device as a 200 carrying a valid plan. The
+        # client's transport retry (502/503/504/timeout) could not see it,
+        # because nothing had failed at the transport layer; instead the loop
+        # parked, spent ask budget, and asked the user a question no answer could
+        # resolve. Three times, in the log that prompted this.
+        #
+        # `type: "error"` with `retryable` lets the device do the one useful
+        # thing — retry, then stop and say why.
         return {
-            "type": "ask",
-            "question": "Navi n'arrive pas à décider de la prochaine étape. Voulez-vous continuer vous-même ?",
-            "why": f"{type(exc).__name__}",
+            "type": "error",
+            "reason": "planner_unavailable",
+            "retryable": True,
+            "message": "Navi n'arrive pas à joindre son planificateur. Réessayer ?",
+            # The class name alone made a rate limit and a malformed prompt
+            # indistinguishable for as long as this code has existed.
+            "why": f"{type(exc).__name__}: {exc}"[:200],
             "task": admitted,
         }
 
     parsed = _extract_json(raw)
     if parsed is None:
+        # Also an infrastructure failure rather than a question: the model
+        # answered, the answer was not JSON. Retrying is worth one attempt —
+        # temperature is 0.1, but "not JSON" is usually a truncation.
         return {
-            "type": "ask",
-            "question": "Navi n'a pas su lire la page. Que faut-il faire ?",
+            "type": "error",
+            "reason": "planner_unreadable",
+            "retryable": True,
+            "message": "Navi n'a pas compris la réponse de son planificateur. Réessayer ?",
             "why": "réponse du modèle illisible",
             "task": admitted,
         }

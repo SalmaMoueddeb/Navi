@@ -38,6 +38,10 @@ import {
 } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
+import {
+  isComposerOpen,
+  subscribeComposerPresence,
+} from '@/services/naviComposerPresence';
 import naviVoice from './NaviVoice';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
@@ -51,6 +55,7 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
   const [heard, setHeard] = useState('');
   const [notice, setNotice] = useState(null);
   const [showHint, setShowHint] = useState(true);
+  const [composerOpen, setComposerOpen] = useState(isComposerOpen);
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
   const pulseAnim = useRef(new Animated.Value(1)).current;
@@ -91,6 +96,14 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
     pulseAnim.setValue(1);
     return undefined;
   }, [isListening, pulseAnim]);
+
+  // A screen with its own composer owns voice input while it is up. Subscribed
+  // rather than passed down: this component is mounted in the root layout, above
+  // the tab navigator, and cannot see inside any screen's tree.
+  useEffect(() => {
+    setComposerOpen(isComposerOpen());
+    return subscribeComposerPresence(setComposerOpen);
+  }, []);
 
   const flash = useCallback((message) => {
     setNotice(message);
@@ -219,6 +232,12 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
   ).current;
 
   const bubble = notice || heard;
+
+  // A composer is up and has its own microphone. Yield rather than draw a second
+  // identical target next to it — but never while actually recording, because
+  // vanishing mid-utterance would leave the user talking to nothing with no way
+  // to stop it.
+  if (composerOpen && !isListening) return null;
 
   return (
     <Animated.View
