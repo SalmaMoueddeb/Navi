@@ -1,0 +1,204 @@
+{
+  "name": "Profiling Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "profile",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "2ddbdcec-2d9f-4d2a-ba1b-6a8314542427",
+      "name": "Profile Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        48,
+        48
+      ],
+      "webhookId": "b7e4f2a0-0001-4a11-8a11-webhookprofile"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Transforme les réponses brutes du questionnaire en texte lisible\n// pour l'agent IA, et calcule quelques indices utiles (longueur des\n// réponses ouvertes, mode choisi, etc.).\nconst body = $input.first().json.body || {};\nconst reponses = body.reponses || {};\nconst interactionMode = body.interactionMode || 'text';\n\nconst labels = {\n  __mode__: \"Aide vocale souhaitée\",\n  profile_guidance: \"Guidage préféré\",\n  profile_information_density: \"Densité d'information préférée\",\n  profile_text_complexity: \"Préférence texte complexe\",\n  profile_focus_support: \"Aide à la concentration\",\n  profile_intervention_timing: \"Moment d'intervention préféré\",\n  name: \"Nom\"\n};\n\nconst lines = Object.keys(reponses).map((key) => {\n  const label = labels[key] || key;\n  return `- ${label} : ${reponses[key]}`;\n}).join('\\n');\n\nreturn [{\n  json: {\n    interactionMode,\n    url: body.url || null,\n    date: body.date || new Date().toISOString(),\n    reponses,\n    formattedAnswers: lines\n  }\n}];"
+      },
+      "id": "1f269bf1-730f-41d5-9093-fabad2c5be8e",
+      "name": "Format Answers",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        272,
+        48
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Mode d'interaction choisi : {{ $json.interactionMode }}\n\nRéponses au questionnaire d'accessibilité :\n{{ $json.formattedAnswers }}",
+        "hasOutputParser": true,
+        "messages": {
+          "messageValues": [
+            {
+              "message": "Tu es un agent d'analyse de profil d'accessibilité pour une extension de navigateur destinée à des personnes âgées, malvoyantes, dyslexiques ou ayant des besoins standards.\n\nÀ partir des réponses au questionnaire, détermine le profil d'accessibilité le plus adapté et les réglages d'interface correspondants.\n\nRègles de déduction (indicatives, à pondérer avec le bon sens) :\n- Beaucoup de guidage étape par étape + interventions fréquentes + informations one-at-a-time → probablement 'elderly' ou 'visual_impairment'.\n- Demande de reformulation en langage simple + besoin d'interface épurée + peu d'animations → possible 'dyslexia'.\n- Autonomie complète, toutes les informations en même temps, peu d'interventions → 'standard'.\n- Si les signaux sont ambigus ou insuffisants, choisis 'standard' par défaut plutôt que de sur-adapter.\n\nType possibles : 'standard', 'elderly', 'dyslexia', 'visual_impairment'.\n\nEn sortie, fournis :\n- type : le profil retenu\n- fontSize : taille de police recommandée en px (ex: '16px' standard, '20px' elderly, '18px' dyslexia, '24px' visual_impairment)\n- contrast : 'normal' ou 'high'\n- highContrast : booléen cohérent avec contrast\n- voiceSpeed : vitesse de synthèse vocale recommandée (0.8 à 1.2, plus lent pour elderly/visual_impairment)\n- reasoning : une phrase courte expliquant ton choix (à usage interne, pas affichée à l'utilisateur)"
+            }
+          ]
+        },
+        "batching": {}
+      },
+      "id": "b2cd42e4-51db-47c2-989c-fd5b12b68271",
+      "name": "Profile Agent",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        544,
+        48
+      ]
+    },
+    {
+      "parameters": {
+        "model": "mistral-medium-3",
+        "options": {
+          "temperature": 0.2
+        }
+      },
+      "id": "d4dad8c8-0f92-495c-bad6-fc651d8ed615",
+      "name": "Profile Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatMistralCloud",
+      "typeVersion": 1,
+      "position": [
+        480,
+        288
+      ],
+      "credentials": {
+        "mistralCloudApi": {
+          "id": "OmFjFWrwgtq2UKYN",
+          "name": "Mistral Cloud account 3"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\",\"enum\":[\"standard\",\"elderly\",\"dyslexia\",\"visual_impairment\"],\"description\":\"Le profil d'accessibilité retenu.\"},\"fontSize\":{\"type\":\"string\",\"description\":\"Taille de police CSS recommandée, ex '16px'.\"},\"contrast\":{\"type\":\"string\",\"enum\":[\"normal\",\"high\"],\"description\":\"Niveau de contraste recommandé.\"},\"highContrast\":{\"type\":\"boolean\",\"description\":\"Vrai si contrast = high.\"},\"voiceSpeed\":{\"type\":\"number\",\"description\":\"Vitesse de synthèse vocale, entre 0.8 et 1.2.\"},\"reasoning\":{\"type\":\"string\",\"description\":\"Justification courte, usage interne.\"}},\"required\":[\"type\",\"fontSize\",\"contrast\",\"highContrast\",\"voiceSpeed\"]}"
+      },
+      "id": "c5c39a20-a941-48b4-8682-163f508589bf",
+      "name": "Profile Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        624,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Assemble la réponse finale envoyée à l'extension : { profile: {...} }\nconst out = $input.first().json.output || $input.first().json;\n\nconst profile = {\n  type: out.type || 'standard',\n  fontSize: out.fontSize || '16px',\n  contrast: out.contrast || (out.highContrast ? 'high' : 'normal'),\n  highContrast: !!out.highContrast,\n  voiceSpeed: typeof out.voiceSpeed === 'number' ? out.voiceSpeed : 1.0\n};\n\nreturn [{ json: { profile } }];"
+      },
+      "id": "8c72dd51-3a21-4371-82d0-6b22ccdf969a",
+      "name": "Build Profile Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        832,
+        48
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {}
+      },
+      "id": "db54c3e6-0c63-4695-835d-54aba18fc993",
+      "name": "Respond Profile",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1056,
+        48
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Profile Webhook": {
+      "main": [
+        [
+          {
+            "node": "Format Answers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Answers": {
+      "main": [
+        [
+          {
+            "node": "Profile Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Profile Agent": {
+      "main": [
+        [
+          {
+            "node": "Build Profile Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Profile Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Profile Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Profile Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Profile Agent",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Profile Response": {
+      "main": [
+        [
+          {
+            "node": "Respond Profile",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "ad9da6ef-4a07-446d-b8f3-3f4f67defb90",
+  "meta": {
+    "instanceId": "1bb4b74bd3991f3f1b8680cbb57a162396d17ebff2cdcf93cbb74feadf86ad04"
+  },
+  "nodeGroups": [],
+  "id": "YGR08kvuUVTbHQq9",
+  "tags": []
+}
