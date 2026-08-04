@@ -20,16 +20,21 @@ function check(label, fn) {
 check('cap keeps in-viewport elements first', () => {
   const elements = [];
   for (let i = 0; i < 100; i += 1) {
-    elements.push({ ref: String(i), inViewport: i >= 90 });
+    elements.push({ ref: String(i), tag: 'a', href: `/p/${i}`, inViewport: i >= 90 });
   }
   const capped = capElementsForPlan(elements, 20);
   assert.strictEqual(capped.length, 20);
   assert.ok(capped.slice(0, 10).every((e) => e.inViewport));
 });
 
-check('cap is a no-op under the limit', () => {
-  const elements = [{ ref: '1' }, { ref: '2' }];
-  assert.strictEqual(capElementsForPlan(elements).length, 2);
+check('cap ranks then slices under the limit', () => {
+  const elements = [
+    { ref: '1', tag: 'a', href: '/x', label: 'Footer cookie' },
+    { ref: '2', tag: 'input', type: 'search', role: 'searchbox', label: 'Recherche', inViewport: true },
+  ];
+  const capped = capElementsForPlan(elements);
+  assert.strictEqual(capped.length, 2);
+  assert.strictEqual(String(capped[0].ref), '2');
   assert.ok(MAX_ELEMENTS_TO_SEND >= 60);
 });
 

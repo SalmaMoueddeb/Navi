@@ -1177,14 +1177,14 @@ MISTRAL_TOOL_SCHEMA = {
 
 class Agent5:
     def __init__(self, use_llm: Optional[bool] = None):
-        self.provider = os.environ.get("LLM_PROVIDER", "").lower()
-        if not self.provider:
-            if os.environ.get("MISTRAL_API_KEY"):
-                self.provider = "mistral"
-            elif os.environ.get("ANTHROPIC_API_KEY"):
-                self.provider = "anthropic"
-            else:
-                self.provider = "stub"
+        # Ensure backends/ is importable for shared gemini_client / mistral_client
+        # when this module is run from Agent5/ (cli, tests).
+        import sys
+        from pathlib import Path
+
+        backends_dir = str(Path(__file__).resolve().parent.parent)
+        if backends_dir not in sys.path:
+            sys.path.insert(0, backends_dir)
 
         # AGENT5_API_KEY when set, else the shared key. Resolved through
         # `mistral_client` so all six agents share one implementation of the
@@ -1202,10 +1202,32 @@ class Agent5:
         self.anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY")
         self.anthropic_model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5")
 
+        can_gemini = False
+        try:
+            import gemini_client as _gemini_client
+
+            can_gemini = _gemini_client.gemini_configured_for("agent5")
+        except Exception:  # noqa: BLE001
+            can_gemini = False
+        self._gemini_available = can_gemini
+
+        # LLM_PROVIDER: anthropic = force Anthropic; mistral = skip Gemini;
+        # gemini/auto/empty = Gemini-first → Mistral (Agent 8 shape).
+        self.provider = os.environ.get("LLM_PROVIDER", "").lower()
+        if not self.provider:
+            if can_gemini or self.mistral_api_key:
+                self.provider = "auto"
+            elif self.anthropic_api_key:
+                self.provider = "anthropic"
+            else:
+                self.provider = "stub"
+
         if use_llm is not None:
             self.use_llm = use_llm
         else:
-            self.use_llm = self.provider in ("mistral", "anthropic")
+            self.use_llm = self.provider in (
+                "mistral", "anthropic", "auto", "gemini"
+            )
 
         self.history = []  # in-memory per-session state, good enough for testing
         self.pending_confirmation = None  # a candidate result awaiting a yes/no from the user
@@ -1532,11 +1554,73 @@ class Agent5:
 
     def _handle_with_llm(self, user_text: str, profile: dict, output_modality: str,
                          page_context: Optional[dict] = None) -> dict:
-        if self.provider == "mistral":
-            result = self._handle_with_mistral(user_text, profile, output_modality, page_context)
-        else:
-            result = self._handle_with_anthropic(user_text, profile, output_modality, page_context)
-        return _normalize_llm_result(result, user_text)
+        """
+        Agent 8-shaped provider chain: Gemini JSON first, then Mistral tool-call.
+        Anthropic only when LLM_PROVIDER=anthropic is forced.
+        """
+        if self.provider == "anthropic":
+            result = self._handle_with_anthropic(
+                user_text, profile, output_modality, page_context
+            )
+            result = _normalize_llm_result(result, user_text)
+            print("[agent5] provider", {"provider": "anthropic"})
+            return result
+
+        force_mistral = self.provider == "mistral"
+        parsed = None
+        provider_used = "mistral"
+
+        if not force_mistral:
+            try:
+                import gemini_client
+
+                if gemini_client.gemini_configured_for("agent5"):
+                    parsed = self._handle_with_gemini(
+                        user_text, profile, output_modality, page_context
+                    )
+                    provider_used = "gemini"
+                    print("[agent5] provider", {"provider": "gemini"})
+            except Exception as gemini_exc:  # noqa: BLE001
+                logger.warning(
+                    "Agent 5 Gemini failed, falling back to Mistral: %s",
+                    gemini_exc,
+                )
+                parsed = None
+
+        if parsed is None:
+            if not self.mistral_api_key:
+                raise RuntimeError("Gemini failed and Mistral unavailable")
+            parsed = self._handle_with_mistral(
+                user_text, profile, output_modality, page_context
+            )
+            provider_used = "mistral"
+            print("[agent5] provider", {"provider": "mistral"})
+
+        result = _normalize_llm_result(parsed, user_text)
+        if isinstance(result, dict):
+            result["_provider"] = provider_used
+        return result
+
+    def _handle_with_gemini(self, user_text: str, profile: dict, output_modality: str,
+                            page_context: Optional[dict] = None) -> dict:
+        """Gemini JSON completion with the same system prompt as Mistral/Anthropic."""
+        import gemini_client
+
+        context_messages = self._build_context_messages(
+            user_text, profile, output_modality, page_context
+        )
+        user_parts = []
+        for msg in context_messages:
+            role = msg.get("role") or "user"
+            content = msg.get("content") or ""
+            user_parts.append(f"[{role}]\n{content}")
+        user_prompt = "\n\n".join(user_parts)
+        return gemini_client.complete_json(
+            SYSTEM_PROMPT,
+            user_prompt,
+            max_tokens=800,
+            agent="agent5",
+        )
 
     def _consecutive_clarifications(self) -> int:
         """How many needs_clarification results in a row just happened,

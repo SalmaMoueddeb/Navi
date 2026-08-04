@@ -1010,7 +1010,10 @@ def plan_next_action(
             if shot:
                 images.append(shot)
             parsed = gemini_client.complete_json(
-                SYSTEM_PROMPT, prompt, images_b64=images or None
+                SYSTEM_PROMPT,
+                prompt,
+                images_b64=images or None,
+                agent="agent8",
             )
             provider = "gemini"
             print("[navi-agent] plan_provider", {"provider": "gemini"})

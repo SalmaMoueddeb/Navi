@@ -58,7 +58,32 @@ AGENT8_MODEL_GEMINI = os.getenv("AGENT8_MODEL_GEMINI") or os.getenv(
     "AGENT8_VISION_MODEL", "gemini-2.0-flash"
 )
 # Empty = use Gemini when GEMINI_API_KEY is set; "0"/"false" forces Mistral.
-AGENT8_USE_GEMINI = os.getenv("AGENT8_USE_GEMINI", "")
+AGENT8_USE_GEMINI = os.getenv("AGENT8_USE_GEMINI", "1")
+# Gemini-first for Agents 5/6 as well (Mistral fallback on 429). Set to 0 to
+# force Mistral for that agent.
+AGENT5_USE_GEMINI = os.getenv("AGENT5_USE_GEMINI", "1")
+AGENT6_USE_GEMINI = os.getenv("AGENT6_USE_GEMINI", "1")
+AGENT5_MODEL_GEMINI = os.getenv("AGENT5_MODEL_GEMINI") or None
+AGENT6_MODEL_GEMINI = os.getenv("AGENT6_MODEL_GEMINI") or None
+# Pace Gemini so free-tier RPM is not burned by the plan loop.
+try:
+    GEMINI_MIN_INTERVAL_S = float(os.getenv("GEMINI_MIN_INTERVAL_S", "3") or "3")
+except (TypeError, ValueError):
+    GEMINI_MIN_INTERVAL_S = 3.0
+try:
+    GEMINI_MAX_CONCURRENCY = max(1, int(os.getenv("GEMINI_MAX_CONCURRENCY", "1") or "1"))
+except (TypeError, ValueError):
+    GEMINI_MAX_CONCURRENCY = 1
+try:
+    GEMINI_COOLDOWN_AFTER_429_S = float(
+        os.getenv("GEMINI_COOLDOWN_AFTER_429_S", "60") or "60"
+    )
+except (TypeError, ValueError):
+    GEMINI_COOLDOWN_AFTER_429_S = 60.0
+try:
+    GEMINI_QUEUE_TIMEOUT_S = max(1, int(os.getenv("GEMINI_QUEUE_TIMEOUT_S", "60") or "60"))
+except (TypeError, ValueError):
+    GEMINI_QUEUE_TIMEOUT_S = 60
 FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY")
 
 # --- Per-agent API keys ---------------------------------------------------

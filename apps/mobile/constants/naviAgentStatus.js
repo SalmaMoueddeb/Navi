@@ -52,7 +52,10 @@ export function toneColor(tone, colors) {
  * having pressed "Reprendre la main", and narrating someone's own deliberate
  * action back at them is noise, not feedback.
  */
-export function transcriptFor(status, { site = '', message = '' } = {}) {
+export function transcriptFor(
+  status,
+  { site = '', message = '', hadProgress = false } = {}
+) {
   const onSite = site ? ` sur ${site}` : '';
   const detail = message ? ` ${message}` : '';
 
@@ -72,7 +75,14 @@ export function transcriptFor(status, { site = '', message = '' } = {}) {
       return `Tout est prêt${onSite}. La dernière étape vous revient.${detail}`;
     case 'stuck':
     case 'budget':
-      // Not "I cannot browse" — the page may already be open; this step stalled.
+      // WebView often already shows the right page; claiming total failure
+      // contradicts what the user sees. Soften when any step succeeded.
+      if (hadProgress) {
+        return (
+          `J'ai avancé${onSite} — la page devrait déjà montrer le résultat. ` +
+          `Je n'ai pas pu aller plus loin tout seul. Que voulez-vous faire ensuite ?`
+        );
+      }
       return (
         `Je n'ai pas pu finir cette étape${onSite}. ` +
         `La page est toujours là — voulez-vous que j'essaie autrement ?`
@@ -83,6 +93,12 @@ export function transcriptFor(status, { site = '', message = '' } = {}) {
       // useful than anything generic that could be written here.
       return message || `Je m'arrête là pour cette étape${onSite}.`;
     case 'error':
+      if (hadProgress) {
+        return (
+          `J'ai avancé${onSite}, mais cette étape a rencontré un problème. ` +
+          `Regardez la page — que voulez-vous faire ensuite ?`
+        );
+      }
       return message || `Cette étape a rencontré un problème${onSite}.`;
     case 'stopped':
     default:

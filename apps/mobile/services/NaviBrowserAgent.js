@@ -74,6 +74,7 @@ import {
   actionKey,
   countsAsProgress,
   trackRepeat,
+  urlsMatch,
   REPEAT_ACTION_LIMIT,
 } from '@/services/calculations/repeatDetection';
 import { agentDebug } from '@/services/calculations/naviAgentDebug';
@@ -343,12 +344,20 @@ export class NaviBrowserAgent {
     return ['done', 'awaiting_user', 'stuck', 'budget', 'blocked'].includes(this._status);
   }
 
+  /** At least one recorded step succeeded — chat must not claim total failure. */
+  get hadProgress() {
+    return (this._history || []).some(
+      (h) => h && h.ok === true && h.type && h.type !== 'user_answer'
+    );
+  }
+
   get state() {
     const eta = remainingStepsHint(this._steps, this.stepBudget);
     return {
       status: this._status,
       message: this._lastMessage,
       steps: this._steps,
+      hadProgress: this.hadProgress,
       stepBudget: this.stepBudget,
       task: this._task,
       paused: this._paused,
@@ -1972,8 +1981,30 @@ export class NaviBrowserAgent {
         }
 
         if (action.type === 'navigate') {
+          const current = this.getCurrentUrl?.() || '';
+          // Already on this host+path: reloading loops Wikipedia / search
+          // result pages forever and always looked like "progress".
+          if (urlsMatch(current, action.url)) {
+            this._debug('navigate_same_url', {
+              url: String(action.url || '').slice(0, 120),
+            });
+            this._recordStep(action, {
+              ok: true,
+              changed: false,
+              detail: 'same_url',
+            });
+            this._steps += 1;
+            this._consecutiveWaits = 0;
+            // Not progress — leave unchangedStreak so fingerprint stall can fire.
+            this._setStatus(
+              'running',
+              action.why || 'Déjà sur cette page — Navi continue autrement…'
+            );
+            continue;
+          }
+
           this.navigate?.(action.url);
-          this._recordStep(action, { ok: true });
+          this._recordStep(action, { ok: true, changed: true });
           this._steps += 1;
           this._consecutiveWaits = 0;
           this._scrollRecoveryCount = 0;
@@ -2231,7 +2262,12 @@ export class NaviBrowserAgent {
       });
     }
 
-    return { status: this._status, message: this._lastMessage, steps: this._steps };
+    return {
+      status: this._status,
+      message: this._lastMessage,
+      steps: this._steps,
+      hadProgress: this.hadProgress,
+    };
   }
 }
 

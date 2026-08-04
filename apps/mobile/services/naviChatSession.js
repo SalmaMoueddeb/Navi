@@ -382,7 +382,14 @@ export function reportAgentOutcome(result, { task = null, pageContext = null } =
   // so the floating sheet and the conversation can never describe the same run
   // differently. Null means this status should say nothing — `stopped` is the
   // user having pressed "Reprendre la main".
-  const text = transcriptFor(result.status, { site, message: result.message });
+  // Prefer the agent's history-based flag — step count alone includes failed
+  // attempts and would soften a true cold failure.
+  const hadProgress = result.hadProgress === true;
+  const text = transcriptFor(result.status, {
+    site,
+    message: result.message,
+    hadProgress,
+  });
   if (!text) return;
 
   const ctx = getNaviContextManager();
