@@ -1,5 +1,4 @@
-'use client';
-import React from "react";
+"use client";
 import { useState, useEffect, useRef } from "react";
 import { motion, useInView, AnimatePresence } from "framer-motion";
 import {
@@ -1032,7 +1031,10 @@ function Footer() {
   );
 }
 
-export default function NaviLanding(){
+/* ═══════════════════════════════════════════
+   APP
+   ═══════════════════════════════════════════ */
+export default function App() {
   return (
     <div
       style={{
@@ -1063,5 +1065,3 @@ export default function NaviLanding(){
     </div>
   );
 }
-
-
