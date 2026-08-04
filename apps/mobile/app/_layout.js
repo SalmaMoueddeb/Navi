@@ -29,6 +29,13 @@ import { Stack, router } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
+import {
+  useFonts,
+  PlusJakartaSans_400Regular,
+  PlusJakartaSans_500Medium,
+  PlusJakartaSans_600SemiBold,
+  PlusJakartaSans_700Bold,
+} from '@expo-google-fonts/plus-jakarta-sans';
 
 // A hung Supabase/network call used to leave a black spinner forever — and wake
 // words never start because the mic only mounts after login.
@@ -393,6 +400,18 @@ function RootNavigator() {
 }
 
 export default function RootLayout() {
+  // The native splash (held open above) stays up until the brand typeface is
+  // ready too — otherwise every screen flashes in the system font first and
+  // visibly re-lays-out a moment later once PlusJakartaSans swaps in.
+  const [fontsLoaded] = useFonts({
+    PlusJakartaSans_400Regular,
+    PlusJakartaSans_500Medium,
+    PlusJakartaSans_600SemiBold,
+    PlusJakartaSans_700Bold,
+  });
+
+  if (!fontsLoaded) return null;
+
   return (
     <NaviAdaptationProvider>
       <RootNavigator />

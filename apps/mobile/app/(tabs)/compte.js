@@ -1,8 +1,11 @@
-import NaviMascot from '@/components/NaviMascot';
+import NaviMascot, { NaviMini } from '@/components/NaviMascot';
 import VoiceSettingsPanel from '@/components/VoiceSettingsPanel';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { supabase } from '@/lib/supabase';
+import { NaviShadows, NaviShadowsDark } from '@/app/naviDesignSystem';
+import { NaviFonts, naviFontFamily } from '@/constants/naviFonts';
 import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
 import { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -25,6 +28,13 @@ import {
  * in each of these lists fits on one row. Pushing a navigation stack to choose
  * between three values costs the user two extra taps and a screen transition to
  * change the thing that makes the app readable for them.
+ *
+ * VISUAL LANGUAGE. This screen borrows the landing page's glassy, gradient,
+ * softly-rounded look (ambient glow, tinted icon badges, glow-shadowed cards).
+ * Interactive fills (selected pills, switches) stay on flat `colors.primary`
+ * rather than the raw ethereal gradient — the gradient's light lavender stop
+ * drops white text below WCAG AA, which is exactly what `naviPalette.js`
+ * exists to prevent. Gradient is only ever used decoratively, never under text.
  */
 
 // Each option carries its own label; nothing here is derived from an enum name,
@@ -58,12 +68,26 @@ const ADAPTATION_OPTIONS = [
   { value: 'off', label: 'Jamais' },
 ];
 
+function RowIcon({ icon, tokens }) {
+  const { colors } = tokens;
+  return (
+    <LinearGradient
+      colors={[colors.glowBlue, colors.glowPurple]}
+      start={{ x: 0, y: 0 }}
+      end={{ x: 1, y: 1 }}
+      style={s.iconBadge}
+    >
+      <Ionicons name={icon} size={17} color={colors.primary} />
+    </LinearGradient>
+  );
+}
+
 function ChoiceRow({ icon, label, hint, options, selected, onSelect, tokens, isLast }) {
   const { colors, minTouchTarget, font } = tokens;
   return (
     <View style={[s.row, !isLast && { borderBottomWidth: 1, borderBottomColor: colors.cardBorder }]}>
       <View style={s.rowHeader}>
-        <Ionicons name={icon} size={20} color={colors.primary} />
+        <RowIcon icon={icon} tokens={tokens} />
         <Text style={[s.rowLabel, { color: colors.textPrimary, fontSize: font(15) }]}>{label}</Text>
       </View>
       {!!hint && (
@@ -95,7 +119,7 @@ function ChoiceRow({ icon, label, hint, options, selected, onSelect, tokens, isL
               <Text
                 style={{
                   color: active ? colors.textOnPrimary : colors.textSecondary,
-                  fontWeight: active ? '700' : '500',
+                  fontFamily: naviFontFamily(active ? '700' : '500'),
                   fontSize: font(13),
                 }}
               >
@@ -120,7 +144,7 @@ function ToggleRow({ icon, label, hint, value, onChange, tokens, isLast }) {
       ]}
     >
       <View style={s.rowHeader}>
-        <Ionicons name={icon} size={20} color={colors.primary} />
+        <RowIcon icon={icon} tokens={tokens} />
         <Text style={[s.rowLabel, { color: colors.textPrimary, fontSize: font(15) }]}>{label}</Text>
         <Switch
           value={value}
@@ -136,11 +160,20 @@ function ToggleRow({ icon, label, hint, value, onChange, tokens, isLast }) {
   );
 }
 
+function SectionLabel({ children, tokens }) {
+  const { colors, font } = tokens;
+  return (
+    <Text style={[s.sectionTitle, { color: colors.primary, fontSize: font(12) }]}>{children}</Text>
+  );
+}
+
 export default function CompteScreen() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
   const { tokens, preferences, setPreference } = useNaviTheme();
-  const { colors, minTouchTarget, font } = tokens;
+  const { colors, minTouchTarget, font, scheme } = tokens;
+  const cardShadow = scheme === 'dark' ? NaviShadowsDark.cardGlass : NaviShadows.cardGlass;
+  const orbShadow = scheme === 'dark' ? NaviShadowsDark.etherealOrb : NaviShadows.etherealOrb;
 
   useEffect(() => {
     async function loadUserData() {
@@ -200,194 +233,227 @@ export default function CompteScreen() {
   );
 
   return (
-    <ScrollView
-      style={[s.container, { backgroundColor: colors.background }]}
-      contentContainerStyle={s.content}
-    >
-      <View style={[s.profileCard, { backgroundColor: colors.surface, borderColor: colors.cardBorder }]}>
-        <NaviMascot size={70} mood="happy" bounce={!tokens.reduceMotion} style={{}} />
-        {loading ? (
-          <View style={[s.profileInfo, { justifyContent: 'center' }]}>
-            <ActivityIndicator color={colors.primary} />
+    <View style={[s.screen, { backgroundColor: colors.background }]}>
+      {/* Ambient glow — decorative only, never the sole carrier of anything,
+          which is why it sits behind everything and never touches text. */}
+      <View pointerEvents="none" style={[s.deco1, { backgroundColor: colors.glowPurple }]} />
+      <View pointerEvents="none" style={[s.deco2, { backgroundColor: colors.glowBlue }]} />
+      <View pointerEvents="none" style={[s.deco3, { backgroundColor: colors.glowPink }]} />
+
+      <ScrollView style={s.container} contentContainerStyle={s.content}>
+        <View
+          style={[
+            s.profileCard,
+            { backgroundColor: colors.surface, borderColor: colors.cardBorder },
+            cardShadow,
+          ]}
+        >
+          <LinearGradient
+            colors={tokens.gradients.ethereal}
+            start={{ x: 0, y: 0 }}
+            end={{ x: 1, y: 0 }}
+            style={s.profileAccent}
+          />
+          <View style={s.profileBody}>
+            <View style={[s.avatarWrap, orbShadow]}>
+              <NaviMascot size={64} mood="happy" bounce={!tokens.reduceMotion} style={{}} />
+            </View>
+            {loading ? (
+              <View style={[s.profileInfo, { justifyContent: 'center' }]}>
+                <ActivityIndicator color={colors.primary} />
+              </View>
+            ) : (
+              <View style={s.profileInfo}>
+                <Text style={[s.profileName, { color: colors.textPrimary, fontSize: font(18) }]}>
+                  {userName}
+                </Text>
+                <Text style={[s.profileEmail, { color: colors.textMuted, fontSize: font(13) }]}>
+                  {userEmail}
+                </Text>
+              </View>
+            )}
           </View>
-        ) : (
-          <View style={s.profileInfo}>
-            <Text style={[s.profileName, { color: colors.textPrimary, fontSize: font(18) }]}>
-              {userName}
-            </Text>
-            <Text style={[s.profileEmail, { color: colors.textMuted, fontSize: font(13) }]}>
-              {userEmail}
-            </Text>
+        </View>
+
+        <View style={s.section}>
+          <SectionLabel tokens={tokens}>Préférences</SectionLabel>
+          <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.cardBorder }, cardShadow]}>
+            <ChoiceRow
+              icon="text-outline"
+              label="Taille du texte"
+              options={TEXT_SIZE_OPTIONS}
+              selected={preferences.textSize}
+              onSelect={(textSize) => setPreference({ textSize })}
+              tokens={tokens}
+            />
+            <ChoiceRow
+              icon="contrast-outline"
+              label="Contraste"
+              options={CONTRAST_OPTIONS}
+              selected={preferences.contrast}
+              onSelect={(contrast) => setPreference({ contrast })}
+              tokens={tokens}
+            />
+            <ChoiceRow
+              icon="moon-outline"
+              label="Mode sombre"
+              options={THEME_OPTIONS}
+              selected={preferences.theme}
+              onSelect={(theme) => setPreference({ theme })}
+              tokens={tokens}
+            />
+            <ChoiceRow
+              icon="language-outline"
+              label="Langue"
+              options={LANGUAGE_OPTIONS}
+              selected={preferences.language}
+              onSelect={(language) => setPreference({ language })}
+              tokens={tokens}
+            />
+            <ToggleRow
+              icon="pause-circle-outline"
+              label="Réduire les animations"
+              hint="Par défaut, Navi suit le réglage de ton téléphone."
+              value={
+                typeof preferences.reduceMotion === 'boolean'
+                  ? preferences.reduceMotion
+                  : tokens.reduceMotion
+              }
+              onChange={(reduceMotion) => setPreference({ reduceMotion })}
+              tokens={tokens}
+              isLast
+            />
           </View>
-        )}
-      </View>
-
-      <View style={s.section}>
-        <Text style={[s.sectionTitle, { color: colors.textSecondary, fontSize: font(13) }]}>
-          Préférences
-        </Text>
-        <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.cardBorder }]}>
-          <ChoiceRow
-            icon="text-outline"
-            label="Taille du texte"
-            options={TEXT_SIZE_OPTIONS}
-            selected={preferences.textSize}
-            onSelect={(textSize) => setPreference({ textSize })}
-            tokens={tokens}
-          />
-          <ChoiceRow
-            icon="contrast-outline"
-            label="Contraste"
-            options={CONTRAST_OPTIONS}
-            selected={preferences.contrast}
-            onSelect={(contrast) => setPreference({ contrast })}
-            tokens={tokens}
-          />
-          <ChoiceRow
-            icon="moon-outline"
-            label="Mode sombre"
-            options={THEME_OPTIONS}
-            selected={preferences.theme}
-            onSelect={(theme) => setPreference({ theme })}
-            tokens={tokens}
-          />
-          <ChoiceRow
-            icon="language-outline"
-            label="Langue"
-            options={LANGUAGE_OPTIONS}
-            selected={preferences.language}
-            onSelect={(language) => setPreference({ language })}
-            tokens={tokens}
-          />
-          <ToggleRow
-            icon="pause-circle-outline"
-            label="Réduire les animations"
-            hint="Par défaut, Navi suit le réglage de ton téléphone."
-            value={
-              typeof preferences.reduceMotion === 'boolean'
-                ? preferences.reduceMotion
-                : tokens.reduceMotion
-            }
-            onChange={(reduceMotion) => setPreference({ reduceMotion })}
-            tokens={tokens}
-            isLast
-          />
         </View>
-      </View>
 
-      <View style={s.section}>
-        <Text style={[s.sectionTitle, { color: colors.textSecondary, fontSize: font(13) }]}>
-          Accessibilité vocale
-        </Text>
-        <VoiceSettingsPanel />
-      </View>
-
-      <View style={s.section}>
-        <Text style={[s.sectionTitle, { color: colors.textSecondary, fontSize: font(13) }]}>
-          Adaptation
-        </Text>
-        <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.cardBorder }]}>
-          <ChoiceRow
-            icon="color-wand-outline"
-            label="Adapter l’affichage"
-            hint="Quand Navi remarque que quelque chose te gêne, il peut ajuster l’affichage."
-            options={ADAPTATION_OPTIONS}
-            selected={preferences.adaptationMode}
-            onSelect={(adaptationMode) => setPreference({ adaptationMode })}
-            tokens={tokens}
-          />
-          <ToggleRow
-            icon="pulse-outline"
-            label="Détection automatique"
-            hint="Navi observe comment tu utilises l’app pour repérer ce qui te gêne. Tout reste sur ton téléphone tant que tu ne synchronises pas. En désactivant, l’historique déjà collecté est supprimé."
-            value={preferences.detectionConsent !== false}
-            onChange={(detectionConsent) => setPreference({ detectionConsent })}
-            tokens={tokens}
-            isLast
-          />
+        <View style={s.section}>
+          <SectionLabel tokens={tokens}>Accessibilité vocale</SectionLabel>
+          <VoiceSettingsPanel />
         </View>
-      </View>
 
-      <View style={s.section}>
-        <Text style={[s.sectionTitle, { color: colors.textSecondary, fontSize: font(13) }]}>
-          Application
-        </Text>
-        <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.cardBorder }]}>
-          {appSection.map((item, i) => (
-            <Pressable
-              key={item.label}
-              onPress={item.onPress}
-              accessibilityRole="button"
-              accessibilityLabel={item.label}
-              style={[
-                s.linkRow,
-                { minHeight: minTouchTarget },
-                i < appSection.length - 1 && {
-                  borderBottomWidth: 1,
-                  borderBottomColor: colors.cardBorder,
-                },
-              ]}
-            >
-              <Ionicons name={item.icon} size={20} color={colors.primary} />
-              <Text style={[s.rowLabel, { color: colors.textPrimary, fontSize: font(15) }]}>
-                {item.label}
-              </Text>
-              <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
-            </Pressable>
-          ))}
+        <View style={s.section}>
+          <SectionLabel tokens={tokens}>Adaptation</SectionLabel>
+          <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.cardBorder }, cardShadow]}>
+            <ChoiceRow
+              icon="color-wand-outline"
+              label="Adapter l’affichage"
+              hint="Quand Navi remarque que quelque chose te gêne, il peut ajuster l’affichage."
+              options={ADAPTATION_OPTIONS}
+              selected={preferences.adaptationMode}
+              onSelect={(adaptationMode) => setPreference({ adaptationMode })}
+              tokens={tokens}
+            />
+            <ToggleRow
+              icon="pulse-outline"
+              label="Détection automatique"
+              hint="Navi observe comment tu utilises l’app pour repérer ce qui te gêne. Tout reste sur ton téléphone tant que tu ne synchronises pas. En désactivant, l’historique déjà collecté est supprimé."
+              value={preferences.detectionConsent !== false}
+              onChange={(detectionConsent) => setPreference({ detectionConsent })}
+              tokens={tokens}
+              isLast
+            />
+          </View>
         </View>
-      </View>
 
-      <Pressable
-        style={[s.logoutBtn, { minHeight: minTouchTarget, borderColor: colors.error }]}
-        accessibilityRole="button"
-        onPress={() =>
-          Alert.alert('Déconnexion', 'Tu veux te déconnecter ?', [
-            { text: 'Annuler', style: 'cancel' },
-            { text: 'Déconnexion', style: 'destructive', onPress: handleSignOut },
-          ])
-        }
-      >
-        <Ionicons name="log-out-outline" size={20} color={colors.error} />
-        <Text style={[s.logoutText, { color: colors.error, fontSize: font(15) }]}>
-          Se déconnecter
-        </Text>
-      </Pressable>
+        <View style={s.section}>
+          <SectionLabel tokens={tokens}>Application</SectionLabel>
+          <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.cardBorder }, cardShadow]}>
+            {appSection.map((item, i) => (
+              <Pressable
+                key={item.label}
+                onPress={item.onPress}
+                accessibilityRole="button"
+                accessibilityLabel={item.label}
+                style={[
+                  s.linkRow,
+                  { minHeight: minTouchTarget },
+                  i < appSection.length - 1 && {
+                    borderBottomWidth: 1,
+                    borderBottomColor: colors.cardBorder,
+                  },
+                ]}
+              >
+                <RowIcon icon={item.icon} tokens={tokens} />
+                <Text style={[s.rowLabel, { color: colors.textPrimary, fontSize: font(15) }]}>
+                  {item.label}
+                </Text>
+                <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
+              </Pressable>
+            ))}
+          </View>
+        </View>
 
-      <Text style={[s.version, { color: colors.textMuted, fontSize: font(12) }]}>
-        Navi Assistant v1.0.0
-      </Text>
-    </ScrollView>
+        <Pressable
+          style={[s.logoutBtn, { minHeight: minTouchTarget, borderColor: colors.error }]}
+          accessibilityRole="button"
+          onPress={() =>
+            Alert.alert('Déconnexion', 'Tu veux te déconnecter ?', [
+              { text: 'Annuler', style: 'cancel' },
+              { text: 'Déconnexion', style: 'destructive', onPress: handleSignOut },
+            ])
+          }
+        >
+          <Ionicons name="log-out-outline" size={20} color={colors.error} />
+          <Text style={[s.logoutText, { color: colors.error, fontSize: font(15) }]}>
+            Se déconnecter
+          </Text>
+        </Pressable>
+
+        <View style={s.versionRow}>
+          <NaviMini size={13} />
+          <Text style={[s.version, { color: colors.textMuted, fontSize: font(12) }]}>
+            Navi Assistant v1.0.0
+          </Text>
+        </View>
+      </ScrollView>
+    </View>
   );
 }
 
 const s = StyleSheet.create({
+  screen: { flex: 1 },
   container: { flex: 1 },
   content: { paddingHorizontal: 20, paddingTop: Platform.OS === 'ios' ? 70 : 50, paddingBottom: 40 },
+
+  // Ambient background glow, sized and placed after the pattern already used
+  // in NaviWelcomeScreen — low-alpha palette tokens, decorative only.
+  deco1: { position: 'absolute', top: -50, right: -60, width: 220, height: 220, borderRadius: 110 },
+  deco2: { position: 'absolute', bottom: -40, left: -70, width: 220, height: 220, borderRadius: 110 },
+  deco3: { position: 'absolute', top: 260, right: -40, width: 120, height: 120, borderRadius: 60 },
+
   profileCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 16,
-    borderRadius: 20,
-    marginBottom: 24,
+    padding: 18,
+    borderRadius: 26,
+    marginBottom: 26,
     borderWidth: 1,
+    overflow: 'hidden',
   },
-  profileInfo: { flex: 1, marginLeft: 14 },
-  profileName: { fontWeight: '600' },
-  profileEmail: { marginTop: 2 },
-  section: { marginBottom: 20 },
+  profileAccent: { height: 4, borderRadius: 4, marginBottom: 16, marginTop: -18, marginHorizontal: -18 },
+  profileBody: { flexDirection: 'row', alignItems: 'center' },
+  avatarWrap: { borderRadius: 36 },
+  profileInfo: { flex: 1, marginLeft: 16 },
+  profileName: { fontFamily: NaviFonts.bold },
+  profileEmail: { marginTop: 2, fontFamily: NaviFonts.regular },
+  section: { marginBottom: 22 },
   sectionTitle: {
-    fontWeight: '600',
-    marginBottom: 8,
+    fontFamily: NaviFonts.bold,
+    marginBottom: 10,
     marginLeft: 4,
     textTransform: 'uppercase',
-    letterSpacing: 0.5,
+    letterSpacing: 1.4,
   },
-  card: { borderRadius: 16, borderWidth: 1, overflow: 'hidden' },
-  row: { paddingVertical: 14, paddingHorizontal: 16, gap: 10 },
+  card: { borderRadius: 22, borderWidth: 1, overflow: 'hidden' },
+  row: { paddingVertical: 15, paddingHorizontal: 16, gap: 10 },
   rowHeader: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  rowLabel: { flex: 1 },
-  rowHint: { lineHeight: 17 },
+  rowLabel: { flex: 1, fontFamily: NaviFonts.regular },
+  rowHint: { lineHeight: 17, fontFamily: NaviFonts.regular },
+  iconBadge: {
+    width: 32,
+    height: 32,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   choices: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   choice: {
     flexDirection: 'row',
@@ -404,11 +470,12 @@ const s = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    paddingVertical: 14,
-    borderRadius: 14,
+    paddingVertical: 15,
+    borderRadius: 18,
     marginTop: 8,
     borderWidth: 1,
   },
-  logoutText: { fontWeight: '600' },
-  version: { textAlign: 'center', marginTop: 20 },
+  logoutText: { fontFamily: NaviFonts.semibold },
+  versionRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: 20 },
+  version: { textAlign: 'center', fontFamily: NaviFonts.regular },
 });
