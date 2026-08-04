@@ -82,6 +82,10 @@ class PageElement(BaseModel):
     sensitive: bool = False
     disabled: bool = False
     inViewport: bool = True
+    inShadow: bool = False
+    inFrame: bool = False
+    # Closed-shadow search widget host (e.g. bl-search) — type via click-then-input.
+    customHost: bool = False
     href: Optional[str] = None
 
     @field_validator("ref", mode="before")
@@ -128,7 +132,16 @@ class PageElement(BaseModel):
         except (TypeError, ValueError):
             return -1
 
-    @field_validator("filled", "sensitive", "disabled", "required", mode="before")
+    @field_validator(
+        "filled",
+        "sensitive",
+        "disabled",
+        "required",
+        "inShadow",
+        "inFrame",
+        "customHost",
+        mode="before",
+    )
     @classmethod
     def _bools_false(cls, value: Any) -> bool:
         return _as_bool(value, False)
@@ -277,6 +290,12 @@ class PlanRequest(BaseModel):
     # it is meant to relieve — the device sends it when the element list is
     # ambiguous or an action repeated. See `NaviBrowserAgent`.
     screenshot: Optional[str] = None
+    # Last chat turns (role + text) — session awareness for the planner.
+    conversation: list[dict[str, Any]] = Field(default_factory=list, max_length=8)
+    # Optional crawl orientation (device or server-filled).
+    crawl_hints: Optional[dict[str, Any]] = None
+    # True when this plan is the first on a freshly opened target_site.
+    force_crawl_hints: bool = False
 
     @field_validator("user_input", mode="before")
     @classmethod
@@ -305,6 +324,21 @@ class PlanRequest(BaseModel):
             return []
         return value[:30]
 
+    @field_validator("conversation", mode="before")
+    @classmethod
+    def _conversation(cls, value: Any) -> list:
+        if not isinstance(value, list):
+            return []
+        clean = []
+        for turn in value[:8]:
+            if not isinstance(turn, dict):
+                continue
+            role = _clip(turn.get("role"), 20, "user")
+            text = _clip(turn.get("text"), 200, "")
+            if text:
+                clean.append({"role": role, "text": text})
+        return clean
+
 
 @router.post("/browser/plan")
 async def plan_step(
@@ -317,6 +351,21 @@ async def plan_step(
             detail=f"Page snapshot exceeds {MAX_ELEMENTS} interactive elements",
         )
 
+    crawl_hints = payload.crawl_hints
+    if crawl_hints is None:
+        try:
+            import crawl_hints as crawl_mod
+
+            crawl_hints = crawl_mod.get_crawl_hints(
+                payload.page.url or "",
+                title=payload.page.title or "",
+                element_count=len(payload.page.elements),
+                force_new_site=bool(payload.force_crawl_hints),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[navi-agent] crawl_hints_skip {type(exc).__name__}: {exc}")
+            crawl_hints = None
+
     try:
         action = browser_planner.plan_next_action(
             task=payload.task.model_dump(),
@@ -326,6 +375,8 @@ async def plan_step(
             user_input=payload.user_input,
             field_bindings=[binding.model_dump() for binding in payload.field_bindings],
             screenshot=payload.screenshot,
+            conversation=payload.conversation,
+            crawl_hints=crawl_hints,
         )
     except browser_planner.PlanRefused as refused:
         # 200, not 4xx. The client asked a reasonable question and got a real

@@ -53,6 +53,13 @@ AGENT8_MODEL = os.getenv("AGENT8_MODEL", "mistral-small-latest")
 # Absent key or absent SDK: the text planner runs exactly as before.
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 AGENT8_VISION_MODEL = os.getenv("AGENT8_VISION_MODEL", "gemini-2.0-flash")
+# Agent 8 text+vision planner model when Gemini is used (defaults to vision model).
+AGENT8_MODEL_GEMINI = os.getenv("AGENT8_MODEL_GEMINI") or os.getenv(
+    "AGENT8_VISION_MODEL", "gemini-2.0-flash"
+)
+# Empty = use Gemini when GEMINI_API_KEY is set; "0"/"false" forces Mistral.
+AGENT8_USE_GEMINI = os.getenv("AGENT8_USE_GEMINI", "")
+FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY")
 
 # --- Per-agent API keys ---------------------------------------------------
 #

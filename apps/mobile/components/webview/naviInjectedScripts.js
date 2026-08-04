@@ -6,7 +6,8 @@
  *
  * Split into four pieces because the two consumers need different subsets:
  *   ZOOM_ENABLER_SCRIPT   — restores pinch-zoom on pages that disable it. Both.
- *   DOM_CLEANER_SCRIPT    — removes cookie/ad/overlay clutter. Both use it.
+ *   DOM_CLEANER_SCRIPT    — removes cookie/ad/overlay clutter. Adaptation only
+ *                           (agent WebView must KEEP consent UI to click it).
  *   DOM_EXTRACTOR_SCRIPT  — posts a simplified DOM tree for the adaptation
  *                           pipeline. Only NaviWebView has a consumer, and the
  *                           payload is large, so the browser does not pay for it.
@@ -375,8 +376,9 @@ true;
 `;
 }
 
-export const BROWSER_INJECTED_SCRIPT = ZOOM_ENABLER_SCRIPT + DOM_CLEANER_SCRIPT + PROFILING_SCRIPT;
+/** Agent BrowserScreen: never strip cookie/banner nodes — the agent must click them. */
+export const BROWSER_INJECTED_SCRIPT = ZOOM_ENABLER_SCRIPT + PROFILING_SCRIPT;
 
-/** What NaviWebView injects: the above plus the DOM tree its pipeline consumes. */
+/** What NaviWebView injects: zoom + cleaner + DOM tree its pipeline consumes. */
 export const ADAPTIVE_INJECTED_SCRIPT =
   ZOOM_ENABLER_SCRIPT + DOM_CLEANER_SCRIPT + DOM_EXTRACTOR_SCRIPT + PROFILING_SCRIPT;

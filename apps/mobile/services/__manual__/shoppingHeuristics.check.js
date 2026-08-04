@@ -102,4 +102,49 @@ check('cheapest follow-up clicks sort control', () => {
   assert.strictEqual(String(action.ref), '3');
 });
 
+check('binding wins over searchbox for shopping type', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '76', tag: 'input', type: 'search', label: 'Recherche', role: 'searchbox' },
+      { ref: '12', tag: 'input', type: 'text', label: 'Spécialité', name: 'specialite' },
+    ],
+    parameters: { query: 'médecin généraliste', produit: 'aspirateur' },
+    bindings: [
+      { key: 'query', value: 'médecin généraliste', ref: '12', label: 'Spécialité' },
+    ],
+    taskDescription: 'buy_product',
+    steps: 0,
+  });
+  assert.ok(action);
+  assert.strictEqual(String(action.ref), '12');
+});
+
+check('directory task with binding defers to planner', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '76', tag: 'input', type: 'search', label: 'Recherche', role: 'searchbox' },
+      { ref: '12', tag: 'input', type: 'text', label: 'Spécialité', name: 'specialite' },
+    ],
+    parameters: { query: 'médecin généraliste' },
+    bindings: [
+      { key: 'query', value: 'médecin généraliste', ref: '12', label: 'Spécialité' },
+    ],
+    taskDescription: 'search_general',
+    steps: 0,
+  });
+  assert.strictEqual(action, null);
+});
+
+check('disabled heuristic returns null', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '9', tag: 'input', type: 'search', label: 'Recherche', role: 'searchbox' },
+    ],
+    parameters: { query: 'aspirateur' },
+    disabled: true,
+    steps: 0,
+  });
+  assert.strictEqual(action, null);
+});
+
 console.log(`\n${checks} checks passed`);

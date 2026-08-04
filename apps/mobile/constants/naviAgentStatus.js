@@ -18,7 +18,9 @@
 export const STATUS_COPY = {
   running: { icon: 'play-circle', tone: 'active', title: 'Navi travaille' },
   paused: { icon: 'pause-circle', tone: 'idle', title: 'En pause' },
-  awaiting_user: { icon: 'hand-left', tone: 'success', title: 'À vous' },
+  // Titles refined in the dock: need-answer vs pre-payment handoff.
+  awaiting_user: { icon: 'hand-left', tone: 'success', title: 'Navi attend votre réponse' },
+  awaiting_handoff: { icon: 'hand-left', tone: 'success', title: 'Tout est prêt — à vous sur la page' },
   done: { icon: 'checkmark-circle', tone: 'success', title: 'Terminé' },
   stuck: { icon: 'alert-circle', tone: 'warn', title: 'Navi n’avance plus' },
   blocked: { icon: 'shield', tone: 'warn', title: 'Navi s’est arrêté' },

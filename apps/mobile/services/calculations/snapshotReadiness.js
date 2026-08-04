@@ -28,9 +28,9 @@
  * here: the rule goes where it can be asserted.
  */
 
-// One attempt. Short, because a page that CAN answer answers immediately; this
-// timeout only ever elapses when the script is not there yet.
-const READY_ATTEMPT_TIMEOUT_MS = 1200;
+// One attempt. Must outlast in-page MutationObserver settle (up to 2500ms) plus
+// the DOM walk; a page that CAN answer still answers as soon as it is stable.
+const READY_ATTEMPT_TIMEOUT_MS = 4500;
 
 // Breath between attempts, so a page loading for several seconds is not asked
 // hundreds of times.

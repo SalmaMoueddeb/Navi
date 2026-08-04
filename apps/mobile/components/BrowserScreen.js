@@ -230,6 +230,9 @@ export default function BrowserScreen() {
     setIsLoading(false);
     setLoadProgress(1);
     setTimeout(() => setLoadProgress(0), 300);
+    // Full navigations create a new window; beforeContentLoaded may have raced
+    // or been skipped. Re-install so the first post-nav snapshot is not silence.
+    webViewRef.current?.injectJavaScript(NAVI_AGENT_SCRIPT);
   }, []);
 
   const onNavigationStateChange = useCallback((navState) => {

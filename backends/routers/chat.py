@@ -175,6 +175,8 @@ PAGE_CONTEXT_KEYS = (
     # Session follow-up hint (last search). Injected by the chat route when the
     # client sends session_context — never trusted as page content.
     "session_context",
+    # Last chat turns (role + text) for follow-up / site-switch awareness.
+    "recent_turns",
 )
 PAGE_CONTEXT_LIST_CAP = 20
 PAGE_CONTEXT_FIELD_KEYS = ("name", "type", "label", "required")
@@ -246,6 +248,17 @@ def _sanitize_page_context(raw: Optional[dict]) -> Optional[dict]:
                     continue
                 fields.append({k: field[k] for k in PAGE_CONTEXT_FIELD_KEYS if k in field})
             clean[key] = fields
+        elif key == "recent_turns":
+            turns = []
+            if isinstance(value, list):
+                for turn in value[:8]:
+                    if not isinstance(turn, dict):
+                        continue
+                    role = str(turn.get("role") or "user")[:20]
+                    text = str(turn.get("text") or "").strip()[:200]
+                    if text:
+                        turns.append({"role": role, "text": text})
+            clean[key] = turns
         elif key == "session_context":
             clean[key] = str(value)[:1500]
         else:

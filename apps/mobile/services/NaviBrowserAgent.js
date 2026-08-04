@@ -50,7 +50,10 @@ import { claimBusy } from '@/lib/naviBusy';
 import { analyzePage } from '@/services/NaviPageAnalysis';
 import { admitTask, admitUserValue, checkAction, isSameSite } from '@/services/calculations/agentGuards';
 import { detectChallenge } from '@/services/calculations/challengeDetection';
-import { findConsentButton } from '@/services/calculations/consentBanner';
+import {
+  findConsentButton,
+  isSparseForConsent,
+} from '@/services/calculations/consentBanner';
 import {
   evaluateActionQuality,
   evaluateActionResult,
@@ -61,7 +64,7 @@ import {
   estimateStepBudgetFromInstruction,
   goalShape,
 } from '@/services/calculations/estimateStepBudget';
-import { bindFields } from '@/services/calculations/fieldBinding';
+import { bindFields, boundRefForValue } from '@/services/calculations/fieldBinding';
 import {
   detectCheapestIntent,
   normalizeShoppingFollowUp,
@@ -75,12 +78,22 @@ import {
 } from '@/services/calculations/repeatDetection';
 import { agentDebug } from '@/services/calculations/naviAgentDebug';
 import {
+  createSessionMetrics,
+  emitSessionMetrics,
+  noteFirstOk,
+  track as telemetryTrack,
+} from '@/services/calculations/agentTelemetry';
+import { recordFailure as learningRecordFailure } from '@/services/calculations/agentLearning';
+import {
   fingerprintShort,
   pageFingerprint,
 } from '@/services/calculations/pageFingerprint';
 import {
   actionStatusMessage,
   planFailureMessage,
+  progressAttemptMessage,
+  remainingStepsHint,
+  stallAskMessage,
   unreadPageMessage,
 } from '@/services/calculations/agentMessages';
 import { capElementsForPlan } from '@/services/calculations/snapshotCap';
@@ -98,7 +111,7 @@ import {
 /** Hard ceiling for a session — `estimateStepBudget` picks a lower value per task. */
 export const STEP_BUDGET = 16;
 export const NO_PROGRESS_LIMIT = 3;
-const SNAPSHOT_TIMEOUT_MS = 5000;
+const SNAPSHOT_TIMEOUT_MS = 6000;
 const ACTION_TIMEOUT_MS = 8000;
 
 // How often to check whether the page navigated out from under an in-flight
@@ -106,6 +119,8 @@ const ACTION_TIMEOUT_MS = 8000;
 // eight-second dead wait into a quarter of a second with a true reason.
 const ACTION_NAV_POLL_MS = 250;
 const SETTLE_MS = 700;
+/** Auto page-down when a ref is missing / not yet rendered (infinite scroll). */
+const MAX_SCROLL_RECOVERIES = 3;
 
 /**
  * How many questions one session may ask before it stops asking.
@@ -272,6 +287,15 @@ export class NaviBrowserAgent {
     this._planTransientRetried = false;
     this._shoppingQueryTyped = false;
     this._shoppingSearchSubmitted = false;
+    this._shoppingHeuristicDisabled = false;
+    this._wrongFieldRedirected = false;
+    this._metrics = createSessionMetrics();
+    this._metricsEmitted = false;
+    this._forceCrawlHints = false;
+    this._conversationTurns = [];
+    this._attempt = null;
+    this._attemptMax = null;
+    this._progressHint = null;
     // Asked at most once per session: a second round of "what goes in this box?"
     // means the first answer did not help, and repeating it will not either.
     this._askedForMissingFields = false;
@@ -283,6 +307,12 @@ export class NaviBrowserAgent {
     this._actionAttempts = new Map();
     // Set by a recovery; read once by the next plan's screenshot decision.
     this._forceVisionNextPlan = false;
+    this._scrollRecoveryCount = 0;
+    // Empty stamp retries (CMP / SPA) — reset on URL change or non-empty snapshot.
+    this._emptyRetryUrl = null;
+    this._emptyRetries = 0;
+    this._emptyVisionPlanned = false;
+    this._emptyAskedUser = false;
     this._currentAction = null;
     this._currentActionType = null;
     // True while `_runLoop` is executing, whether or not it is parked on a
@@ -314,6 +344,7 @@ export class NaviBrowserAgent {
   }
 
   get state() {
+    const eta = remainingStepsHint(this._steps, this.stepBudget);
     return {
       status: this._status,
       message: this._lastMessage,
@@ -332,7 +363,63 @@ export class NaviBrowserAgent {
       currentActionType: this._currentActionType,
       question: this._pendingQuestion,
       canContinue: this.canContinue,
+      attempt: this._attempt,
+      attemptMax: this._attemptMax,
+      progressHint: this._progressHint || eta,
+      metrics: this._metrics
+        ? {
+            timeToFirstOkActionMs: this._metrics.timeToFirstOkActionMs,
+            heuristicAttempts: this._metrics.heuristicAttempts,
+            heuristicSuccesses: this._metrics.heuristicSuccesses,
+            heuristicWrongField: this._metrics.heuristicWrongField,
+            loopAutoResolved: this._metrics.loopAutoResolved,
+            loopManualResolved: this._metrics.loopManualResolved,
+            userRetries: this._metrics.userRetries,
+            userStops: this._metrics.userStops,
+            sessionSuccess: this._metrics.sessionSuccess,
+          }
+        : null,
     };
+  }
+
+  _setProgress(attempt, attemptMax, hint) {
+    this._attempt = attempt;
+    this._attemptMax = attemptMax;
+    this._progressHint = hint || null;
+  }
+
+  _clearProgress() {
+    this._attempt = null;
+    this._attemptMax = null;
+    this._progressHint = null;
+  }
+
+  _telemetry(event, fields = {}) {
+    telemetryTrack(event, {
+      sid: this._sessionId,
+      site: this._task?.targetSite || null,
+      task_type: this._task?.taskDescription || null,
+      at_step: this._steps,
+      ...fields,
+    });
+  }
+
+  _disableShoppingHeuristic(reason) {
+    if (this._shoppingHeuristicDisabled) return;
+    this._shoppingHeuristicDisabled = true;
+    this._telemetry('heuristic_disabled', { reason: String(reason || 'unknown') });
+  }
+
+  _finishSessionMetrics(sessionSuccess) {
+    if (!this._metrics || this._metricsEmitted) return;
+    // Only terminal outcomes — not mid-loop awaiting_user questions.
+    this._metricsEmitted = true;
+    this._metrics.sessionSuccess = !!sessionSuccess;
+    emitSessionMetrics(this._metrics, {
+      sid: this._sessionId,
+      site: this._task?.targetSite || null,
+      task_type: this._task?.taskDescription || null,
+    });
   }
 
   /**
@@ -445,6 +532,17 @@ export class NaviBrowserAgent {
         site: this._task?.targetSite || null,
         task: this._task?.taskDescription || null,
       });
+      // Terminal statuses only (awaiting_user with a resolver is a mid-loop ask).
+      if (
+        ['done', 'stuck', 'error', 'blocked', 'budget', 'refused', 'stopped'].includes(
+          status
+        )
+      ) {
+        this._finishSessionMetrics(status === 'done');
+      } else if (status === 'awaiting_user' && !this._userInputResolver) {
+        // Pre-payment handoff — success, no question pending.
+        this._finishSessionMetrics(true);
+      }
     }
     this.onStateChange?.(this.state);
   }
@@ -617,9 +715,17 @@ export class NaviBrowserAgent {
         this._analysisUrl = snapshot.url || this.getCurrentUrl?.() || null;
         return result.analysis;
       }
+      this._debug('analysis_empty', {
+        ok: !!result?.ok,
+        reason: result?.reason || null,
+        status: result?.status ?? null,
+      });
       return null;
-    } catch {
+    } catch (error) {
       // Analysis is an enhancement. Losing it must never end the session.
+      this._debug('analysis_fetch_failed', {
+        error: String(error?.message || error).slice(0, 120),
+      });
       return null;
     }
   }
@@ -675,6 +781,32 @@ export class NaviBrowserAgent {
     if (raced?.value != null && this._analysis == null) {
       this._analysis = raced.value;
     }
+    if (this._analysis == null) {
+      this._debug('analysis_settle_miss', {
+        waitedMs: ANALYSIS_WAIT_MS,
+        hadPromise: true,
+      });
+    }
+  }
+
+  /**
+   * Page-down when a target is not in the DOM yet (infinite scroll / long lists).
+   * Returns true if a scroll was performed (caller should re-loop).
+   */
+  async _tryScrollRecovery(reason) {
+    if ((this._scrollRecoveryCount || 0) >= MAX_SCROLL_RECOVERIES) return false;
+    this._scrollRecoveryCount = (this._scrollRecoveryCount || 0) + 1;
+    this._debug('scroll_recovery', {
+      reason: String(reason || '').slice(0, 80),
+      count: this._scrollRecoveryCount,
+    });
+    this._setStatus('running', 'Navi fait défiler la page pour trouver l’élément…');
+    await this._performAction({
+      type: 'scroll',
+      why: 'Contenu pas encore rendu — défilement',
+    });
+    await sleep(SETTLE_MS);
+    return true;
   }
 
   /**
@@ -760,6 +892,8 @@ export class NaviBrowserAgent {
     // from a user who has just pressed "reprendre la main".
     this._resolveUserInput(null);
     this.inject?.(clearHighlightJs());
+    if (this._metrics) this._metrics.userStops += 1;
+    this._telemetry('user_manual_intervention', { reason: 'stop' });
     this._setStatus('stopped', message);
     this._releaseBusy?.();
     this._releaseBusy = null;
@@ -984,6 +1118,12 @@ export class NaviBrowserAgent {
   async _resume(instruction) {
     this._paused = false;
     this._pendingQuestion = null;
+    try {
+      const { getRecentTurns } = require('@/services/naviChatSession');
+      this._conversationTurns = getRecentTurns(6);
+    } catch {
+      /* keep previous */
+    }
     // A fresh allowance per user turn. Carrying the old count over would mean
     // the second instruction in a conversation gets whatever the first left,
     // and the fifth gets none — the budget exists to bound one goal, not a
@@ -1051,6 +1191,19 @@ export class NaviBrowserAgent {
     this._pendingUserInput = null;
     this._shoppingQueryTyped = false;
     this._shoppingSearchSubmitted = false;
+    this._shoppingHeuristicDisabled = false;
+    this._wrongFieldRedirected = false;
+    this._metrics = createSessionMetrics();
+    this._metricsEmitted = false;
+    this._forceCrawlHints = true;
+    this._conversationTurns = [];
+    try {
+      const { getRecentTurns } = require('@/services/naviChatSession');
+      this._conversationTurns = getRecentTurns(6);
+    } catch {
+      this._conversationTurns = [];
+    }
+    this._clearProgress();
     this._pendingQuestion = null;
     this._stuckOfferedRetry = false;
     this._planTransientRetried = false;
@@ -1058,6 +1211,7 @@ export class NaviBrowserAgent {
     // Asked at most once per session: a second round of "what goes in this box?"
     // means the first answer did not help, and repeating it will not either.
     this._askedForMissingFields = false;
+    this._scrollRecoveryCount = 0;
     // Which page's consent banner has already been dealt with. Per URL, so a
     // second site in the same session gets its own single attempt.
     this._consentTriedFor = null;
@@ -1066,6 +1220,10 @@ export class NaviBrowserAgent {
     this._actionAttempts = new Map();
     // Set by a recovery; read once by the next plan's screenshot decision.
     this._forceVisionNextPlan = false;
+    this._emptyRetryUrl = null;
+    this._emptyRetries = 0;
+    this._emptyVisionPlanned = false;
+    this._emptyAskedUser = false;
     this._releaseBusy = claimBusy('browser-agent');
 
     // « va sur X » with no parameters: open the site and stop. Continuing into
@@ -1198,6 +1356,14 @@ export class NaviBrowserAgent {
           break;
         }
 
+        // Wait for a real document — about:blank burns consent/empty retries.
+        const pageUrl = String(snapshot.url || '').trim();
+        if (!pageUrl || /^about:blank$/i.test(pageUrl)) {
+          this._setStatus('running', 'Navi attend que la page s’ouvre…');
+          await sleep(SETTLE_MS);
+          continue;
+        }
+
         // A WALL, BEFORE ANY PLANNING. Checked here rather than after a plan
         // because there is nothing to plan: the agent cannot pass a captcha, and
         // asking the server for an action first would spend a round trip to be
@@ -1217,7 +1383,15 @@ export class NaviBrowserAgent {
         //
         // Once per page. If the banner is still there after a click it is not
         // one this rule understands, and the planner gets its turn.
-        const consentKey = `${snapshot.url || ''}`;
+        const consentKey = pageUrl;
+        const elementCount = (snapshot.elements || []).length;
+        if (elementCount > 0 && consentKey !== this._emptyRetryUrl) {
+          // Non-empty on a new URL — clear empty-page retry state.
+          this._emptyRetryUrl = consentKey;
+          this._emptyRetries = 0;
+          this._emptyVisionPlanned = false;
+          this._emptyAskedUser = false;
+        }
         if (this._consentTriedFor !== consentKey) {
           const consent = findConsentButton(snapshot.elements || []);
           if (consent) {
@@ -1233,7 +1407,58 @@ export class NaviBrowserAgent {
             // Re-snapshot: the page underneath is a different page now.
             continue;
           }
-          this._consentTriedFor = consentKey;
+          // Empty/sparse: CMP often lives in an iframe never stamped as INTERACTIVE.
+          if (isSparseForConsent(snapshot.elements || [])) {
+            this._consentTriedFor = consentKey;
+            this._debug('consent_phrase_scan', { elements: elementCount });
+            this._setStatus('running', 'Navi accepte les cookies pour vous…');
+            const consentResult = await this._performAction({ type: 'acceptConsent' });
+            this._recordStep({ type: 'acceptConsent' }, consentResult);
+            await sleep(SETTLE_MS * 2);
+            if (consentResult?.ok) continue;
+          } else {
+            this._consentTriedFor = consentKey;
+          }
+        }
+
+        // Empty stamp is NOT "script silence" — do not plan blind. Retries give
+        // SPA/CMP time; then force vision once before /browser/plan.
+        if (elementCount === 0 && !snapshot.challenge) {
+          if (consentKey !== this._emptyRetryUrl) {
+            this._emptyRetryUrl = consentKey;
+            this._emptyRetries = 0;
+            this._emptyVisionPlanned = false;
+            this._emptyAskedUser = false;
+          }
+          if (this._emptyRetries < 4) {
+            this._emptyRetries += 1;
+            this._debug('empty_snapshot_retry', {
+              attempt: this._emptyRetries,
+              url: String(consentKey).slice(0, 120),
+            });
+            this._setProgress(
+              this._emptyRetries,
+              4,
+              'Navi attend que la page affiche ses boutons…'
+            );
+            this._setStatus(
+              'running',
+              progressAttemptMessage(
+                this._emptyRetries,
+                4,
+                'Navi attend que la page affiche ses boutons…'
+              )
+            );
+            await sleep(SETTLE_MS * 2);
+            continue;
+          }
+          if (!this._emptyVisionPlanned) {
+            this._emptyVisionPlanned = true;
+            this._forceVisionNextPlan = true;
+            this._debug('empty_snapshot_force_vision', {
+              retries: this._emptyRetries,
+            });
+          }
         }
 
         const wall = detectChallenge(snapshot);
@@ -1307,8 +1532,9 @@ export class NaviBrowserAgent {
             // Offer one retry instead of a dead-end handoff when budget remains.
             if (!this._stuckOfferedRetry && this._steps < this.stepBudget - 1) {
               this._stuckOfferedRetry = true;
+              this._telemetry('user_manual_intervention', { reason: 'stuck' });
               const answer = await this._askUser(
-                'La recherche ne progresse pas. Voulez-vous que je réessaie, ou préférez-vous continuer à la main ?'
+                stallAskMessage({ reason: 'stuck' })
               );
               if (answer == null) break;
               const low = String(answer).toLowerCase();
@@ -1318,9 +1544,13 @@ export class NaviBrowserAgent {
               if (!wantsRetry) {
                 this._setStatus(
                   'stuck',
-                  'Navi n’avance plus. La page est à vous — vous pouvez continuer à la main.'
+                  'Navi n’avance plus. La page est à vous — Continuer moi-même ou dites réessayer.'
                 );
                 break;
+              }
+              if (this._metrics) {
+                this._metrics.loopManualResolved += 1;
+                this._metrics.userRetries += 1;
               }
               unchangedStreak = 0;
               lastFingerprint = '';
@@ -1355,9 +1585,13 @@ export class NaviBrowserAgent {
           steps: this._steps,
           queryTyped: !!this._shoppingQueryTyped,
           searchSubmitted: !!this._shoppingSearchSubmitted,
+          bindings: binding.bound || [],
+          taskDescription: this._task?.taskDescription || null,
+          disabled: !!this._shoppingHeuristicDisabled,
         });
         let plan;
         if (heuristic) {
+          if (this._metrics) this._metrics.heuristicAttempts += 1;
           this._debug('shopping_heuristic', {
             type: heuristic.type,
             ref: heuristic.ref || null,
@@ -1393,11 +1627,14 @@ export class NaviBrowserAgent {
                 })),
                 user_input: this._pendingUserInput,
                 screenshot: await this._screenshotIfAmbiguous(snapshot, repeatStreak),
+                conversation: this._conversationTurns || [],
+                force_crawl_hints: !!this._forceCrawlHints,
               },
               maxRetries: 1,
               timeoutMs: naviConfig.planTimeoutMs || 45000,
             });
             this._pendingUserInput = null;
+            this._forceCrawlHints = false;
           } catch (error) {
             const isTimeout =
               error?.message?.includes('Timeout') || error?.message === 'Timeout';
@@ -1438,7 +1675,7 @@ export class NaviBrowserAgent {
           break;
         }
 
-        const action = plan?.action;
+        let action = plan?.action;
         if (!action) {
           this._setStatus('error', 'Navi n’a reçu aucune action à faire.');
           break;
@@ -1550,10 +1787,22 @@ export class NaviBrowserAgent {
           // Recorded so the planner is TOLD it is repeating. Without this a
           // resumed run reads a history of successes and proposes it again.
           this._recordStep(action, { ok: false }, { blocked: 'repeated_action' });
+          this._telemetry('loop_detected', {
+            action: actionKey(action),
+            repeat_count: repeatStreak,
+          });
+          this._telemetry('user_manual_intervention', { reason: 'repeat_stall' });
+          const fieldLabel =
+            (binding.bound || []).find((b) => b.key === 'query' || b.key === 'produit')
+              ?.label || null;
           const answer = await this._askUser(
-            'Je répète la même action sans que la page avance. Voulez-vous que j’essaie autrement, ou préférez-vous continuer à la main ?'
+            stallAskMessage({ reason: 'repeat', fieldLabel })
           );
           if (answer == null) break;
+          if (this._metrics) {
+            this._metrics.loopManualResolved += 1;
+            this._metrics.userRetries += 1;
+          }
           repeatStreak = 0;
           lastActionKey = '';
           unchangedStreak = 0;
@@ -1587,6 +1836,84 @@ export class NaviBrowserAgent {
           // the repeat detector escalate.
           if (guard.reason === 'wrong_field' || guard.reason === 'empty_value') {
             this._recordStep(action, { ok: false }, { blocked: guard.reason });
+
+            if (guard.reason === 'wrong_field') {
+              const text =
+                action.type === 'type'
+                  ? action.text
+                  : action.type === 'select' || action.type === 'openAndPick'
+                    ? action.value
+                    : null;
+              const boundRef = boundRefForValue(binding.bound || [], text);
+              const fromHeuristic = action.source === 'shopping_heuristic';
+
+              if (fromHeuristic) {
+                this._telemetry('heuristic_wrong_field', {
+                  field_ref: action.ref || null,
+                  bound_ref: boundRef,
+                });
+                if (this._metrics) this._metrics.heuristicWrongField += 1;
+                learningRecordFailure(this._task?.targetSite, this._task?.taskDescription, {
+                  field_ref: action.ref,
+                  bound_ref: boundRef,
+                });
+              }
+
+              // One redirect to the bound field — then disable heuristic.
+              if (
+                fromHeuristic &&
+                boundRef &&
+                String(boundRef) !== String(action.ref) &&
+                !this._wrongFieldRedirected
+              ) {
+                this._wrongFieldRedirected = true;
+                this._disableShoppingHeuristic('wrong_field');
+                action = { ...action, ref: String(boundRef) };
+                this._setProgress(1, 2, 'Navi corrige le champ…');
+                this._setStatus(
+                  'running',
+                  progressAttemptMessage(1, 2, 'Navi corrige le champ…')
+                );
+                if (action.ref) this.inject?.(highlightJs(action.ref, this.highlightColor));
+                // Re-check guard with the corrected ref.
+                const again = checkAction(action, {
+                  elements: snapshot.elements || [],
+                  task: this._task,
+                  bindings: binding.bound,
+                });
+                if (again.verdict === 'allow') {
+                  if (this._metrics) this._metrics.loopAutoResolved += 1;
+                  // Fall through: skip the block continue by jumping to perform.
+                  // Re-assign guard path — use a labeled continue pattern via
+                  // performing inline then continue loop.
+                  this._currentActionType = action.type || null;
+                  this._currentAction = narrateAction(action, snapshot.elements || []);
+                  const result = await this._performAction(action);
+                  this._recordStep(action, result);
+                  this._steps += 1;
+                  if (result?.ok) {
+                    noteFirstOk(this._metrics);
+                    if (action.source === 'shopping_heuristic' && this._metrics) {
+                      this._metrics.heuristicSuccesses += 1;
+                    }
+                  }
+                  unchangedStreak = 0;
+                  this._clearProgress();
+                  continue;
+                }
+                this._telemetry('heuristic_disabled', { reason: 'redirect_failed' });
+              } else if (fromHeuristic) {
+                this._disableShoppingHeuristic('wrong_field');
+                if (this._metrics) this._metrics.loopAutoResolved += 1;
+              }
+
+              this._setStatus(
+                'running',
+                'Navi choisit le bon champ…'
+              );
+              continue;
+            }
+
             this._setStatus('running', guard.message);
             continue;
           }
@@ -1649,6 +1976,7 @@ export class NaviBrowserAgent {
           this._recordStep(action, { ok: true });
           this._steps += 1;
           this._consecutiveWaits = 0;
+          this._scrollRecoveryCount = 0;
           // Navigation is progress even before the next snapshot proves it.
           unchangedStreak = 0;
           this._setStatus('running', action.why || `Navigation vers ${action.url}`);
@@ -1661,6 +1989,37 @@ export class NaviBrowserAgent {
         }
 
         if (action.type === 'wait') {
+          const detail = String(action.detail || action.why || '');
+          const unknownRef = /ref inconnu|ref_not_found|inconnu/i.test(detail);
+          if (unknownRef && (await this._tryScrollRecovery('wait_unknown_ref'))) {
+            this._recordStep(action, { ok: true, changed: false });
+            this._setStatus(
+              'running',
+              actionStatusMessage(action.why || 'Navi cherche plus bas sur la page…')
+            );
+            unchangedStreak = 0;
+            continue;
+          }
+          // After empty retries + forced vision, a wait means the page is still
+          // unreadable — ask clearly about cookies/retry, not "script silence".
+          if (
+            elementCount === 0 &&
+            this._emptyVisionPlanned &&
+            !this._emptyAskedUser
+          ) {
+            this._emptyAskedUser = true;
+            this._recordStep(action, { ok: true, changed: false });
+            this._telemetry('user_manual_intervention', { reason: 'empty_page_ask' });
+            const answer = await this._askUser(
+              stallAskMessage({ reason: 'empty_page' })
+            );
+            if (answer == null) break;
+            if (this._metrics) this._metrics.userRetries += 1;
+            this._emptyRetries = 0;
+            this._emptyVisionPlanned = false;
+            unchangedStreak = 0;
+            continue;
+          }
           this._consecutiveWaits += 1;
           if (this._consecutiveWaits >= MAX_CONSECUTIVE_WAITS) {
             this._consecutiveWaits = 0;
@@ -1720,6 +2079,25 @@ export class NaviBrowserAgent {
         const result = await this._performAction(action);
         this._recordStep(action, result);
         this._steps += 1;
+        this._clearProgress();
+
+        if (result?.ok) {
+          noteFirstOk(this._metrics);
+          if (action.source === 'shopping_heuristic' && this._metrics) {
+            this._metrics.heuristicSuccesses += 1;
+          }
+          if (
+            this._shoppingHeuristicDisabled &&
+            this._metrics &&
+            !this._metrics.plannerTakeoverLogged &&
+            action.source !== 'shopping_heuristic'
+          ) {
+            this._metrics.plannerTakeoverLogged = true;
+            this._telemetry('planner_takeover_success', {
+              after_heuristic_fail: true,
+            });
+          }
+        }
 
         this._debug('act', {
           steps: this._steps,
@@ -1786,7 +2164,18 @@ export class NaviBrowserAgent {
           }
 
           // 'stale_ref' and null both mean the same thing here: go round again.
-          // The top of the loop re-snapshots, which is the whole remedy.
+          // Prefer a scroll recovery when the element was not found at all —
+          // infinite-scroll lists often need one page-down before the next plan.
+          if (
+            recovery?.strategy === 'stale_ref' &&
+            result?.error === 'ref_not_found' &&
+            (await this._tryScrollRecovery('recovery_stale_ref'))
+          ) {
+            unchangedStreak = 0;
+            continue;
+          }
+          // stale_ref / null: top of the loop re-snapshots.
+          continue;
         }
 
         // "PROGRESS" USED TO MEAN "THE CALL RETURNED OK", WHICH A NO-OP SATISFIES.
@@ -1805,10 +2194,11 @@ export class NaviBrowserAgent {
         if (countsAsProgress(result, repeatStreak)) {
           this._asksUsed = 0;
           unchangedStreak = 0;
+          this._scrollRecoveryCount = 0;
         }
 
         if (!result?.ok && result?.error === 'ref_not_found') {
-          // Page moved under us; loop will re-snapshot.
+          await this._tryScrollRecovery('act_ref_not_found');
           await sleep(SETTLE_MS);
           continue;
         }

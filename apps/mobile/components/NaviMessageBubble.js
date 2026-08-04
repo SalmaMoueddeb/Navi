@@ -59,6 +59,8 @@ export default function NaviMessageBubble({
   agentLive = false,
   /** Callback when result summary actions are clicked */
   onResultAction,
+  /** Callback to send message text back to input */
+  onMessageSelect,
 }) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
@@ -114,7 +116,29 @@ export default function NaviMessageBubble({
   return (
     <View style={[s.msgRow, isNavi ? s.naviRow : s.userRow]}>
       {isNavi && !compact && <NaviMini size={30} style={s.miniWrap} />}
-      <View style={[s.bubble, isNavi ? s.naviBubble : s.userBubble]}>
+      <TouchableOpacity 
+        style={[s.bubble, isNavi ? s.naviBubble : s.userBubble]}
+        activeOpacity={0.9}
+        onLongPress={async () => {
+          if (message.text) {
+            try {
+              const clip = require('expo-clipboard');
+              if (clip?.setStringAsync) await clip.setStringAsync(message.text);
+            } catch {
+              try {
+                const { Clipboard } = require('react-native');
+                if (Clipboard?.setString) Clipboard.setString(message.text);
+              } catch {}
+            }
+          }
+        }}
+        onPress={() => {
+          if (!isNavi && onMessageSelect && message.text) {
+            onMessageSelect(message.text);
+          }
+        }}
+        delayLongPress={400}
+      >
         {isNavi && !compact && <Text style={s.naviLabel}>Navi</Text>}
 
         {message.image && (
@@ -285,7 +309,7 @@ export default function NaviMessageBubble({
             />
           </View>
         )}
-      </View>
+      </TouchableOpacity>
     </View>
   );
 }

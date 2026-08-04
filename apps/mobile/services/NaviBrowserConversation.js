@@ -39,6 +39,7 @@
 
 import { admitTask } from '@/services/calculations/agentGuards';
 import { routeUserTurn } from '@/services/calculations/conversationRouting';
+import { detectSiteSwitchIntent } from '@/services/calculations/siteSwitchIntent';
 import {
   applyProductFilters,
   parseFilterCommand,
@@ -46,6 +47,7 @@ import {
 import { getNaviContextManager } from '@/services/NaviContextManager';
 import {
   appendMessage,
+  getRecentTurns,
   rewriteStaleNavDenial,
   sendChatMessage,
   setInteractionMode,
@@ -163,8 +165,23 @@ export async function submitUserTurn(
   }
 
   try {
-    if (routeFor({ hasImage: !!image }) === 'agent') {
-      const agent = host.getAgent();
+    const agent = host?.getAgent?.() || null;
+    const currentSite = agent?.state?.task?.targetSite || agent?._task?.targetSite || null;
+    const currentUrl = host?.getCurrentUrl?.() || null;
+    const siteSwitch = !image
+      ? detectSiteSwitchIntent(trimmed, { currentSite, currentUrl })
+      : { switch: false };
+
+    // Cross-site: stop the current agent and re-classify via Agent 5 (new target).
+    if (siteSwitch.switch && agent) {
+      try {
+        agent.stop(`Changement de site — j’ouvre ${siteSwitch.targetHost || 'la nouvelle adresse'}…`);
+      } catch {
+        /* ignore */
+      }
+      setInteractionMode(interactionMode);
+      // Fall through to chat / Agent 5 below (do not continueWithUserInput).
+    } else if (agent && routeFor({ hasImage: !!image }) === 'agent') {
       const outcome = agent.continueWithUserInput(trimmed);
 
       // The agent path never touches `sendChatMessage`, which is where the mode is
@@ -192,8 +209,8 @@ export async function submitUserTurn(
     const contextManager = getNaviContextManager();
 
     // Local refine: "filtre selon le prix" / "moins cher" against session results
-    // — do not re-run Agent 5 and navigate home again.
-    if (!image && contextManager.hasRecentResults()) {
+    // — do not re-run Agent 5 and navigate home again (unless switching sites).
+    if (!image && !siteSwitch.switch && contextManager.hasRecentResults()) {
       const command = parseFilterCommand(trimmed);
       if (command) {
         setInteractionMode(interactionMode);
@@ -224,10 +241,15 @@ export async function submitUserTurn(
       ? contextManager.getContextPayload()
       : null;
 
+    const pageContext = {
+      ...(host?.getPageContext?.() || {}),
+      recent_turns: getRecentTurns(6),
+    };
+
     const response = await sendChatMessage(trimmed, {
       image,
       imageUri,
-      pageContext: host?.getPageContext?.() || null,
+      pageContext,
       sessionContext,
       interactionMode,
       speak: shouldSpeak,

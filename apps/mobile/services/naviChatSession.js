@@ -33,10 +33,28 @@ import { agentDebug } from '@/services/calculations/naviAgentDebug';
 import { frenchTaskLabel } from '@/services/calculations/taskLabels';
 import { getNaviContextManager } from '@/services/NaviContextManager';
 import { productsFromResultSample } from '@/services/calculations/productFilters';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+const STORAGE_KEY = '@navi_chat_messages';
 
 let service = null;
 let messages = [];
 let inFlight = false;
+
+// Load persisted messages asynchronously
+AsyncStorage.getItem(STORAGE_KEY).then((data) => {
+  if (data) {
+    try {
+      const parsed = JSON.parse(data);
+      if (Array.isArray(parsed) && messages.length === 0) {
+        messages = parsed;
+        notify();
+      }
+    } catch (e) {
+      console.warn('Failed to load chat history', e);
+    }
+  }
+});
 
 /** Matches chat replies that falsely claim Navi cannot browse. */
 const NAV_DENIAL_RE =
@@ -159,6 +177,21 @@ export function getMessages() {
   return messages;
 }
 
+/**
+ * Last N transcript turns for Agent 5 / Agent 8 session awareness.
+ * Role + clipped text only — no images, no webTask blobs.
+ */
+export function getRecentTurns(limit = 6) {
+  const max = Math.max(1, Math.min(12, Number(limit) || 6));
+  return messages
+    .filter((m) => m && (m.role === 'user' || m.role === 'navi') && m.text)
+    .slice(-max)
+    .map((m) => ({
+      role: m.role === 'navi' ? 'navi' : 'user',
+      text: String(m.text).replace(/\s+/g, ' ').trim().slice(0, 200),
+    }));
+}
+
 /** True while a reply is streaming. Both surfaces must respect it. */
 export function isSending() {
   return inFlight;
@@ -172,6 +205,8 @@ export function subscribeMessages(listener) {
 function setMessages(next) {
   messages = next;
   notify();
+  // Persist asynchronously without blocking
+  AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => {});
 }
 
 /** Append a message and return its index, so the caller can update it later. */
@@ -403,4 +438,5 @@ export function resetChatSession() {
   service?.reset();
   inFlight = false;
   setMessages([]);
+  AsyncStorage.removeItem(STORAGE_KEY).catch(() => {});
 }

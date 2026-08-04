@@ -250,6 +250,12 @@ def _describe_elements(elements: list[dict]) -> str:
             bits.append("disabled")
         if not element.get("inViewport"):
             bits.append("hors-écran")
+        if element.get("inShadow"):
+            bits.append("shadow")
+        if element.get("inFrame"):
+            bits.append("iframe")
+        if element.get("customHost"):
+            bits.append("customHost:search")
         lines.append("  - " + " ".join(bits))
 
     if len(elements) > MAX_ELEMENTS_IN_PROMPT:
@@ -518,6 +524,8 @@ def _build_prompt(
     analysis: Optional[dict],
     user_input: Optional[str] = None,
     field_bindings: Optional[list[dict]] = None,
+    conversation: Optional[list[dict]] = None,
+    crawl_hints: Optional[dict] = None,
 ) -> str:
     parameters = "\n".join(f"  {key} = {value}" for key, value in admitted["parameters"].items())
 
@@ -548,6 +556,45 @@ def _build_prompt(
             "avais prévu. Si c'est une valeur à saisir, elle figure telle quelle "
             "dans les paramètres autorisés ci-dessus."
         )
+
+    # Recent chat turns — follow the latest goal; do not restart a search already typed.
+    if conversation:
+        lines = []
+        for turn in conversation[-6:]:
+            if not isinstance(turn, dict):
+                continue
+            role = str(turn.get("role") or "?").strip()[:20]
+            text = str(turn.get("text") or "").strip().replace("\n", " ")[:200]
+            if text:
+                lines.append(f"  [{role}] {text}")
+        if lines:
+            sections.append(
+                "CONVERSATION RÉCENTE :\n"
+                + "\n".join(lines)
+                + "\n  Suis le dernier objectif utilisateur. "
+                "Ne relance pas une recherche déjà faite si le champ est filled."
+            )
+
+    if crawl_hints and isinstance(crawl_hints, dict):
+        notes = str(crawl_hints.get("notes") or "").strip()[:400]
+        flows = crawl_hints.get("main_flows") or []
+        guesses = crawl_hints.get("search_selectors_guess") or []
+        hint_bits = []
+        if notes:
+            hint_bits.append(f"  notes: {notes}")
+        if isinstance(flows, list) and flows:
+            hint_bits.append(
+                "  flux: " + "; ".join(str(f)[:80] for f in flows[:5])
+            )
+        if isinstance(guesses, list) and guesses:
+            hint_bits.append(
+                "  indices recherche: " + "; ".join(str(g)[:60] for g in guesses[:5])
+            )
+        if hint_bits:
+            sections.append(
+                "INDICES SITE (crawl, orientation seulement — tu n'agis que via refs) :\n"
+                + "\n".join(hint_bits)
+            )
 
     sections.append(
         f"PAGE ACTUELLE : {page.get('url', '?')}\nTitre : {page.get('title', '?')}"
@@ -831,6 +878,52 @@ def _sanitize(
     return result
 
 
+def _plan_error_from_exc(exc: BaseException, admitted: dict[str, Any]) -> dict[str, Any]:
+    detail = f"{type(exc).__name__}: {exc}"[:200]
+    lower = detail.lower()
+    if "429" in lower or "rate limit" in lower or "rate_limited" in lower:
+        return {
+            "type": "error",
+            "reason": "planner_rate_limited",
+            "retryable": True,
+            "retry_after": 2,
+            "message": (
+                "Le planificateur est trop sollicité pour le moment. "
+                "Navi réessaie dans un instant."
+            ),
+            "why": detail,
+            "task": admitted,
+        }
+    return {
+        "type": "error",
+        "reason": "planner_unavailable",
+        "retryable": True,
+        "message": (
+            "Navi a un souci de connexion avec son planificateur. "
+            "Nouvelle tentative en cours…"
+        ),
+        "why": detail,
+        "task": admitted,
+    }
+
+
+def _call_mistral_planner(prompt: str, screenshot: Optional[str]) -> str:
+    import vision_planner
+    from mistral_client import make_client
+
+    client = make_client(config.get_agent_key("agent8"))
+    response = client.chat.complete(
+        model=config.AGENT8_MODEL,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": vision_planner.build_content(prompt, screenshot)},
+        ],
+        temperature=0.1,
+        max_tokens=400,
+    )
+    return response.choices[0].message.content
+
+
 def plan_next_action(
     task: dict[str, Any],
     page: dict[str, Any],
@@ -839,47 +932,44 @@ def plan_next_action(
     user_input: Optional[str] = None,
     field_bindings: Optional[list[dict]] = None,
     screenshot: Optional[str] = None,
+    conversation: Optional[list[dict]] = None,
+    crawl_hints: Optional[dict] = None,
 ) -> dict[str, Any]:
     """
     One next action for the device to perform, or an `ask`/`done`.
 
-    Raises `PlanRefused` when the task is not admissible. Any other failure —
-    no API key, a model outage, unparseable output — becomes an `ask`, because
-    the user is sitting in front of a half-finished form and needs to be told
-    something they can act on.
+    Prefers Gemini when configured; falls back to Mistral on any Gemini failure.
     """
     admitted = admit_task(task)
     elements = page.get("elements") or []
 
-    if not config.MISTRAL_API_KEY:
-        # Misconfiguration, not a question and not worth retrying — the key will
-        # not appear between two calls.
+    import gemini_client
+    import vision_planner
+
+    can_gemini = gemini_client.gemini_configured()
+    can_mistral = bool(config.MISTRAL_API_KEY or config.get_agent_key("agent8"))
+    if not can_gemini and not can_mistral:
         return {
             "type": "error",
             "reason": "planner_unconfigured",
             "retryable": False,
             "message": "Navi ne peut pas planifier cette étape pour le moment.",
-            "why": "MISTRAL_API_KEY absente",
+            "why": "aucune clé LLM (GEMINI/MISTRAL)",
             "task": admitted,
         }
 
-    import vision_planner
-
     prompt = _build_prompt(
-        admitted, page, history or [], analysis, user_input, field_bindings
+        admitted,
+        page,
+        history or [],
+        analysis,
+        user_input,
+        field_bindings,
+        conversation=conversation,
+        crawl_hints=crawl_hints,
     )
     rendered_history, usable, total = render_history(history)
 
-    # THE LOG THAT WOULD HAVE CAUGHT RC1 ON ITS FIRST RUN.
-    #
-    # Both sides already logged the action the planner PRODUCED, and both agreed,
-    # and both were downstream of the bug. Nothing logged what the planner was
-    # GIVEN — so a history rendering as `None -> échec` was invisible for as long
-    # as it existed. The rule this encodes: when a decision is wrong, log the
-    # thing the decision was made from.
-    #
-    # Lengths and counts only. The rendered history carries refs and character
-    # counts by construction (see `render_history`), never typed text.
     print(
         "[navi-agent] plan_input",
         {
@@ -893,12 +983,13 @@ def plan_next_action(
             "has_analysis": analysis is not None,
             "has_user_input": bool(user_input),
             "bindings": len(field_bindings or []),
+            "has_conversation": bool(conversation),
+            "has_crawl_hints": bool(crawl_hints),
+            "prefer_gemini": can_gemini,
             **vision_planner.describe_for_log(screenshot),
         },
     )
 
-    # A contract violation, not a bad day. Loud, because the symptom downstream is
-    # a model that looks stupid rather than an error anyone would go looking for.
     if total and not usable:
         print(
             "[navi-agent] WARNING plan_input_history_unusable",
@@ -909,90 +1000,60 @@ def plan_next_action(
             },
         )
 
-    try:
-        from mistral_client import make_client
+    parsed: Optional[dict] = None
+    provider = "mistral"
 
-        client = make_client(config.get_agent_key("agent8"))
-        response = client.chat.complete(
-            # Agent 8's own model, not Agent 5's. This call happens once per
-            # step — the most frequent in the system — and it returns one JSON
-            # action from a closed vocabulary.
-            model=config.AGENT8_MODEL,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                # A plain string when there is no screenshot, so the text
-                # path is byte-for-byte what it was. Image + text when there is
-                # one — same model, same call, same parsing downstream.
-                {"role": "user", "content": vision_planner.build_content(prompt, screenshot)},
-            ],
-            # Planning is a decision, not a composition. Variety here only means
-            # a different wrong button on retry.
-            temperature=0.1,
-            max_tokens=400,
-        )
-        raw = response.choices[0].message.content
-    except Exception as exc:  # noqa: BLE001
-        print(f"[browser_planner] planning failed: {type(exc).__name__}: {exc}")
-        # AN OUTAGE IS NOT A QUESTION.
-        #
-        # This used to return `{"type": "ask", "why": "SDKError"}` — so a model
-        # failure arrived at the device as a 200 carrying a valid plan. The
-        # client's transport retry (502/503/504/timeout) could not see it,
-        # because nothing had failed at the transport layer; instead the loop
-        # parked, spent ask budget, and asked the user a question no answer could
-        # resolve. Three times, in the log that prompted this.
-        #
-        # `type: "error"` with `retryable` lets the device do the one useful
-        # thing — retry, then stop and say why. Rate limits get their own reason
-        # so the client backs off instead of asking the user.
-        detail = f"{type(exc).__name__}: {exc}"[:200]
-        lower = detail.lower()
-        if "429" in lower or "rate limit" in lower or "rate_limited" in lower:
+    if can_gemini:
+        try:
+            images = []
+            shot = vision_planner.usable_screenshot(screenshot)
+            if shot:
+                images.append(shot)
+            parsed = gemini_client.complete_json(
+                SYSTEM_PROMPT, prompt, images_b64=images or None
+            )
+            provider = "gemini"
+            print("[navi-agent] plan_provider", {"provider": "gemini"})
+        except Exception as gemini_exc:  # noqa: BLE001
+            print(
+                f"[browser_planner] gemini failed, falling back to mistral: "
+                f"{type(gemini_exc).__name__}: {gemini_exc}"
+            )
+            parsed = None
+
+    if parsed is None:
+        if not can_mistral:
+            return _plan_error_from_exc(
+                RuntimeError("Gemini failed and Mistral unavailable"), admitted
+            )
+        try:
+            raw = _call_mistral_planner(prompt, screenshot)
+            provider = "mistral"
+            print("[navi-agent] plan_provider", {"provider": "mistral"})
+        except Exception as exc:  # noqa: BLE001
+            print(f"[browser_planner] planning failed: {type(exc).__name__}: {exc}")
+            return _plan_error_from_exc(exc, admitted)
+
+        parsed = _extract_json(raw)
+        if parsed is None:
             return {
                 "type": "error",
-                "reason": "planner_rate_limited",
+                "reason": "planner_unreadable",
                 "retryable": True,
-                "retry_after": 2,
-                "message": (
-                    "Le planificateur est trop sollicité pour le moment. "
-                    "Navi réessaie dans un instant."
-                ),
-                "why": detail,
+                "message": "Navi n'a pas compris la réponse de son planificateur. Réessayer ?",
+                "why": "réponse du modèle illisible",
                 "task": admitted,
             }
-        return {
-            "type": "error",
-            "reason": "planner_unavailable",
-            "retryable": True,
-            "message": (
-                "Navi a un souci de connexion avec son planificateur. "
-                "Nouvelle tentative en cours…"
-            ),
-            "why": detail,
-            "task": admitted,
-        }
-
-    parsed = _extract_json(raw)
-    if parsed is None:
-        # Also an infrastructure failure rather than a question: the model
-        # answered, the answer was not JSON. Retrying is worth one attempt —
-        # temperature is 0.1, but "not JSON" is usually a truncation.
-        return {
-            "type": "error",
-            "reason": "planner_unreadable",
-            "retryable": True,
-            "message": "Navi n'a pas compris la réponse de son planificateur. Réessayer ?",
-            "why": "réponse du modèle illisible",
-            "task": admitted,
-        }
 
     action = _sanitize(parsed, admitted, elements, field_bindings)
     action["task"] = admitted
+    action["provider"] = provider
     print(
         "[navi-agent] plan",
         {
             "site": admitted.get("target_site"),
             "task": admitted.get("task_description"),
+            "provider": provider,
             "type": action.get("type"),
             "ref": action.get("ref"),
             "why": (action.get("why") or "")[:120],

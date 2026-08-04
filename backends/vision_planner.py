@@ -46,10 +46,16 @@ def vision_available() -> bool:
     """
     Can the planner see, right now?
 
-    Mistral's small/medium/pixtral models all accept images, and the planner
-    already talks to one of them — so this is really asking whether a key is
-    configured at all.
+    True when Gemini is configured (preferred for screenshots) or Mistral Agent 8
+    has a key (fallback path).
     """
+    try:
+        import gemini_client
+
+        if gemini_client.gemini_configured():
+            return True
+    except Exception:  # noqa: BLE001
+        pass
     return bool(config.get_agent_key("agent8"))
 
 

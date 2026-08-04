@@ -61,6 +61,38 @@ function agentIsLive(agentState) {
   return status === 'running' || status === 'paused' || !!awaitingUser;
 }
 
+/** Stall / stuck / retry asks → show Oui-style chips. */
+function isBinaryAgentAsk(question) {
+  const q = String(question || '').toLowerCase();
+  if (!q) return false;
+  return (
+    /réessaie|reessaie|autrement|ne progresse|même action|besoin de vous|continuer/.test(
+      q
+    ) && /réessaie|reessaie|continuer|prêt|pret|main/.test(q)
+  );
+}
+
+function isFieldFillAsk(question) {
+  const q = String(question || '').toLowerCase();
+  return /remplissez|que faut-il|information|mettre dans|champ/.test(q);
+}
+
+async function readClipboardText() {
+  try {
+    const clip = require('expo-clipboard');
+    if (clip?.getStringAsync) return await clip.getStringAsync();
+  } catch {
+    /* optional */
+  }
+  try {
+    const { Clipboard } = require('react-native');
+    if (Clipboard?.getString) return await Clipboard.getString();
+  } catch {
+    /* optional */
+  }
+  return '';
+}
+
 export default function NaviChatDock({
   onOpenTask,
   agentState = null,
@@ -239,20 +271,97 @@ export default function NaviChatDock({
     }).start();
   }, [ratio, progress]);
 
+  const awaitingUserAnswer = !!agentState?.awaitingUser;
+  const isHandoff =
+    agentActive &&
+    agentState?.status === 'awaiting_user' &&
+    !awaitingUserAnswer;
+  const statusTitle = isHandoff
+    ? STATUS_COPY.awaiting_handoff?.title || 'Tout est prêt — à vous sur la page'
+    : awaitingUserAnswer
+      ? STATUS_COPY.awaiting_user?.title || 'Navi attend votre réponse'
+      : STATUS_COPY[agentState?.status]?.title;
+
+  const progressPrefix =
+    agentActive &&
+    agentState?.attempt != null &&
+    agentState?.attemptMax != null
+      ? `Tentative ${agentState.attempt}/${agentState.attemptMax}`
+      : null;
+
   const statusLine = agentActive
-    ? agentState.message || STATUS_COPY[agentState.status]?.title || 'Navi travaille…'
+    ? [
+        progressPrefix,
+        agentState.message || statusTitle || 'Navi travaille…',
+        agentState.progressHint && !agentState.message?.includes?.('Tentative')
+          ? agentState.progressHint
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' — ')
     : busy
       ? 'Navi écrit…'
       : lastNavi?.text || 'Parler à Navi';
 
-  const meta = agentActive ? STATUS_COPY[agentState.status] || STATUS_COPY.running : null;
+  const meta = agentActive
+    ? isHandoff
+      ? STATUS_COPY.awaiting_handoff || STATUS_COPY.awaiting_user
+      : STATUS_COPY[agentState.status] || STATUS_COPY.running
+    : null;
   const statusColor = meta ? toneColor(meta.tone, colors) : colors.primary;
   const showStepCounter =
     agentActive &&
     (agentState.status === 'running' || agentState.status === 'paused') &&
     typeof agentState.steps === 'number' &&
     agentState.stepBudget;
-  const awaitingUserAnswer = !!agentState?.awaitingUser;
+
+  const pendingQuestion = agentState?.question || agentState?.message || '';
+  const showBinaryChips =
+    awaitingUserAnswer && isBinaryAgentAsk(pendingQuestion);
+  const showPaste =
+    awaitingUserAnswer && isFieldFillAsk(pendingQuestion);
+
+  const pasteFromClipboard = useCallback(async () => {
+    const text = String((await readClipboardText()) || '').trim();
+    if (text) setInput(text);
+  }, []);
+
+  const renderCompactAnswer = () => (
+    <View style={s.compactComposer}>
+      <TextInput
+        style={s.compactInput}
+        value={input}
+        onChangeText={setInput}
+        onSubmitEditing={() => send(input)}
+        placeholder="Répondre…"
+        placeholderTextColor={colors.textMuted}
+        returnKeyType="send"
+      />
+      {showPaste ? (
+        <TouchableOpacity
+          style={[s.agentBtn, s.agentBtnSecondary, s.compactIconBtn]}
+          onPress={pasteFromClipboard}
+          accessibilityRole="button"
+          accessibilityLabel="Coller"
+        >
+          <Ionicons name="clipboard-outline" size={18} color={colors.textPrimary} />
+        </TouchableOpacity>
+      ) : null}
+      <TouchableOpacity
+        style={[s.sendBtn, !canSend && s.sendBtnOff, s.compactSend]}
+        onPress={() => send(input)}
+        disabled={!canSend}
+        accessibilityRole="button"
+        accessibilityLabel="Envoyer"
+      >
+        <Ionicons
+          name="arrow-up"
+          size={18}
+          color={canSend ? colors.textOnPrimary : colors.textMuted}
+        />
+      </TouchableOpacity>
+    </View>
+  );
 
   const renderVoiceChrome = (floating) => (
     <View
@@ -270,7 +379,10 @@ export default function NaviChatDock({
         ) : (
           <Ionicons name="chatbubble-ellipses" size={18} color={colors.primary} />
         )}
-        <Text style={s.voiceStatusText} numberOfLines={1}>
+        <Text
+          style={s.voiceStatusText}
+          numberOfLines={awaitingUserAnswer || isHandoff ? 3 : 1}
+        >
           {statusLine}
         </Text>
         {showStepCounter ? (
@@ -328,14 +440,37 @@ export default function NaviChatDock({
       {agentActive && live ? (
         <View style={s.agentActions}>
           {awaitingUserAnswer ? (
+            <>
+              {showBinaryChips ? (
+                <TouchableOpacity
+                  style={[s.agentBtn, s.agentBtnPrimary]}
+                  onPress={() => submitUserTurn('oui', {})}
+                  accessibilityRole="button"
+                  accessibilityLabel="Réessaie autrement"
+                >
+                  <Ionicons name="refresh" size={16} color={colors.textOnPrimary} />
+                  <Text style={s.agentBtnPrimaryText}>Réessaie autrement</Text>
+                </TouchableOpacity>
+              ) : null}
+              <TouchableOpacity
+                style={[s.agentBtn, s.agentBtnSecondary]}
+                onPress={onAgentStop}
+                accessibilityRole="button"
+                accessibilityLabel="Continuer moi-même"
+              >
+                <Ionicons name="hand-left" size={16} color={colors.textPrimary} />
+                <Text style={s.agentBtnSecondaryText}>Continuer moi-même</Text>
+              </TouchableOpacity>
+            </>
+          ) : isHandoff ? (
             <TouchableOpacity
-              style={[s.agentBtn, s.agentBtnSecondary]}
-              onPress={onAgentStop}
+              style={[s.agentBtn, s.agentBtnPrimary]}
+              onPress={onAgentDismiss}
               accessibilityRole="button"
-              accessibilityLabel="Continuer moi-même"
+              accessibilityLabel="Continuer sur la page"
             >
-              <Ionicons name="hand-left" size={16} color={colors.textPrimary} />
-              <Text style={s.agentBtnSecondaryText}>Continuer moi-même</Text>
+              <Ionicons name="checkmark" size={16} color={colors.textOnPrimary} />
+              <Text style={s.agentBtnPrimaryText}>C’est noté</Text>
             </TouchableOpacity>
           ) : (
             <>
@@ -397,6 +532,8 @@ export default function NaviChatDock({
         ) : null}
       </TouchableOpacity>
 
+      {floating && awaitingUserAnswer ? renderCompactAnswer() : null}
+
       {micNotice ? (
         <Text style={s.micNotice} accessibilityLiveRegion="polite">
           {micNotice}
@@ -434,6 +571,13 @@ export default function NaviChatDock({
               onReject={() => send('non')}
               onPickOption={(option) => send(option)}
               onOpenTask={onOpenTask}
+              onMessageSelect={(text) => {
+                setInput(text);
+                if (!expanded && !needsAnswer) {
+                  setExpanded(true);
+                  setUserCollapsed(false);
+                }
+              }}
             />
           ))
         )}
@@ -450,6 +594,17 @@ export default function NaviChatDock({
           returnKeyType="send"
           multiline
         />
+        {showPaste ? (
+          <TouchableOpacity
+            style={[s.agentBtn, s.agentBtnSecondary, s.compactIconBtn]}
+            onPress={pasteFromClipboard}
+            accessibilityRole="button"
+            accessibilityLabel="Coller"
+          >
+            <Ionicons name="clipboard-outline" size={18} color={colors.textPrimary} />
+            <Text style={s.agentBtnSecondaryText}>Coller</Text>
+          </TouchableOpacity>
+        ) : null}
         <TouchableOpacity
           style={[s.sendBtn, !canSend && s.sendBtnOff]}
           onPress={() => send(input)}
@@ -622,7 +777,7 @@ function makeStyles(t) {
     input: {
       flex: 1,
       minHeight: tap,
-      maxHeight: 110,
+      maxHeight: 160,
       paddingHorizontal: 14,
       paddingTop: 10,
       paddingBottom: 10,
@@ -645,6 +800,33 @@ function makeStyles(t) {
       paddingTop: 6,
       fontSize: font(13),
       color: c.textMuted,
+    },
+    compactComposer: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      paddingHorizontal: 12,
+      paddingTop: 8,
+      paddingBottom: 4,
+    },
+    compactInput: {
+      flex: 1,
+      minHeight: Math.min(tap, 40),
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderRadius: 14,
+      backgroundColor: c.surfaceAlt,
+      color: c.textPrimary,
+      fontSize: font(14),
+    },
+    compactIconBtn: {
+      minHeight: Math.min(tap, 40),
+      paddingHorizontal: 10,
+    },
+    compactSend: {
+      width: Math.min(tap, 40),
+      height: Math.min(tap, 40),
+      borderRadius: 20,
     },
   });
 }
