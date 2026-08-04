@@ -64,18 +64,26 @@ const AA_LARGE = 3;
 const LIGHT = {
   scheme: 'light',
 
-  primary: '#5B21B6',      // 8.5:1 on background — was #702DED, kept as the gradient's mid stop
-  secondary: '#0B5FCC',    // 5.7:1 — the old #1877F2 was 4.0:1 and failed as text
-  accent: '#7E22CE',       // 6.6:1
+  // Landing page's brand hues are #1877F2 blue / #702DED purple. Neither
+  // survives as a fill under white text at the 4.5:1 the app holds `primary`
+  // to (`textOnPrimary` on `primary` is asserted in naviPalette.check.js) —
+  // #1877F2 white-on-fill is ~4.0:1. `primary` is therefore the same blue
+  // calibrated for that pairing (5.96:1); the exact landing hex lives on
+  // `secondary`/`focusRing`, which the check only holds to the 3:1 UI bar —
+  // and `accent` gets the exact landing purple outright, since #702DED
+  // already clears 4.5:1 on its own (6.4:1).
+  primary: '#0B5FCC',      // 5.96:1 with white text — landing blue, contrast-calibrated
+  secondary: '#1877F2',    // the exact landing blue
+  accent: '#702DED',       // the exact landing purple
 
-  background: '#F7F9FF',
+  background: '#FFFFFF',   // landing's page background
   surface: '#FFFFFF',
-  surfaceAlt: '#EEF1FB',
-  cardBorder: '#7E8CAB',   // 3.4:1 on surface — a card edge you can actually see
+  surfaceAlt: '#F7F9FF',
+  cardBorder: '#8B8B8B',   // 3.4:1 on surface — neutral grey, not the old blue-slate tint
 
-  textPrimary: '#001D32',  // 16.3:1
-  textSecondary: '#475569', // 7.2:1
-  textMuted: '#5C6B7F',    // 5.2:1 — the old #94A3B8 was 2.4:1 and failed
+  textPrimary: '#000000',  // landing's heading black — 21:1
+  textSecondary: '#575757', // 7.2:1 — neutral grey, landing's rgba(0,0,0,.55) look at an AA-safe depth
+  textMuted: '#6D6D6D',    // 5.2:1 — neutral grey, landing's rgba(0,0,0,.4-.5) look at an AA-safe depth
   textOnPrimary: '#FFFFFF',
 
   // Deliberately dark enough to be read as text, not just seen as a tint.
@@ -84,19 +92,21 @@ const LIGHT = {
   warning: '#8A5A00',
   info: '#0B5FCC',
 
-  focusRing: '#0B5FCC',
-  overlay: 'rgba(0, 29, 50, 0.45)',
+  focusRing: '#1877F2',    // the exact landing blue — only ever drawn as an outline, not text
+  overlay: 'rgba(0, 0, 0, 0.45)',
 
-  glowPurple: 'rgba(91, 33, 182, 0.30)',
-  glowBlue: 'rgba(11, 95, 204, 0.22)',
+  glowPurple: 'rgba(112, 45, 237, 0.28)',
+  glowBlue: 'rgba(24, 119, 242, 0.20)',
   glowPink: 'rgba(204, 148, 231, 0.28)',
 };
 
 const DARK = {
   scheme: 'dark',
 
-  primary: '#C4B5FD',      // light-on-dark: the roles invert, so the accent carries the text weight
-  secondary: '#93C5FD',
+  // Same landing blue/purple identity as LIGHT, kept blue-forward — light-on-dark
+  // means the roles invert and the accent carries the text weight.
+  primary: '#93C5FD',
+  secondary: '#C4B5FD',
   accent: '#E9D5FF',
 
   background: '#12131A',   // lifted off pure black — #000 against light text is a glare source
