@@ -2,6 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Tabs } from 'expo-router';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { NaviFonts } from '@/constants/naviFonts';
 
 /**
  * The tab bar is on screen on every tab, so it is the one piece of chrome that
@@ -29,7 +30,7 @@ export default function TabLayout() {
           paddingTop: 6,
           paddingBottom: 6,
         },
-        tabBarLabelStyle: { fontSize: font(11), fontWeight: '600' },
+        tabBarLabelStyle: { fontSize: font(11), fontFamily: NaviFonts.semibold },
       }}
     >
       <Tabs.Screen

@@ -98,6 +98,16 @@ const LIGHT = {
   glowPurple: 'rgba(112, 45, 237, 0.28)',
   glowBlue: 'rgba(24, 119, 242, 0.20)',
   glowPink: 'rgba(204, 148, 231, 0.28)',
+
+  // Star-rating gold. A deeper amber than a typical UI gold (#FFB800) because
+  // that one is ~1.5:1 on white — invisible-thin for anyone with low vision.
+  rating: '#B07C00', // 3.67:1
+
+  // Voice-status chip backgrounds (listening / speaking). Tints of `error`/
+  // `success` chosen so the tone's own text colour reads at ≥4.5:1 on them —
+  // see the LISTENING/SPEAKING check in naviPalette.check.js.
+  listeningBg: '#FDE8EA', // error on this: 5.03:1
+  speakingBg: '#E3F5EA',  // success on this: 4.74:1
 };
 
 const DARK = {
@@ -130,6 +140,11 @@ const DARK = {
   glowPurple: 'rgba(196, 181, 253, 0.20)',
   glowBlue: 'rgba(147, 197, 253, 0.16)',
   glowPink: 'rgba(233, 213, 255, 0.16)',
+
+  rating: '#F0C05A', // same value as `warning` — already 4.5:1+ on this background
+
+  listeningBg: '#3A1E22', // error on this: 6.74:1
+  speakingBg: '#1B3327',  // success on this: 7.89:1
 };
 
 const GRADIENTS = {

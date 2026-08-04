@@ -43,7 +43,7 @@ const SURFACES = ['background', 'surface', 'surfaceAlt'];
   });
 
   // Interactive and structural colours only have to clear the large/UI bar.
-  ['primary', 'secondary', 'accent', 'focusRing'].forEach((key) => {
+  ['primary', 'secondary', 'accent', 'focusRing', 'rating'].forEach((key) => {
     const ratio = contrastRatio(palette[key], palette.background);
     assert.ok(
       ratio >= AA_LARGE,
@@ -61,6 +61,20 @@ const SURFACES = ['background', 'surface', 'surfaceAlt'];
   assert.ok(
     onPrimaryRatio >= AA_TEXT,
     `${palette.scheme}: textOnPrimary on primary is ${onPrimaryRatio.toFixed(2)}:1`
+  );
+
+  // Voice-status chips (VoiceStatusIndicator) render `error`/`success` text on
+  // their own tinted backgrounds, not on `background` — so they need their own
+  // pairing checked directly at the text bar.
+  const listeningRatio = contrastRatio(palette.error, palette.listeningBg);
+  assert.ok(
+    listeningRatio >= AA_TEXT,
+    `${palette.scheme}: error on listeningBg is ${listeningRatio.toFixed(2)}:1, needs ${AA_TEXT}:1`
+  );
+  const speakingRatio = contrastRatio(palette.success, palette.speakingBg);
+  assert.ok(
+    speakingRatio >= AA_TEXT,
+    `${palette.scheme}: success on speakingBg is ${speakingRatio.toFixed(2)}:1, needs ${AA_TEXT}:1`
   );
 });
 

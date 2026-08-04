@@ -1,8 +1,10 @@
 import NaviMascot, { NaviMini } from '@/components/NaviMascot';
 import VoiceSettingsPanel from '@/components/VoiceSettingsPanel';
+import NaviIconBadge from '@/components/ui/NaviIconBadge';
+import NaviAmbientGlow from '@/components/ui/NaviAmbientGlow';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { supabase } from '@/lib/supabase';
-import { NaviShadows, NaviShadowsDark } from '@/app/naviDesignSystem';
+import { NaviShadows, NaviShadowsDark, NaviRadii } from '@/app/naviDesignSystem';
 import { NaviFonts, naviFontFamily } from '@/constants/naviFonts';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -68,26 +70,12 @@ const ADAPTATION_OPTIONS = [
   { value: 'off', label: 'Jamais' },
 ];
 
-function RowIcon({ icon, tokens }) {
-  const { colors } = tokens;
-  return (
-    <LinearGradient
-      colors={[colors.glowBlue, colors.glowPurple]}
-      start={{ x: 0, y: 0 }}
-      end={{ x: 1, y: 1 }}
-      style={s.iconBadge}
-    >
-      <Ionicons name={icon} size={17} color={colors.primary} />
-    </LinearGradient>
-  );
-}
-
 function ChoiceRow({ icon, label, hint, options, selected, onSelect, tokens, isLast }) {
   const { colors, minTouchTarget, font } = tokens;
   return (
     <View style={[s.row, !isLast && { borderBottomWidth: 1, borderBottomColor: colors.cardBorder }]}>
       <View style={s.rowHeader}>
-        <RowIcon icon={icon} tokens={tokens} />
+        <NaviIconBadge icon={icon} tokens={tokens} />
         <Text style={[s.rowLabel, { color: colors.textPrimary, fontSize: font(15) }]}>{label}</Text>
       </View>
       {!!hint && (
@@ -144,7 +132,7 @@ function ToggleRow({ icon, label, hint, value, onChange, tokens, isLast }) {
       ]}
     >
       <View style={s.rowHeader}>
-        <RowIcon icon={icon} tokens={tokens} />
+        <NaviIconBadge icon={icon} tokens={tokens} />
         <Text style={[s.rowLabel, { color: colors.textPrimary, fontSize: font(15) }]}>{label}</Text>
         <Switch
           value={value}
@@ -234,11 +222,7 @@ export default function CompteScreen() {
 
   return (
     <View style={[s.screen, { backgroundColor: colors.background }]}>
-      {/* Ambient glow — decorative only, never the sole carrier of anything,
-          which is why it sits behind everything and never touches text. */}
-      <View pointerEvents="none" style={[s.deco1, { backgroundColor: colors.glowPurple }]} />
-      <View pointerEvents="none" style={[s.deco2, { backgroundColor: colors.glowBlue }]} />
-      <View pointerEvents="none" style={[s.deco3, { backgroundColor: colors.glowPink }]} />
+      <NaviAmbientGlow tokens={tokens} />
 
       <ScrollView style={s.container} contentContainerStyle={s.content}>
         <View
@@ -373,7 +357,7 @@ export default function CompteScreen() {
                   },
                 ]}
               >
-                <RowIcon icon={item.icon} tokens={tokens} />
+                <NaviIconBadge icon={item.icon} tokens={tokens} />
                 <Text style={[s.rowLabel, { color: colors.textPrimary, fontSize: font(15) }]}>
                   {item.label}
                 </Text>
@@ -415,15 +399,9 @@ const s = StyleSheet.create({
   container: { flex: 1 },
   content: { paddingHorizontal: 20, paddingTop: Platform.OS === 'ios' ? 70 : 50, paddingBottom: 40 },
 
-  // Ambient background glow, sized and placed after the pattern already used
-  // in NaviWelcomeScreen — low-alpha palette tokens, decorative only.
-  deco1: { position: 'absolute', top: -50, right: -60, width: 220, height: 220, borderRadius: 110 },
-  deco2: { position: 'absolute', bottom: -40, left: -70, width: 220, height: 220, borderRadius: 110 },
-  deco3: { position: 'absolute', top: 260, right: -40, width: 120, height: 120, borderRadius: 60 },
-
   profileCard: {
     padding: 18,
-    borderRadius: 26,
+    borderRadius: NaviRadii.xl,
     marginBottom: 26,
     borderWidth: 1,
     overflow: 'hidden',
@@ -442,18 +420,11 @@ const s = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 1.4,
   },
-  card: { borderRadius: 22, borderWidth: 1, overflow: 'hidden' },
+  card: { borderRadius: NaviRadii.lg, borderWidth: 1, overflow: 'hidden' },
   row: { paddingVertical: 15, paddingHorizontal: 16, gap: 10 },
   rowHeader: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   rowLabel: { flex: 1, fontFamily: NaviFonts.regular },
   rowHint: { lineHeight: 17, fontFamily: NaviFonts.regular },
-  iconBadge: {
-    width: 32,
-    height: 32,
-    borderRadius: 11,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   choices: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   choice: {
     flexDirection: 'row',
@@ -461,7 +432,7 @@ const s = StyleSheet.create({
     justifyContent: 'center',
     gap: 5,
     paddingHorizontal: 14,
-    borderRadius: 999,
+    borderRadius: NaviRadii.pill,
     borderWidth: 1,
   },
   linkRow: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, gap: 12 },
@@ -471,7 +442,7 @@ const s = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     paddingVertical: 15,
-    borderRadius: 18,
+    borderRadius: NaviRadii.md,
     marginTop: 8,
     borderWidth: 1,
   },

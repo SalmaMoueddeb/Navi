@@ -4,12 +4,15 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { useEffect, useRef, useState } from 'react';
-import { Animated, StyleSheet, Text, View } from 'react-native';
+import { Animated, StyleSheet, Text } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import naviVoice from './NaviVoice';
 
 export default function VoiceStatusIndicator() {
   const insets = useSafeAreaInsets();
+  const { tokens } = useNaviTheme();
+  const { colors } = tokens;
   const [status, setStatus] = useState('idle'); // idle | listening | speaking
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const loopRef = useRef(null);
@@ -74,15 +77,15 @@ export default function VoiceStatusIndicator() {
   const config = {
     listening: {
       icon: 'mic',
-      color: '#B91C1C',
+      color: colors.error,
       text: "J'écoute…",
-      bg: '#FEE2E2',
+      bg: colors.listeningBg,
     },
     speaking: {
       icon: 'volume-high',
-      color: '#15803D',
+      color: colors.success,
       text: 'Navi parle…',
-      bg: '#DCFCE7',
+      bg: colors.speakingBg,
     },
   };
   const current = config[status];
@@ -94,6 +97,7 @@ export default function VoiceStatusIndicator() {
         {
           top: insets.top + 8,
           backgroundColor: current.bg,
+          borderColor: colors.cardBorder,
           transform: [{ scale: pulseAnim }],
         },
       ]}
@@ -118,7 +122,6 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: 999,
     borderWidth: 2,
-    borderColor: 'rgba(0,0,0,0.08)',
     zIndex: 10000,
     elevation: 10,
   },

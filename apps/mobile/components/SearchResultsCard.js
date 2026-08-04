@@ -94,7 +94,7 @@ export default function SearchResultsCard({
                 </View>
                 {item.rating != null ? (
                   <View style={s.ratingRow}>
-                    <Ionicons name="star" size={14} color="#FFB800" />
+                    <Ionicons name="star" size={14} color={colors.rating} />
                     <Text style={s.rating}>{Number(item.rating).toFixed(1)}/5</Text>
                   </View>
                 ) : null}
@@ -198,7 +198,7 @@ function makeStyles(t) {
       textDecorationLine: 'line-through',
     },
     discountBadge: {
-      backgroundColor: (c.success || '#2e7d32') + '22',
+      backgroundColor: c.success + '22',
       paddingHorizontal: 6,
       paddingVertical: 2,
       borderRadius: 6,
@@ -206,7 +206,7 @@ function makeStyles(t) {
     discountText: {
       fontSize: font(11),
       fontWeight: '700',
-      color: c.success || '#2e7d32',
+      color: c.success,
     },
     ratingRow: {
       flexDirection: 'row',
