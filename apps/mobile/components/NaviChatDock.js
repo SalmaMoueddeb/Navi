@@ -25,6 +25,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Animated,
   Keyboard,
   Platform,
   ScrollView,
@@ -43,7 +44,9 @@ import {
   submitUserTurn,
 } from '@/services/NaviBrowserConversation';
 import { claimComposer } from '@/services/naviComposerPresence';
+import { terminalActions } from '@/services/calculations/actionNarration';
 import { getMessages, isSending, subscribeMessages } from '@/services/naviChatSession';
+import NaviActionNarration from './NaviActionNarration';
 import NaviMessageBubble from './NaviMessageBubble';
 import naviVoice from './NaviVoice';
 
@@ -71,6 +74,9 @@ export default function NaviChatDock({
   const { colors } = tokens;
 
   const [expanded, setExpanded] = useState(false);
+  // Chevron always wins: even when an answer is required, the user can collapse
+  // the sheet to see the page. Cleared when a *new* awaiting-answer event arrives.
+  const [userCollapsed, setUserCollapsed] = useState(false);
   const [messages, setMessages] = useState(getMessages);
   const [busy, setBusy] = useState(isSending);
   const [input, setInput] = useState('');
@@ -78,6 +84,7 @@ export default function NaviChatDock({
   const [listening, setListening] = useState(false);
   const [micNotice, setMicNotice] = useState(null);
   const scrollRef = useRef(null);
+  const prevNeedsAnswer = useRef(false);
 
   const agentActive = agentIsActive(agentState);
   const live = agentIsLive(agentState);
@@ -142,36 +149,34 @@ export default function NaviChatDock({
    * can see what was understood and fix it before sending rather than after.
    */
   const toggleMic = useCallback(async () => {
+    // Barge-in: a tap stops speech and listening — never trap the user.
+    if (naviVoice.isSpeaking) {
+      await naviVoice.stop();
+    }
     if (listening) {
       naviVoice.stopDictation();
+      setListening(false);
       return;
     }
     setMicNotice(null);
     setListening(true);
-    const started = await naviVoice.startDictation({
+    // Prefer speakThenListen timing (grace + silence-after-speech + quiet retry).
+    setListening(true);
+    const heard = await naviVoice.speakThenListen({
+      say: '',
+      retries: 0,
+      quietEmptyRetries: 1,
       onPartial: setInput,
-      onFinal: (text) => {
-        setListening(false);
-        const trimmed = (text || '').trim();
-        if (!trimmed) {
-          setMicNotice('Je n’ai rien entendu.');
-          return;
-        }
-        setInput(trimmed);
-        send(trimmed, { interactionMode: 'voice' });
-      },
-      onError: (code) => {
-        setListening(false);
-        setMicNotice(
-          code === 'unavailable'
-            ? 'La dictée demande une version installée de l’app.'
-            : code === 'permission_denied'
-              ? 'Navi a besoin du micro.'
-              : 'Je n’ai pas réussi à écouter.'
-        );
-      },
+      emptyPrompt: '',
     });
-    if (!started) setListening(false);
+    setListening(false);
+    const trimmed = String(heard.text || '').trim();
+    if (!trimmed) {
+      setMicNotice('Je n’ai rien entendu — réessaie.');
+      return;
+    }
+    setInput(trimmed);
+    send(trimmed, { interactionMode: 'voice' });
   }, [listening, send]);
 
   // A dictation left running when the dock unmounts would keep the microphone
@@ -180,171 +185,233 @@ export default function NaviChatDock({
 
   const lastNavi = [...messages].reverse().find((m) => m.role === 'navi' && m.text);
 
-  // Where the next turn would go. Recomputed each render rather than held in
-  // state: the agent parks and unparks on its own schedule, and a cached answer
-  // would leave the composer labelled for a question already answered.
   const answeringAgent = routeFor() === 'agent';
   const canSend = !!input.trim() && (!busy || answeringAgent);
 
-  // A pending confirmation must never be hidden behind a collapsed pill: the
-  // agent is waiting on an answer the user cannot see they were asked for. The
-  // same is true of the browser agent's own questions — and while any agent
-  // status is non-idle, collapsing would bring back the "two chats" pill.
-  const awaitingAnswer =
-    messages.some((m) => m.webTask?.status === 'needs_clarification' && m.webTask?.target_site) ||
-    isAgentAwaitingUser();
-  const isOpen = expanded || awaitingAnswer || agentActive;
+  // Only the latest Navi turn with a webTask can force-expand — scanning the
+  // whole transcript left the sheet stuck open after an old needs_clarification.
+  const lastNaviTask = [...messages].reverse().find((m) => m.role === 'navi' && m.webTask);
+  const latestNeedsClarification =
+    lastNaviTask?.webTask?.status === 'needs_clarification' &&
+    !!lastNaviTask?.webTask?.target_site;
+  const needsAnswer = latestNeedsClarification || isAgentAwaitingUser();
 
-  // While this composer is up it owns voice input, and the global floating mic
-  // hides. Two identical microphones a centimetre apart, with nothing saying
-  // which is which, is a worse choice to offer than one.
   useEffect(() => {
-    if (!isOpen) return undefined;
-    return claimComposer();
-  }, [isOpen]);
+    if (needsAnswer && !prevNeedsAnswer.current) {
+      setUserCollapsed(false);
+    }
+    prevNeedsAnswer.current = needsAnswer;
+  }, [needsAnswer]);
 
-  // While the agent is live, never show the collapsed pill (it stacked with the
-  // old status card). Open the sheet instead.
-  if (!isOpen) {
-    return (
-      <TouchableOpacity
-        style={s.pill}
-        onPress={() => setExpanded(true)}
-        accessibilityRole="button"
-        accessibilityLabel="Ouvrir la conversation avec Navi"
-        accessibilityHint={lastNavi ? `Dernier message : ${lastNavi.text}` : undefined}
-      >
-        <Ionicons name="chatbubble-ellipses" size={20} color={colors.primary} />
-        <Text style={s.pillText} numberOfLines={1}>
-          {busy ? 'Navi écrit…' : lastNavi?.text || 'Parler à Navi'}
-        </Text>
-        <Ionicons name="chevron-up" size={18} color={colors.textMuted} />
-      </TouchableOpacity>
-    );
-  }
+  // Transcript expands when the user asks, or when an answer is required —
+  // unless they explicitly collapsed to see the page.
+  const sheetExpanded = userCollapsed ? false : expanded || needsAnswer;
 
-  const meta = agentActive
-    ? STATUS_COPY[agentState.status] || STATUS_COPY.running
-    : null;
+  const toggleSheet = useCallback(() => {
+    if (sheetExpanded) {
+      setExpanded(false);
+      setUserCollapsed(true);
+    } else {
+      setUserCollapsed(false);
+      setExpanded(true);
+    }
+  }, [sheetExpanded]);
+
+  // Always claim while this dock is mounted — the voice bar is a composer.
+  useEffect(() => claimComposer(), []);
+
+  // A bar, not just a number. Watching 3/6 climb tells the user nothing about
+  // whether the agent is working or stuck; a bar that moves alongside a sentence
+  // saying what it is doing does. Spring rather than linear so a step lands with
+  // a visible motion instead of a jump.
+  const progress = useRef(new Animated.Value(0)).current;
+  const ratio =
+    agentState?.stepBudget > 0
+      ? Math.min(1, (agentState.steps || 0) / agentState.stepBudget)
+      : 0;
+  useEffect(() => {
+    Animated.spring(progress, {
+      toValue: ratio,
+      friction: 9,
+      tension: 50,
+      // width cannot be driven natively.
+      useNativeDriver: false,
+    }).start();
+  }, [ratio, progress]);
+
+  const statusLine = agentActive
+    ? agentState.message || STATUS_COPY[agentState.status]?.title || 'Navi travaille…'
+    : busy
+      ? 'Navi écrit…'
+      : lastNavi?.text || 'Parler à Navi';
+
+  const meta = agentActive ? STATUS_COPY[agentState.status] || STATUS_COPY.running : null;
   const statusColor = meta ? toneColor(meta.tone, colors) : colors.primary;
+  const showStepCounter =
+    agentActive &&
+    (agentState.status === 'running' || agentState.status === 'paused') &&
+    typeof agentState.steps === 'number' &&
+    agentState.stepBudget;
   const awaitingUserAnswer = !!agentState?.awaitingUser;
-  const isTerminal = agentActive && !live;
+
+  const renderVoiceChrome = (floating) => (
+    <View
+      style={floating ? [s.voiceBar, { bottom: keyboardHeight || (Platform.OS === 'ios' ? 88 : 68) }] : s.voiceChrome}
+    >
+      {!floating ? <View style={s.dragHandle} accessibilityElementsHidden /> : null}
+      <TouchableOpacity
+        style={s.voiceStatusRow}
+        onPress={toggleSheet}
+        accessibilityRole="button"
+        accessibilityLabel={sheetExpanded ? 'Réduire la conversation' : 'Voir la conversation'}
+      >
+        {meta ? (
+          <Ionicons name={meta.icon} size={18} color={statusColor} />
+        ) : (
+          <Ionicons name="chatbubble-ellipses" size={18} color={colors.primary} />
+        )}
+        <Text style={s.voiceStatusText} numberOfLines={1}>
+          {statusLine}
+        </Text>
+        {showStepCounter ? (
+          <Text style={s.agentSteps}>
+            {agentState.steps}/{agentState.stepBudget}
+          </Text>
+        ) : null}
+        <Ionicons
+          name={sheetExpanded ? 'chevron-down' : 'chevron-up'}
+          size={20}
+          color={colors.textMuted}
+        />
+      </TouchableOpacity>
+
+      {/* Enhanced Action Narration with Animation */}
+      {agentActive && (agentState.status === 'running' || agentState.status === 'paused') ? (
+        <NaviActionNarration
+          agentState={agentState}
+          meta={meta}
+          statusColor={statusColor}
+        />
+      ) : null}
+
+      {/* One compact action row for terminal states — no stacked Fermer below. */}
+      {agentActive && !live ? (
+        <View style={s.agentActions}>
+          {terminalActions(agentState.status).map((cta) => (
+            <TouchableOpacity
+              key={cta.id}
+              style={[s.agentBtn, cta.primary ? s.agentBtnPrimary : s.agentBtnSecondary]}
+              onPress={() => {
+                if (cta.id === 'retry') submitUserTurn('réessaie autrement', {});
+                else if (cta.id === 'continue') {
+                  setUserCollapsed(false);
+                  setExpanded(true);
+                } else {
+                  onAgentDismiss?.();
+                  setExpanded(false);
+                  setUserCollapsed(true);
+                }
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={cta.label}
+            >
+              <Text
+                style={cta.primary ? s.agentBtnPrimaryText : s.agentBtnSecondaryText}
+              >
+                {cta.label}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      ) : null}
+
+      {agentActive && live ? (
+        <View style={s.agentActions}>
+          {awaitingUserAnswer ? (
+            <TouchableOpacity
+              style={[s.agentBtn, s.agentBtnSecondary]}
+              onPress={onAgentStop}
+              accessibilityRole="button"
+              accessibilityLabel="Continuer moi-même"
+            >
+              <Ionicons name="hand-left" size={16} color={colors.textPrimary} />
+              <Text style={s.agentBtnSecondaryText}>Continuer moi-même</Text>
+            </TouchableOpacity>
+          ) : (
+            <>
+              {agentState.status === 'paused' ? (
+                <TouchableOpacity
+                  style={[s.agentBtn, s.agentBtnPrimary]}
+                  onPress={onAgentResume}
+                  accessibilityRole="button"
+                  accessibilityLabel="Reprendre"
+                >
+                  <Ionicons name="play" size={16} color={colors.textOnPrimary} />
+                  <Text style={s.agentBtnPrimaryText}>Reprendre</Text>
+                </TouchableOpacity>
+              ) : (
+                <TouchableOpacity
+                  style={[s.agentBtn, s.agentBtnSecondary]}
+                  onPress={onAgentPause}
+                  accessibilityRole="button"
+                  accessibilityLabel="Mettre en pause"
+                >
+                  <Ionicons name="pause" size={16} color={colors.textPrimary} />
+                  <Text style={s.agentBtnSecondaryText}>Pause</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                style={[s.agentBtn, s.agentBtnDanger]}
+                onPress={onAgentStop}
+                accessibilityRole="button"
+                accessibilityLabel="Arrêter et reprendre la main"
+              >
+                <Ionicons name="hand-left" size={16} color={colors.textOnPrimary} />
+                <Text style={s.agentBtnDangerText}>Reprendre la main</Text>
+              </TouchableOpacity>
+            </>
+          )}
+        </View>
+      ) : null}
+
+      {/* Mic stays available; keep it compact when the agent is mid-run so the
+          page stays the main surface. */}
+      <TouchableOpacity
+        style={[
+          s.bigMic,
+          listening && s.bigMicActive,
+          agentActive && live && !awaitingUserAnswer && s.bigMicCompact,
+        ]}
+        onPress={toggleMic}
+        accessibilityRole="button"
+        accessibilityLabel={listening ? 'Arrêter d’écouter' : 'Parler à Navi'}
+        accessibilityState={{ busy: listening }}
+      >
+        <Ionicons
+          name={listening ? 'radio-outline' : 'mic'}
+          size={agentActive && live && !awaitingUserAnswer ? 22 : 28}
+          color={colors.textOnPrimary}
+        />
+        {!(agentActive && live && !awaitingUserAnswer) ? (
+          <Text style={s.bigMicLabel}>{listening ? 'J’écoute…' : 'Parler à Navi'}</Text>
+        ) : null}
+      </TouchableOpacity>
+
+      {micNotice ? (
+        <Text style={s.micNotice} accessibilityLiveRegion="polite">
+          {micNotice}
+        </Text>
+      ) : null}
+    </View>
+  );
+
+  if (!sheetExpanded) {
+    return renderVoiceChrome(true);
+  }
 
   return (
     <View style={[s.sheet, { bottom: keyboardHeight }]}>
-      {agentActive && meta ? (
-        <View
-          style={s.agentStatus}
-          accessibilityRole="summary"
-          accessibilityLiveRegion="polite"
-        >
-          <View style={s.agentStatusHeader}>
-            <Ionicons name={meta.icon} size={18} color={statusColor} />
-            <Text style={[s.agentStatusTitle, { color: statusColor }]}>{meta.title}</Text>
-            {typeof agentState.steps === 'number' && agentState.stepBudget ? (
-              <Text style={s.agentSteps}>
-                {agentState.steps}/{agentState.stepBudget}
-              </Text>
-            ) : null}
-            {!live && !awaitingAnswer ? (
-              <TouchableOpacity
-                onPress={() => {
-                  onAgentDismiss?.();
-                  setExpanded(false);
-                }}
-                style={s.collapse}
-                accessibilityRole="button"
-                accessibilityLabel="Fermer le statut"
-              >
-                <Ionicons name="close" size={22} color={colors.textMuted} />
-              </TouchableOpacity>
-            ) : null}
-          </View>
-          <Text style={s.agentMessage} numberOfLines={2}>
-            {agentState.message || 'Navi prépare la prochaine étape…'}
-          </Text>
-          {agentState.task?.targetSite ? (
-            <Text style={s.agentSite} numberOfLines={1}>
-              {agentState.task.targetSite}
-            </Text>
-          ) : null}
-          <View style={s.agentActions}>
-            {awaitingUserAnswer ? (
-              <TouchableOpacity
-                style={[s.agentBtn, s.agentBtnSecondary]}
-                onPress={onAgentStop}
-                accessibilityRole="button"
-                accessibilityLabel="Continuer moi-même"
-              >
-                <Ionicons name="hand-left" size={16} color={colors.textPrimary} />
-                <Text style={s.agentBtnSecondaryText}>Continuer moi-même</Text>
-              </TouchableOpacity>
-            ) : live ? (
-              <>
-                {agentState.status === 'paused' ? (
-                  <TouchableOpacity
-                    style={[s.agentBtn, s.agentBtnPrimary]}
-                    onPress={onAgentResume}
-                    accessibilityRole="button"
-                    accessibilityLabel="Reprendre"
-                  >
-                    <Ionicons name="play" size={16} color={colors.textOnPrimary} />
-                    <Text style={s.agentBtnPrimaryText}>Reprendre</Text>
-                  </TouchableOpacity>
-                ) : (
-                  <TouchableOpacity
-                    style={[s.agentBtn, s.agentBtnSecondary]}
-                    onPress={onAgentPause}
-                    accessibilityRole="button"
-                    accessibilityLabel="Mettre en pause"
-                  >
-                    <Ionicons name="pause" size={16} color={colors.textPrimary} />
-                    <Text style={s.agentBtnSecondaryText}>Pause</Text>
-                  </TouchableOpacity>
-                )}
-                <TouchableOpacity
-                  style={[s.agentBtn, s.agentBtnDanger]}
-                  onPress={onAgentStop}
-                  accessibilityRole="button"
-                  accessibilityLabel="Arrêter et reprendre la main"
-                >
-                  <Ionicons name="hand-left" size={16} color={colors.textOnPrimary} />
-                  <Text style={s.agentBtnDangerText}>Reprendre la main</Text>
-                </TouchableOpacity>
-              </>
-            ) : isTerminal ? (
-              <TouchableOpacity
-                style={[s.agentBtn, s.agentBtnSecondary]}
-                onPress={() => {
-                  onAgentDismiss?.();
-                  setExpanded(false);
-                }}
-                accessibilityRole="button"
-                accessibilityLabel={
-                  agentState.status === 'awaiting_user' ? 'Continuer moi-même' : 'Fermer'
-                }
-              >
-                <Text style={s.agentBtnSecondaryText}>
-                  {agentState.status === 'awaiting_user' ? 'Continuer moi-même' : 'Fermer'}
-                </Text>
-              </TouchableOpacity>
-            ) : null}
-          </View>
-        </View>
-      ) : (
-        <View style={s.header}>
-          <Ionicons name="chatbubble-ellipses" size={18} color={colors.primary} />
-          <Text style={s.headerTitle}>Navi</Text>
-          <TouchableOpacity
-            onPress={() => setExpanded(false)}
-            style={s.collapse}
-            accessibilityRole="button"
-            accessibilityLabel="Réduire la conversation"
-          >
-            <Ionicons name="chevron-down" size={22} color={colors.textMuted} />
-          </TouchableOpacity>
-        </View>
-      )}
+      {renderVoiceChrome(false)}
 
       <ScrollView
         ref={scrollRef}
@@ -372,37 +439,12 @@ export default function NaviChatDock({
         )}
       </ScrollView>
 
-      {micNotice ? (
-        <Text style={s.micNotice} accessibilityLiveRegion="polite">
-          {micNotice}
-        </Text>
-      ) : null}
-
       <View style={s.composer}>
-        {/* Dictation. First in the row because on this screen it is the primary
-            way in — the user is looking at a page, not at a keyboard. */}
-        <TouchableOpacity
-          style={[s.micBtn, listening && s.micBtnActive]}
-          onPress={toggleMic}
-          accessibilityRole="button"
-          accessibilityLabel={listening ? 'Terminer la dictée' : 'Parler à Navi'}
-          accessibilityState={{ busy: listening }}
-        >
-          <Ionicons
-            name={listening ? 'radio-outline' : 'mic'}
-            size={20}
-            color={listening ? colors.textOnPrimary : colors.primary}
-          />
-        </TouchableOpacity>
-
         <TextInput
           style={s.input}
           value={input}
           onChangeText={setInput}
           onSubmitEditing={() => send(input)}
-          // The label says which conversation this turn joins. "Répondre" while
-          // the agent is waiting is the difference between the user answering
-          // the question and the user starting something else.
           placeholder={answeringAgent ? 'Répondre à Navi…' : 'Écrire à Navi…'}
           placeholderTextColor={colors.textMuted}
           returnKeyType="send"
@@ -429,38 +471,75 @@ export default function NaviChatDock({
 function makeStyles(t) {
   const { colors: c, font, minTouchTarget: tap } = t;
   return StyleSheet.create({
-    pill: {
+    voiceBar: {
       position: 'absolute',
       left: 12,
       right: 12,
-      bottom: Platform.OS === 'ios' ? 88 : 68,
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 10,
-      minHeight: tap,
-      paddingHorizontal: 14,
-      borderRadius: 999,
       backgroundColor: c.surface,
+      borderRadius: 18,
       borderWidth: 1,
       borderColor: c.cardBorder,
+      paddingBottom: 12,
       shadowColor: '#000',
       shadowOpacity: 0.15,
       shadowRadius: 12,
       shadowOffset: { width: 0, height: 4 },
-      elevation: 6,
+      elevation: 8,
       zIndex: 25,
     },
-    pillText: { flex: 1, fontSize: font(14), color: c.textPrimary },
+    voiceChrome: {
+      borderBottomWidth: 1,
+      borderBottomColor: c.cardBorder,
+      paddingBottom: 10,
+    },
+    voiceStatusRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      paddingHorizontal: 14,
+      paddingTop: 12,
+      paddingBottom: 8,
+      minHeight: tap,
+    },
+    voiceStatusText: { flex: 1, fontSize: font(14), color: c.textPrimary, fontWeight: '600' },
+    dragHandle: {
+      alignSelf: 'center',
+      width: 36,
+      height: 4,
+      borderRadius: 2,
+      backgroundColor: c.cardBorder,
+      marginTop: 8,
+      marginBottom: 2,
+    },
+    bigMic: {
+      marginHorizontal: 14,
+      marginTop: 8,
+      minHeight: Math.max(tap + 8, 56),
+      borderRadius: 16,
+      backgroundColor: c.primary,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 10,
+    },
+    bigMicCompact: {
+      minHeight: Math.max(tap, 44),
+      marginTop: 6,
+      borderRadius: 14,
+    },
+    bigMicActive: { backgroundColor: c.error },
+    bigMicLabel: {
+      color: c.textOnPrimary,
+      fontWeight: '700',
+      fontSize: font(16),
+    },
 
     sheet: {
       position: 'absolute',
       left: 0,
       right: 0,
       bottom: 0,
-      // Tall enough to hold a real exchange, short enough that the page the
-      // agent is acting on stays visible above it — watching it work is the
-      // point of the dock existing.
-      maxHeight: '55%',
+      maxHeight: '45%',
       backgroundColor: c.surface,
       borderTopLeftRadius: 18,
       borderTopRightRadius: 18,
@@ -473,52 +552,26 @@ function makeStyles(t) {
       elevation: 10,
       zIndex: 25,
     },
-    header: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-      paddingHorizontal: 14,
-      paddingTop: 10,
-      paddingBottom: 6,
+    progressTrack: {
+      height: 3,
+      marginHorizontal: 14,
+      marginBottom: 6,
+      borderRadius: 2,
+      backgroundColor: c.surfaceAlt,
+      overflow: 'hidden',
     },
-    headerTitle: { flex: 1, fontSize: font(15), fontWeight: '700', color: c.textPrimary },
-    collapse: { minWidth: tap, minHeight: tap, alignItems: 'center', justifyContent: 'center' },
-
-    agentStatus: {
-      paddingHorizontal: 14,
-      paddingTop: 10,
-      paddingBottom: 8,
-      borderBottomWidth: 1,
-      borderBottomColor: c.cardBorder,
-    },
-    agentStatusHeader: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-      marginBottom: 4,
-    },
-    agentStatusTitle: { flex: 1, fontSize: font(15), fontWeight: '700' },
+    progressFill: { height: '100%', borderRadius: 2 },
     agentSteps: {
       fontSize: font(12),
       color: c.textMuted,
       fontWeight: '600',
     },
-    agentMessage: {
-      fontSize: font(13),
-      lineHeight: font(18),
-      color: c.textSecondary,
-      marginBottom: 2,
-    },
-    agentSite: {
-      fontSize: font(11),
-      color: c.textMuted,
-      marginBottom: 6,
-    },
     agentActions: {
       flexDirection: 'row',
       flexWrap: 'wrap',
       gap: 8,
-      marginTop: 4,
+      paddingHorizontal: 14,
+      marginBottom: 4,
     },
     agentBtn: {
       flexDirection: 'row',
@@ -587,23 +640,9 @@ function makeStyles(t) {
       justifyContent: 'center',
     },
     sendBtnOff: { backgroundColor: c.surfaceAlt },
-
-    micBtn: {
-      width: tap,
-      height: tap,
-      borderRadius: tap / 2,
-      backgroundColor: c.surfaceAlt,
-      borderWidth: 1,
-      borderColor: c.cardBorder,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    // Recording is signalled by the icon changing shape as well as the fill, so
-    // the state does not rest on colour alone.
-    micBtnActive: { backgroundColor: c.error, borderColor: c.error },
     micNotice: {
       paddingHorizontal: 14,
-      paddingBottom: 4,
+      paddingTop: 6,
       fontSize: font(13),
       color: c.textMuted,
     },

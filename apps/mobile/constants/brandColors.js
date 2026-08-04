@@ -25,6 +25,7 @@ export const BRAND_COLORS = {
   instagram: '#E4405F',
   wikipedia: '#000000',
   amazon: '#FF9900',
+  boulanger: '#E30613',
   github: '#181717',
   reddit: '#FF4500',
 };

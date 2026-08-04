@@ -63,6 +63,9 @@ class ChatTurn(BaseModel):
     session_duration_minutes: Optional[float] = None
     image_base64: Optional[str] = None
     page_context: Optional[dict[str, Any]] = None
+    # Follow-up context from the mobile session (last search / results count).
+    # String summary or small dict — see services.context_manager.
+    session_context: Optional[Any] = None
 
 
 def _sse(event: str, data: Any) -> str:
@@ -72,7 +75,7 @@ def _sse(event: str, data: Any) -> str:
 def _mistral_client():
     from mistral_client import make_client
 
-    return make_client(config.MISTRAL_API_KEY)
+    return make_client(config.get_agent_key("chat"))
 
 
 def _analyse_conversation(turn: ChatTurn, profile: dict) -> Optional[dict]:
@@ -169,6 +172,9 @@ PAGE_CONTEXT_KEYS = (
     # Same risk class as `controls`: short labels a person can already read on
     # screen. Still nothing resembling `main_content_text`.
     "result_sample",
+    # Session follow-up hint (last search). Injected by the chat route when the
+    # client sends session_context — never trusted as page content.
+    "session_context",
 )
 PAGE_CONTEXT_LIST_CAP = 20
 PAGE_CONTEXT_FIELD_KEYS = ("name", "type", "label", "required")
@@ -240,6 +246,8 @@ def _sanitize_page_context(raw: Optional[dict]) -> Optional[dict]:
                     continue
                 fields.append({k: field[k] for k in PAGE_CONTEXT_FIELD_KEYS if k in field})
             clean[key] = fields
+        elif key == "session_context":
+            clean[key] = str(value)[:1500]
         else:
             clean[key] = str(value)[:500]
 
@@ -435,9 +443,32 @@ async def _stream_turn(
     # `interaction_mode` already reached Agent 5 as `output_modality`; the chat
     # model itself was never told, so a spoken question got an answer written to
     # be read — headings, bullets and all.
+    # Session follow-ups ("filtre selon le prix") must see the last search.
+    try:
+        from services.context_manager import (
+            sanitize_session_context,
+            session_context_prompt_block,
+        )
+    except ImportError:
+        # When routers are loaded with backends/ on sys.path, `services` resolves
+        # to this package; fall back to a relative import from backends root.
+        import os as _os
+        import sys as _sys
+
+        _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+        if _root not in _sys.path:
+            _sys.path.insert(0, _root)
+        from services.context_manager import (
+            sanitize_session_context,
+            session_context_prompt_block,
+        )
+
+    session_context = sanitize_session_context(turn.session_context)
+
     system_prompt = config.CHAT_SYSTEM_PROMPT
     if turn.interaction_mode == "voice":
         system_prompt += config.VOICE_SYSTEM_PROMPT_SUFFIX
+    system_prompt += session_context_prompt_block(session_context)
 
     messages = [{"role": "system", "content": system_prompt}]
     for entry in turn.conversation_history[-20:]:
@@ -447,6 +478,11 @@ async def _stream_turn(
     messages.append({"role": "user", "content": content})
 
     page_context = _sanitize_page_context(turn.page_context)
+    if session_context and session_context.get("summary"):
+        # Agent 5 already dumps page_context into its prompt — attach the
+        # session summary there so follow-ups classify as refine, not re-search.
+        page_context = dict(page_context or {})
+        page_context["session_context"] = session_context["summary"][:1500]
     web_task = None
 
     if _looks_like_web_task(analysis, turn.message, page_context):
@@ -504,15 +540,29 @@ async def _stream_turn(
     reply_chunks: list[str] = []
     try:
         client = _mistral_client()
-        stream = client.chat.stream(model=config.CHAT_MODEL, messages=messages, max_tokens=1024)
-        for chunk in stream:
-            delta = getattr(chunk.data.choices[0].delta, "content", None)
-            if not delta:
-                continue
-            if buffer_for_clamp:
-                reply_chunks.append(delta)
-            else:
-                yield _sse("token", {"text": delta})
+        # THE ONE CALL THE CONCURRENCY GATE CANNOT WRAP.
+        #
+        # `mistral_client` queues `chat.complete` transparently, so the six
+        # agents that use it are covered without knowing. Streaming is different:
+        # `chat.stream` returns immediately and the work happens while this loop
+        # consumes the generator, so a wrapper around the call would release the
+        # slot before a single token had arrived. Held across the iteration
+        # instead — this is a long-lived slot, and that is correct: the model is
+        # busy for the whole of it.
+        from mistral_client import mistral_slot
+
+        with mistral_slot():
+            stream = client.chat.stream(
+                model=config.CHAT_MODEL, messages=messages, max_tokens=1024
+            )
+            for chunk in stream:
+                delta = getattr(chunk.data.choices[0].delta, "content", None)
+                if not delta:
+                    continue
+                if buffer_for_clamp:
+                    reply_chunks.append(delta)
+                else:
+                    yield _sse("token", {"text": delta})
     except Exception as exc:  # noqa: BLE001
         yield _sse("error", {"message": f"Le modèle est indisponible : {exc}"})
         yield _sse("done", {"session_id": turn.session_id, "current_state_saved": bool(analysis)})

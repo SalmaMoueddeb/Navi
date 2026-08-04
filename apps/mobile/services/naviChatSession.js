@@ -31,6 +31,8 @@ import { transcriptFor } from '@/constants/naviAgentStatus';
 import naviVoice from '@/components/NaviVoice';
 import { agentDebug } from '@/services/calculations/naviAgentDebug';
 import { frenchTaskLabel } from '@/services/calculations/taskLabels';
+import { getNaviContextManager } from '@/services/NaviContextManager';
+import { productsFromResultSample } from '@/services/calculations/productFilters';
 
 let service = null;
 let messages = [];
@@ -197,7 +199,14 @@ export function updateMessage(index, patch) {
  */
 export async function sendChatMessage(
   text,
-  { image = null, imageUri = null, pageContext = null, interactionMode = 'text', speak = true } = {}
+  {
+    image = null,
+    imageUri = null,
+    pageContext = null,
+    sessionContext = null,
+    interactionMode = 'text',
+    speak = true,
+  } = {}
 ) {
   const trimmed = (text || '').trim();
   if ((!trimmed && !image) || inFlight) return null;
@@ -226,6 +235,7 @@ export async function sendChatMessage(
     const response = await getSharedChatbotService().sendMessage(displayText, {
       image,
       pageContext,
+      sessionContext,
       interactionMode,
       onToken: (accumulated) => updateMessage(replyIndex, { text: accumulated }),
     });
@@ -285,7 +295,10 @@ export async function sendChatMessage(
       });
     }
 
-    if (speak && response.text) naviVoice.chatResponse(response.text);
+    if (speak && response.text) {
+      // Await TTS so conversation mode can listen for the next turn after.
+      await naviVoice.chatResponse(response.text);
+    }
     return response;
   } finally {
     inFlight = false;
@@ -306,11 +319,28 @@ export async function sendChatMessage(
  * report ("j'ai cherché des billets sur…") reads to `_looks_like_web_task` like
  * a fresh web request.
  */
-export function reportAgentOutcome(result, { task = null } = {}) {
+export function reportAgentOutcome(result, { task = null, pageContext = null } = {}) {
   if (!result) return;
 
   const site = task?.target_site || '';
   const onSite = site ? ` sur ${site}` : '';
+
+  // Seed session context from the live page sample so follow-ups like
+  // "filtre selon le prix" refine results instead of re-searching.
+  if (result.status === 'done' && pageContext?.result_sample?.length) {
+    const query =
+      task?.parameters?.query ||
+      task?.parameters?.produit ||
+      task?.task_description ||
+      '';
+    const products = productsFromResultSample(pageContext.result_sample, {
+      query,
+      site,
+    });
+    if (products.length) {
+      getNaviContextManager().updateAfterSearch(query, products, site);
+    }
+  }
 
   // The wording comes from `constants/naviAgentStatus`, shared with the dock's
   // agent-status header,
@@ -320,13 +350,29 @@ export function reportAgentOutcome(result, { task = null } = {}) {
   const text = transcriptFor(result.status, { site, message: result.message });
   if (!text) return;
 
-  appendMessage({ role: 'navi', text });
+  const ctx = getNaviContextManager();
+  const searchResults =
+    result.status === 'done' && ctx.hasRecentResults() ? ctx.getLastResults() : null;
+  const resultSummary =
+    !searchResults?.length && pageContext?.result_sample?.length
+      ? pageContext.result_sample
+      : null;
+
+  appendMessage({
+    role: 'navi',
+    text,
+    ...(searchResults?.length ? { searchResults, action: 'search', query: task?.parameters?.query } : {}),
+    ...(resultSummary ? { resultSummary, resultSite: site, resultTask: frenchTaskLabel(task?.task_description) } : {}),
+  });
 
   // Spoken when the conversation is a spoken one. The `done` message ends on
   // "Que voulez-vous faire ensuite ?" — a question a voice user has to HEAR, or
   // the conversational loop ends here with Navi waiting and the user unaware
   // they were asked anything.
-  if (isVoiceConversation()) naviVoice.chatResponse(text);
+  if (isVoiceConversation()) {
+    // Pause conversation listen while reporting, then let the loop continue.
+    void naviVoice.speakAside(text);
+  }
 
   // Short and value-free: the next turn needs to know an attempt happened and
   // how it ended, not what was typed into the page. French label only — never

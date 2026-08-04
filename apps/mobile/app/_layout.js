@@ -5,18 +5,36 @@ import NaviFloatingMic from '@/components/NaviFloatingMic';
 import NaviTouchCapture from '@/components/NaviTouchCapture';
 import NaviUserStateBackground from '@/components/NaviUserStateBackground';
 import NaviWelcomeScreen from '@/components/NaviWelcomeScreen';
+import VoiceStatusIndicator from '@/components/VoiceStatusIndicator';
+import naviVoice from '@/components/NaviVoice';
 import { NaviAdaptationProvider, useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { supabase } from '@/lib/supabase';
 import { submitUserTurn } from '@/services/NaviBrowserConversation';
 import { capabilitiesFromMiniGames } from '@/services/NaviCapabilitySync';
 import { createMiniGamesSessionStore } from '@/services/MiniGamesSessionStore';
 import { saveResultsLocally } from '@/services/MiniGamesResultsService';
+import naviNarrator from '@/services/NaviNarrator';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { claimAnonymousSync, startNaviSync } from '@/services/naviSyncClient';
+import {
+  classifyPreAuthIntent,
+  markVoicePreferred,
+} from '@/services/naviVoiceSession';
+import { interpretCommand } from '@/services/naviIntentClassifier';
+import { getNaviContextManager } from '@/services/NaviContextManager';
+import { correctUtterance } from '@/services/voice/correctUtterance';
+import { loadVoicePreferences } from '@/services/voice/voicePreferences';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Stack, router } from 'expo-router';
+import * as SplashScreen from 'expo-splash-screen';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
+
+// A hung Supabase/network call used to leave a black spinner forever — and wake
+// words never start because the mic only mounts after login.
+SplashScreen.preventAutoHideAsync().catch(() => {});
+
+const INIT_TIMEOUT_MS = 8000;
 
 const ONBOARDING_DONE_KEY = '@navi/mini_games_onboarding_done';
 // Which account the completed onboarding belongs to. Without this, a second
@@ -50,11 +68,28 @@ function RootNavigator() {
   const [step, setStep] = useState('welcome');
   const [initializing, setInitializing] = useState(true);
   const userIdRef = useRef(null);
+  const stepRef = useRef(step);
+  const authRef = useRef(null);
   const { applyLocalAdaptation, tokens } = useNaviTheme();
   const { colors } = tokens;
 
   useEffect(() => {
+    stepRef.current = step;
+  }, [step]);
+
+  useEffect(() => {
     startNaviSync();
+  }, []);
+
+  useEffect(() => {
+    loadVoicePreferences().then((prefs) => {
+      naviVoice.isEnabled = prefs.voiceEnabled !== false;
+      naviVoice.setSpeechConfig?.({
+        rate: prefs.speechRate,
+        pitch: prefs.speechPitch,
+      });
+      naviNarrator.applyPreferences(prefs);
+    });
   }, []);
 
   const goToPostAuthStep = useCallback(async (session) => {
@@ -83,21 +118,44 @@ function RootNavigator() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+
     async function decideFirstStep() {
-      await sessionStore.finalizeAbandonedSessionIfAny();
-
-      const { data } = await supabase.auth.getSession();
-      if (data?.session) {
-        await goToPostAuthStep(data.session);
-        setInitializing(false);
-        return;
+      try {
+        await Promise.race([
+          (async () => {
+            await sessionStore.finalizeAbandonedSessionIfAny();
+            const { data } = await supabase.auth.getSession();
+            if (cancelled) return;
+            if (data?.session) {
+              await goToPostAuthStep(data.session);
+              return;
+            }
+            // Nobody signed in. Games unless this device already played them.
+            const done = await AsyncStorage.getItem(ONBOARDING_DONE_KEY);
+            if (cancelled) return;
+            setStep(!ALWAYS_REPLAY_MINI_GAMES && done === 'true' ? 'auth' : 'welcome');
+          })(),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('init_timeout')), INIT_TIMEOUT_MS)
+          ),
+        ]);
+      } catch (error) {
+        console.warn('[navi] startup init failed, showing welcome/auth:', error?.message || error);
+        if (!cancelled) {
+          try {
+            const done = await AsyncStorage.getItem(ONBOARDING_DONE_KEY);
+            setStep(!ALWAYS_REPLAY_MINI_GAMES && done === 'true' ? 'auth' : 'welcome');
+          } catch {
+            setStep('welcome');
+          }
+        }
+      } finally {
+        if (!cancelled) {
+          setInitializing(false);
+          SplashScreen.hideAsync().catch(() => {});
+        }
       }
-
-      // Nobody signed in. Go straight to the games unless this device has
-      // already played them, in which case there is nothing to measure again.
-      const done = await AsyncStorage.getItem(ONBOARDING_DONE_KEY);
-      setStep(!ALWAYS_REPLAY_MINI_GAMES && done === 'true' ? 'auth' : 'welcome');
-      setInitializing(false);
     }
 
     decideFirstStep();
@@ -110,7 +168,10 @@ function RootNavigator() {
       }
     });
 
-    return () => subscription.unsubscribe();
+    return () => {
+      cancelled = true;
+      subscription.unsubscribe();
+    };
   }, [goToPostAuthStep]);
 
   const onMiniGamesFinished = useCallback(
@@ -137,10 +198,139 @@ function RootNavigator() {
     [applyLocalAdaptation]
   );
 
+  const skipGamesToAuth = useCallback(async () => {
+    await AsyncStorage.setItem(ONBOARDING_DONE_KEY, 'true');
+    await AsyncStorage.setItem(ONBOARDING_OWNER_KEY, userIdRef.current || 'anonymous');
+    setStep('auth');
+  }, []);
+
+  /**
+   * Global wake / mic routing for welcome → auth → app.
+   * Empty command after "Hey Navi" means "start the guided flow here".
+   */
+  const handleGlobalVoice = useCallback(
+    async (text) => {
+      markVoicePreferred();
+      const current = stepRef.current;
+      let trimmed = String(text || '').trim();
+      // STT correction before intent routing (welcome / auth / app).
+      if (trimmed) {
+        try {
+          trimmed = await correctUtterance(trimmed, {
+            context: { step: current },
+            timeoutMs: 4000,
+          });
+        } catch {
+          // Keep original.
+        }
+      }
+      const intent = classifyPreAuthIntent(trimmed);
+      const interpretation = trimmed ? interpretCommand(trimmed) : null;
+      const action = interpretation?.action;
+
+      if (action?.type === 'stop_conversation') {
+        await naviVoice.speak("D'accord, à plus tard !");
+        naviVoice.exitConversation({ resumeWake: true });
+        return;
+      }
+
+      if (action?.type === 'navigate_auth') {
+        const mode = action.mode === 'signup' ? 'register' : 'login';
+        await naviVoice.speak(
+          mode === 'login'
+            ? 'Je vous emmène à la connexion.'
+            : "Je vous emmène à l'inscription."
+        );
+        if (current === 'auth') {
+          authRef.current?.switchMode?.(mode);
+          authRef.current?.startVoiceGuide?.();
+          return;
+        }
+        if (current === 'welcome' || current === 'miniGames') {
+          if (current === 'miniGames') await onMiniGamesFinished(null);
+          else await skipGamesToAuth();
+          setTimeout(() => {
+            authRef.current?.switchMode?.(mode);
+            authRef.current?.startVoiceGuide?.();
+          }, 600);
+          return;
+        }
+      }
+
+      if (current === 'welcome') {
+        if (intent === 'auth' || intent === 'login') {
+          await naviVoice.speak('D’accord, on va à la connexion.');
+          await skipGamesToAuth();
+          return;
+        }
+        if (intent === 'register') {
+          await naviVoice.speak('D’accord, création de compte.');
+          await skipGamesToAuth();
+          setTimeout(() => {
+            authRef.current?.switchMode?.('register');
+            authRef.current?.startVoiceGuide?.();
+          }, 600);
+          return;
+        }
+        // Bare wake / explicit start only — not arbitrary unrecognized speech.
+        if (!trimmed || intent === 'start') {
+          await naviVoice.speak('C’est parti !');
+          setStep('miniGames');
+        }
+        return;
+      }
+
+      if (current === 'miniGames') {
+        if (intent === 'skip_games' || intent === 'auth' || intent === 'login') {
+          await naviVoice.speak('D’accord, on passe à la connexion.');
+          await onMiniGamesFinished(null);
+          return;
+        }
+        return;
+      }
+
+      if (current === 'auth') {
+        if (authRef.current?.isBusy?.()) return;
+        if (intent === 'register') {
+          authRef.current?.switchMode?.('register');
+        } else if (intent === 'login' || intent === 'auth') {
+          authRef.current?.switchMode?.('login');
+        }
+        // Bare "Hey Navi" or any command starts the field-by-field guide.
+        authRef.current?.startVoiceGuide?.();
+        return;
+      }
+
+      if (current === 'app') {
+        // Bare wake: prompt only — FloatingMic conversation mode listens next.
+        if (!trimmed) {
+          await naviVoice.speak('Oui ? Que voulez-vous faire ?');
+          return;
+        }
+
+        if (action?.type === 'navigate' && action.url) {
+          const site = action.site || action.url;
+          getNaviContextManager().switchSite(site, action.url);
+          await naviVoice.speak(`J'ouvre ${site}`);
+          const result = await submitUserTurn(`Va sur ${action.url}`, {
+            interactionMode: 'voice',
+            sttCorrected: true,
+          });
+          if (result?.started === 'handoff') router.push('/(tabs)/');
+          return;
+        }
+
+        const result = await submitUserTurn(trimmed, {
+          interactionMode: 'voice',
+          sttCorrected: true,
+        });
+        if (result?.started === 'handoff') router.push('/(tabs)/');
+      }
+    },
+    [skipGamesToAuth, onMiniGamesFinished]
+  );
+
   if (initializing) {
-    // The very first frame, before anything is known about the user. It uses
-    // the theme's own background so a cold launch into dark mode does not flash
-    // a bright panel before the app resolves.
     return (
       <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: colors.background }}>
         <ActivityIndicator size="large" color={colors.primary} />
@@ -148,57 +338,56 @@ function RootNavigator() {
     );
   }
 
-  if (step === 'welcome') {
-    return <NaviWelcomeScreen onGetStarted={() => setStep('miniGames')} />;
-  }
-
-  if (step === 'miniGames') {
-    return (
-      <MiniGamesOnboarding
-        userId={userIdRef.current}
-        onSessionFinished={onMiniGamesFinished}
-      />
-    );
-  }
-
-  if (step === 'auth') {
-    return <NaviAuthScreen onLogin={() => {}} />;
-  }
-
   return (
     <>
-      {/* Observes touches across every native screen in the capture phase, so
-          rates have an honest denominator on tabs with no WebView. */}
-      <NaviTouchCapture>
-        <Stack screenOptions={{ headerShown: false }}>
-          <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-        </Stack>
-      </NaviTouchCapture>
-      {/* THE MICROPHONE IS NOW WIRED TO SOMETHING.
-          This used to be `naviVoice.speak("Tu as dit : " + text)` — Navi
-          repeated the command back and did nothing with it. Every spoken
-          instruction in the app died on this line.
+      {step === 'welcome' ? (
+        <NaviWelcomeScreen
+          onGetStarted={() => setStep('miniGames')}
+          onSkipToAuth={skipGamesToAuth}
+        />
+      ) : null}
 
-          `submitUserTurn` decides where the words belong: a question the browser
-          agent is waiting on, a follow-up for the page it is working on, or a
-          new request for Agent 5. When it starts a task and the Navigator tab is
-          not mounted, the task is left in the handoff singleton and the user is
-          taken there — otherwise the agent would begin on a WebView nobody is
-          looking at. */}
+      {step === 'miniGames' ? (
+        <MiniGamesOnboarding
+          userId={userIdRef.current}
+          onSessionFinished={onMiniGamesFinished}
+        />
+      ) : null}
+
+      {step === 'auth' ? (
+        <NaviAuthScreen
+          ref={authRef}
+          onLogin={async () => {
+            authRef.current?.stopVoiceGuide?.();
+            const { data } = await supabase.auth.getSession();
+            if (data?.session) {
+              await goToPostAuthStep(data.session);
+            } else {
+              setStep('app');
+            }
+          }}
+        />
+      ) : null}
+
+      {step === 'app' ? (
+        <>
+          <NaviTouchCapture>
+            <Stack screenOptions={{ headerShown: false }}>
+              <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+            </Stack>
+          </NaviTouchCapture>
+          <NaviUserStateBackground />
+          <NaviAdaptationPrompt />
+        </>
+      ) : null}
+
+      {/* Wake + mic on every step; conversation loop only in the main app. */}
       <NaviFloatingMic
         style={{}}
-        onVoiceResult={async (text) => {
-          const result = await submitUserTurn(text, { interactionMode: 'voice' });
-          if (result?.started === 'handoff') router.push('/(tabs)/');
-        }}
+        onVoiceResult={handleGlobalVoice}
+        enableConversation={step === 'app'}
       />
-      {/* Eye tracking is off: it held the front camera open for the whole
-          session and streamed frames to a hardcoded LAN websocket. Re-mount
-          <NaviEyeTrackingBackground /> here to turn it back on. */}
-      <NaviUserStateBackground />
-      {/* Profiling proposes; the user disposes. Mounted last so it floats over
-          whatever is on screen, and it never interrupts an active game. */}
-      <NaviAdaptationPrompt />
+      <VoiceStatusIndicator />
     </>
   );
 }

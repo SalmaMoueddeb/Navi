@@ -35,6 +35,28 @@ MAX_ELEMENTS = 400
 MAX_HISTORY = 40
 
 
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "oui", "on"):
+        return True
+    if text in ("0", "false", "no", "non", "off"):
+        return False
+    return default
+
+
+def _clip(value: Any, max_len: int, default: str = "") -> str:
+    if value is None:
+        return default
+    text = str(value)
+    return text if len(text) <= max_len else text[:max_len]
+
+
 class PageElement(BaseModel):
     """
     Tolerant on purpose. A single null `label` from the WebView used to 422 the
@@ -50,11 +72,13 @@ class PageElement(BaseModel):
     role: Optional[str] = None
     name: Optional[str] = None
     label: str = ""
+    placeholder: Optional[str] = None
     # Whether, and how much — never what. See the module docstring.
     filled: bool = False
     valueLength: int = 0
     # <select> option index for the device no-progress fingerprint. Never text.
     selectedIndex: int = -1
+    required: bool = False
     sensitive: bool = False
     disabled: bool = False
     inViewport: bool = True
@@ -63,30 +87,26 @@ class PageElement(BaseModel):
     @field_validator("ref", mode="before")
     @classmethod
     def _ref(cls, value: Any) -> str:
-        if value is None:
-            return ""
-        return str(value)
+        return _clip(value, 80, "")
 
     @field_validator("tag", mode="before")
     @classmethod
     def _tag(cls, value: Any) -> str:
         if value is None or value == "":
             return "div"
-        return str(value)
+        return _clip(value, 40, "div")
 
     @field_validator("label", mode="before")
     @classmethod
     def _label(cls, value: Any) -> str:
-        if value is None:
-            return ""
-        return str(value)
+        return _clip(value, 300, "")
 
-    @field_validator("type", "role", "name", "href", mode="before")
+    @field_validator("type", "role", "name", "href", "placeholder", mode="before")
     @classmethod
     def _optional_str(cls, value: Any) -> Optional[str]:
         if value is None or value == "":
             return None
-        return str(value)
+        return _clip(value, 300, "") or None
 
     @field_validator("valueLength", mode="before")
     @classmethod
@@ -107,6 +127,16 @@ class PageElement(BaseModel):
             return int(value)
         except (TypeError, ValueError):
             return -1
+
+    @field_validator("filled", "sensitive", "disabled", "required", mode="before")
+    @classmethod
+    def _bools_false(cls, value: Any) -> bool:
+        return _as_bool(value, False)
+
+    @field_validator("inViewport", mode="before")
+    @classmethod
+    def _bool_viewport(cls, value: Any) -> bool:
+        return _as_bool(value, True)
 
 
 class PageSnapshot(BaseModel):
@@ -130,13 +160,42 @@ class TaskClassification(BaseModel):
 
     model_config = {"extra": "ignore"}
 
-    status: str
-    intent_type: str
+    status: str = "feasible"
+    intent_type: str = "specific_task"
     target_site: Optional[str] = None
     task_description: Optional[str] = None
     parameters: dict[str, str] = Field(default_factory=dict)
     confidence: float = 0.0
     message_for_user: Optional[str] = None
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _status(cls, value: Any) -> str:
+        text = _clip(value, 40, "feasible").strip() or "feasible"
+        return text
+
+    @field_validator("intent_type", mode="before")
+    @classmethod
+    def _intent_type(cls, value: Any) -> str:
+        text = _clip(value, 40, "specific_task").strip() or "specific_task"
+        return text
+
+    @field_validator("target_site", "task_description", "message_for_user", mode="before")
+    @classmethod
+    def _optional_task_str(cls, value: Any) -> Optional[str]:
+        if value is None or value == "":
+            return None
+        return _clip(value, 300, "") or None
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _confidence(cls, value: Any) -> float:
+        if value is None or value == "":
+            return 0.0
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
 
     @field_validator("parameters", mode="before")
     @classmethod
@@ -154,7 +213,7 @@ class TaskClassification(BaseModel):
             else:
                 text = str(raw).strip()
             if text:
-                clean[str(key)] = text
+                clean[_clip(key, 80, "param") or "param"] = _clip(text, 500, "")
         return clean
 
 
@@ -168,9 +227,26 @@ class FieldBinding(BaseModel):
     for it to leak.
     """
 
-    key: str = Field(max_length=80)
-    ref: str = Field(max_length=20)
-    label: str = Field(default="", max_length=120)
+    key: str = ""
+    ref: str = ""
+    label: str = ""
+
+    @field_validator("key", mode="before")
+    @classmethod
+    def _key(cls, value: Any) -> str:
+        return _clip(value, 80, "")
+
+    @field_validator("ref", mode="before")
+    @classmethod
+    def _ref(cls, value: Any) -> str:
+        # Was max_length=20 — real WebView refs occasionally exceed that and
+        # 422'd the whole plan at step 0.
+        return _clip(value, 80, "")
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _label(cls, value: Any) -> str:
+        return _clip(value, 200, "")
 
 
 class PlanRequest(BaseModel):
@@ -188,11 +264,46 @@ class PlanRequest(BaseModel):
     # structure the device derived; this is the one field a person typed. The
     # cap is well past any real instruction and well short of anything that
     # could crowd the page out of the prompt.
-    user_input: Optional[str] = Field(default=None, max_length=500)
+    user_input: Optional[str] = None
     # Which authorised parameter belongs in which field, worked out on the device
     # from the labels in the snapshot. Names and refs only — the values are
     # already in `task` and do not need sending twice.
     field_bindings: list[FieldBinding] = Field(default_factory=list, max_length=30)
+    # A base64 JPEG of the visible page, when the device judged the text snapshot
+    # was not enough. Optional by construction: a client that never sends one
+    # gets exactly today's behaviour.
+    #
+    # NOT SENT EVERY STEP. A picture per step would cost more than the rate limit
+    # it is meant to relieve — the device sends it when the element list is
+    # ambiguous or an action repeated. See `NaviBrowserAgent`.
+    screenshot: Optional[str] = None
+
+    @field_validator("user_input", mode="before")
+    @classmethod
+    def _user_input(cls, value: Any) -> Optional[str]:
+        if value is None or value == "":
+            return None
+        return _clip(value, 500, "") or None
+
+    @field_validator("screenshot", mode="before")
+    @classmethod
+    def _screenshot(cls, value: Any) -> Optional[str]:
+        if value is None or value == "":
+            return None
+        # Drop oversized screenshots rather than 422 the whole plan — the
+        # text snapshot is still enough to attempt a step.
+        text = str(value)
+        if len(text) > 1_500_000:
+            print("[navi-agent] plan_screenshot_dropped", {"chars": len(text)})
+            return None
+        return text
+
+    @field_validator("field_bindings", mode="before")
+    @classmethod
+    def _bindings(cls, value: Any) -> list:
+        if not isinstance(value, list):
+            return []
+        return value[:30]
 
 
 @router.post("/browser/plan")
@@ -214,6 +325,7 @@ async def plan_step(
             analysis=payload.analysis,
             user_input=payload.user_input,
             field_bindings=[binding.model_dump() for binding in payload.field_bindings],
+            screenshot=payload.screenshot,
         )
     except browser_planner.PlanRefused as refused:
         # 200, not 4xx. The client asked a reasonable question and got a real

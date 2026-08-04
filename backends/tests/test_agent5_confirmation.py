@@ -117,13 +117,25 @@ def test_a_plain_search_is_feasible_on_the_first_turn(agent):
     assert result["target_site"] == "example.com"
 
 
-def test_an_engaging_task_still_asks_first(agent):
+def test_an_engaging_task_on_a_named_site_starts_without_asking(agent):
+    """
+    THE RULE, DELIBERATELY CHANGED. « réserve un hôtel à Lyon sur example.com »
+    names the site and the action. Asking « je réserve sur example.com ? » is
+    repeating the user's own sentence back at them — and the mytek log showed the
+    cost: three `needs_clarification` turns before one `feasible`, for a request
+    that was complete on the first turn.
+
+    WHAT MAKES THIS SAFE, and it is not this file: `agentGuards.TERMINAL_PATTERNS`
+    stops the agent before pay / commander / valider la commande on every single
+    step, on the device. This changes when the agent STARTS, never what it may
+    finish. The worst case is a filled-in booking form handed back at the pay
+    button, which is the product working.
+    """
     result = agent._ensure_site_and_confirmation(
         feasible(task_description="book_hotel"), "réserve un hôtel à Lyon"
     )
-    assert result["status"] == "needs_clarification"
-    assert result["message_for_user"], "a question the user cannot read is not a question"
-    assert agent.pending_confirmation is not None
+    assert result["status"] == "feasible"
+    assert agent.pending_confirmation is None
 
 
 def test_low_confidence_asks_even_for_a_read_only_task(agent):
@@ -134,11 +146,8 @@ def test_low_confidence_asks_even_for_a_read_only_task(agent):
     assert result["status"] == "needs_clarification"
 
 
-def test_a_guessed_site_asks_even_for_a_read_only_task(monkeypatch):
-    """
-    "Je vais chercher ça sur X" with no way to say "non, plutôt Y" is worse
-    than asking, however safe the task is.
-    """
+def _guessing_agent(monkeypatch):
+    """An Agent 5 that picks the site itself, because the user named none."""
     import agent5 as agent5_module
 
     monkeypatch.setattr(agent5_module, "search_api_configured", lambda: True)
@@ -147,19 +156,50 @@ def test_a_guessed_site_asks_even_for_a_read_only_task(monkeypatch):
         "search_recommendations",
         lambda basis, kind="site": [{"domain": "boutique-a.com"}, {"domain": "boutique-b.com"}],
     )
-    agent = Agent5(use_llm=False)
+    return Agent5(use_llm=False)
+
+
+def test_a_guessed_site_no_longer_blocks_a_read_only_search(monkeypatch):
+    """
+    NARROWED. A question here bought nothing: the user watches the site open and
+    the results arrive, and « non, plutôt sur X » still redirects afterwards. It
+    was costing a round trip on the commonest request in the app.
+    """
+    agent = _guessing_agent(monkeypatch)
 
     result = agent._ensure_site_and_confirmation(
         feasible(target_site=None), "je cherche un sac"
     )
+    assert result["status"] == "feasible"
+    assert result["target_site"] == "boutique-a.com"
+
+
+def test_a_guessed_site_still_asks_when_the_task_engages(monkeypatch):
+    """
+    THE HALF THAT STAYS. Navi choosing where to spend the user's money, with no
+    way for them to say "non, plutôt Y", is the case the confirmation exists for.
+    Read-only lost its question; this did not.
+    """
+    agent = _guessing_agent(monkeypatch)
+
+    result = agent._ensure_site_and_confirmation(
+        feasible(target_site=None, task_description="book_hotel"), "réserve un hôtel"
+    )
     assert result["status"] == "needs_clarification"
     assert result["target_site"] == "boutique-a.com"
     assert "boutique-b.com" in result["proposed_options"]
+    assert agent.pending_confirmation is not None
 
 
-def test_confirming_finalizes_and_clears_the_pending_state(agent):
+def test_confirming_finalizes_and_clears_the_pending_state(monkeypatch):
+    """
+    The confirmation MECHANISM, which is unchanged — only what triggers it moved.
+    The fixture is now an engaging task on a *guessed* site, because that is what
+    still produces a pending confirmation to finalise.
+    """
+    agent = _guessing_agent(monkeypatch)
     agent._ensure_site_and_confirmation(
-        feasible(task_description="book_hotel"), "réserve un hôtel"
+        feasible(target_site=None, task_description="book_hotel"), "réserve un hôtel"
     )
     assert agent.pending_confirmation is not None
 
@@ -252,6 +292,7 @@ def test_french_navigation_is_recognised(text):
         ("un billet de train pour Paris", "train"),
         ("commander à manger", "food"),
         ("je cherche un vol pour Tunis", "flight"),
+        ("je cherche un aspirateur sur boulanger", "electronics"),
     ],
 )
 def test_french_task_categories_are_detected(text, expected):

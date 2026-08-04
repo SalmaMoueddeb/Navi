@@ -48,10 +48,27 @@ import { naviRequest } from '@/lib/naviApi';
 import { naviConfig } from '@/lib/naviConfig';
 import { claimBusy } from '@/lib/naviBusy';
 import { analyzePage } from '@/services/NaviPageAnalysis';
-import { admitTask, admitUserValue, checkAction } from '@/services/calculations/agentGuards';
+import { admitTask, admitUserValue, checkAction, isSameSite } from '@/services/calculations/agentGuards';
 import { detectChallenge } from '@/services/calculations/challengeDetection';
+import { findConsentButton } from '@/services/calculations/consentBanner';
+import {
+  evaluateActionQuality,
+  evaluateActionResult,
+} from '@/services/calculations/actionEvaluation';
+import { suggestRecovery } from '@/services/calculations/recoveryStrategies';
+import { narrateAction } from '@/services/calculations/actionNarration';
+import {
+  estimateStepBudgetFromInstruction,
+  goalShape,
+} from '@/services/calculations/estimateStepBudget';
 import { bindFields } from '@/services/calculations/fieldBinding';
 import {
+  detectCheapestIntent,
+  normalizeShoppingFollowUp,
+  suggestShoppingAction,
+} from '@/services/calculations/shoppingHeuristics';
+import {
+  actionKey,
   countsAsProgress,
   trackRepeat,
   REPEAT_ACTION_LIMIT,
@@ -61,6 +78,12 @@ import {
   fingerprintShort,
   pageFingerprint,
 } from '@/services/calculations/pageFingerprint';
+import {
+  actionStatusMessage,
+  planFailureMessage,
+  unreadPageMessage,
+} from '@/services/calculations/agentMessages';
+import { capElementsForPlan } from '@/services/calculations/snapshotCap';
 import { waitForSnapshot } from '@/services/calculations/snapshotReadiness';
 import { frenchTaskLabel } from '@/services/calculations/taskLabels';
 import {
@@ -77,6 +100,11 @@ export const STEP_BUDGET = 16;
 export const NO_PROGRESS_LIMIT = 3;
 const SNAPSHOT_TIMEOUT_MS = 5000;
 const ACTION_TIMEOUT_MS = 8000;
+
+// How often to check whether the page navigated out from under an in-flight
+// action. Cheap — it reads a ref the host already maintains — and it turns an
+// eight-second dead wait into a quarter of a second with a true reason.
+const ACTION_NAV_POLL_MS = 250;
 const SETTLE_MS = 700;
 
 /**
@@ -105,72 +133,27 @@ export const ASK_BUDGET = 6;
 // How long the FIRST plan will wait for Agent 6. Deliberately short: the user is
 // watching the page, and a still screen reads as a hang. Missing the deadline
 // costs the first step its page analysis, nothing more.
-const ANALYSIS_WAIT_MS = 2500;
+const ANALYSIS_WAIT_MS = 5000;
+/** Consecutive planner `wait` actions before asking the user clearly. */
+const MAX_CONSECUTIVE_WAITS = 3;
+
+// At or below this many addressable elements, the text snapshot has almost
+// certainly missed the page — an app rendering its own controls, or content
+// inside an iframe, which the DOM walk cannot see. That is when a picture is
+// worth its cost.
+const VISION_SPARSE_ELEMENTS = 4;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** Snapshot failure copy that names the cause without sounding like the page is blank. */
-function unreadPageMessage(snapshot, navigationError = null) {
-  // NAME THE REAL CAUSE WHEN IT IS KNOWN.
-  //
-  // « le script n'a pas répondu » was shown for a page that had returned HTTP
-  // 503 — technically true, actively misleading, and it points the user at Navi
-  // when the site is down. The host sees the status; the agent just had no way
-  // to hear about it.
-  if (navigationError) {
-    const { status, description } = navigationError;
-    if (status && status >= 500) {
-      return `Le site a répondu « erreur ${status} ». Ce n’est pas vous — réessayez dans un moment.`;
-    }
-    if (status === 404) {
-      return 'Cette page n’existe pas (erreur 404). Voulez-vous que je revienne en arrière ?';
-    }
-    if (status && status >= 400) {
-      return `Le site a refusé la page (erreur ${status}). Vous pouvez continuer à la main.`;
-    }
-    return `La page ne s’est pas chargée${description ? ` (${description})` : ''}. Vous pouvez réessayer.`;
-  }
+// The two user-facing failure sentences live in ./calculations/agentMessages
+// so `npm run check` can assert them under bare node. They are the last line
+// between an internal diagnostic and a person — a FastAPI detail string in
+// English once reached a French user through here — so they were the code
+// that most needed a test and was the least testable.
 
-  if (!snapshot) {
-    return (
-      'Navi n’a pas pu se brancher sur cette page (le script n’a pas répondu). ' +
-      'Vous pouvez continuer à la main.'
-    );
-  }
-  if (snapshot.error) {
-    return (
-      'Navi a vu la page mais n’a pas pu en lire les boutons. ' +
-      'Vous pouvez continuer à la main.'
-    );
-  }
-  return 'Navi n’arrive pas à lire cette page. Vous pouvez continuer à la main.';
-}
 
-/** Accurate French for a failed /browser/plan call — not one catch-all. */
-function planFailureMessage(error) {
-  const msg = String(error?.message || '');
-  const status = error?.status;
-  if (msg.includes('Timeout') || msg === 'Timeout') {
-    return (
-      'La planification a pris trop de temps. ' +
-      'La page est toujours là — vous pouvez continuer à la main ou réessayer.'
-    );
-  }
-  if (status && status >= 500) {
-    return (
-      'Le serveur de planification est indisponible pour le moment. ' +
-      'La page n’a pas été laissée à moitié — vous pouvez continuer à la main.'
-    );
-  }
-  if (error?.retryable && !status) {
-    return (
-      'Le réseau a coupé. Navi s’arrête — la page n’a pas été laissée à moitié sans le dire.'
-    );
-  }
-  return `Navi n’a pas pu planifier l’étape suivante : ${msg || 'erreur'}.`;
-}
 
 /**
  * The human name of the element an action targets, for a question about it.
@@ -202,16 +185,27 @@ export class NaviBrowserAgent {
     // host puts it in the conversation; the answer comes back through
     // `continueWithUserInput`. Without this the question was set as a status
     // string on a floating sheet and there was nowhere to reply to it.
+    // `async () => base64 JPEG | null`. Supplied by the host, which owns the
+    // WebView ref that `react-native-view-shot` captures. Absent (Expo Go, or a
+    // build without the native module) means the planner works from text alone,
+    // exactly as it did before vision existed.
+    captureScreenshot,
     onAskUser,
     // Called with the result of a run the USER restarted (`_resume`), which
     // `start`'s caller is no longer awaiting — it returned turns ago. Without
     // it, every follow-up instruction would finish silently.
     onFollowUp,
-    // `() => ({status, description}) | null` — the last failed navigation, from
-    // the host's own `onHttpError` / `onError`. The agent cannot see WebView
-    // events; without this it waits out a 15s snapshot budget on a page that
-    // returned 503 and then blames its own script.
+    // `() => ({status, description, botBlocked}) | null` — the last failed
+    // navigation, from the host's own `onHttpError` / `onError`. The agent
+    // cannot see WebView events; without this it waits out a 15s snapshot
+    // budget on a page that returned 503 and then blames its own script.
     getNavigationError,
+    // Clears a soft HTTP failure so the loop can retry after the user unblocks
+    // the page (403 / captcha). Without this, `isPageDead` keeps returning true.
+    clearNavigationError,
+    // `() => string | null` — URL currently shown in the WebView. Used to skip a
+    // forced reload when the page is already on the authorised site.
+    getCurrentUrl,
     stepBudget = STEP_BUDGET,
     // The outline drawn around the element the agent is about to touch. Passed
     // in because the injected script runs inside the page and cannot reach
@@ -222,9 +216,12 @@ export class NaviBrowserAgent {
     this.inject = inject;
     this.navigate = navigate;
     this.onStateChange = onStateChange;
+    this.captureScreenshot = captureScreenshot;
     this.onAskUser = onAskUser;
     this.onFollowUp = onFollowUp;
     this.getNavigationError = getNavigationError;
+    this.clearNavigationError = clearNavigationError;
+    this.getCurrentUrl = getCurrentUrl;
     this.stepBudget = Math.min(STEP_BUDGET, Math.max(1, Number(stepBudget) || STEP_BUDGET));
     this.highlightColor = highlightColor;
 
@@ -240,12 +237,14 @@ export class NaviBrowserAgent {
     this._pendingSnapshots = new Map();
     this._pendingAction = null;
     this._analysisPromise = null;
+    this._analysisUrl = null;
     this._paused = false;
     this._stopped = false;
     this._pauseWaiters = [];
     this._history = [];
     this._analysis = null;
     this._task = null;
+    this._consecutiveWaits = 0;
     this._agent5Output = null;
     this._status = 'idle';
     this._lastMessage = null;
@@ -271,9 +270,21 @@ export class NaviBrowserAgent {
     // One retry question after a false "stuck" — not a loop of the same ask.
     this._stuckOfferedRetry = false;
     this._planTransientRetried = false;
+    this._shoppingQueryTyped = false;
+    this._shoppingSearchSubmitted = false;
     // Asked at most once per session: a second round of "what goes in this box?"
     // means the first answer did not help, and repeating it will not either.
     this._askedForMissingFields = false;
+    // Which page's consent banner has already been dealt with. Per URL, so a
+    // second site in the same session gets its own single attempt.
+    this._consentTriedFor = null;
+    // How many times each distinct action has been attempted this run, keyed
+    // by `actionKey`. Cleared whenever the page genuinely moves.
+    this._actionAttempts = new Map();
+    // Set by a recovery; read once by the next plan's screenshot decision.
+    this._forceVisionNextPlan = false;
+    this._currentAction = null;
+    this._currentActionType = null;
     // True while `_runLoop` is executing, whether or not it is parked on a
     // question. Distinguishes "busy" from "finished but resumable".
     this._looping = false;
@@ -315,6 +326,10 @@ export class NaviBrowserAgent {
       // `status === 'awaiting_user'`, which is also set by the pre-payment stop
       // — a state where there is nothing to answer.
       awaitingUser: this.isAwaitingUser,
+      // What the agent is doing, in words. The dock header renders this beside
+      // the counter — a number alone cannot distinguish working from stuck.
+      currentAction: this._currentAction,
+      currentActionType: this._currentActionType,
       question: this._pendingQuestion,
       canContinue: this.canContinue,
     };
@@ -475,6 +490,56 @@ export class NaviBrowserAgent {
     return false;
   }
 
+  /**
+   * A screenshot, but only when the text snapshot has run out of answers.
+   *
+   * WHY NOT EVERY STEP. A picture per step costs latency and rate limit on every
+   * plan, and most steps are unambiguous — a labelled search box needs no
+   * photograph. Sending one always would undo the concurrency work that stopped
+   * the 429s.
+   *
+   * THE TWO SIGNALS THAT THE TEXT IS NOT ENOUGH:
+   *
+   *   Almost nothing addressable. The DOM walk only sees elements matching
+   *   INTERACTIVE in the top document — so an app that renders its own controls,
+   *   or a page whose content is inside an iframe, looks nearly empty. That is
+   *   precisely when a picture carries everything the list does not.
+   *
+   *   The planner repeating itself. An action proposed twice is the planner
+   *   saying, in the only way it can, that it cannot tell what changed.
+   */
+  async _screenshotIfAmbiguous(snapshot, repeatStreak) {
+    if (!this.captureScreenshot) return null;
+
+    const count = (snapshot?.elements || []).length;
+    const sparse = count <= VISION_SPARSE_ELEMENTS;
+    const stuck = repeatStreak > 0;
+    // A recovery asked for one: the last click succeeded and moved nothing,
+    // which is the signature of an overlay or a widget that ignores synthetic
+    // events. Consumed here so it applies to exactly one plan — leaving it set
+    // would put a screenshot on every remaining step of the run.
+    const forced = this._forceVisionNextPlan;
+    this._forceVisionNextPlan = false;
+
+    if (!sparse && !stuck && !forced) return null;
+
+    try {
+      const shot = await this.captureScreenshot();
+      this._debug('vision_capture', {
+        reason: forced ? 'no_effect' : stuck ? 'repeat' : 'sparse_page',
+        elements: count,
+        kb: shot ? Math.round(shot.length / 1024) : 0,
+      });
+      return shot || null;
+    } catch (error) {
+      // Vision is an enhancement. Losing it must never cost a step.
+      this._debug('vision_capture_failed', {
+        error: String(error?.message || error).slice(0, 120),
+      });
+      return null;
+    }
+  }
+
   _requestSnapshot(mode = 'elements', timeoutMs = SNAPSHOT_TIMEOUT_MS) {
     return new Promise((resolve) => {
       const requestId = `snap-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -548,11 +613,38 @@ export class NaviBrowserAgent {
       const result = await analyzePage(snapshot, {
         userIntent: this._task?.taskDescription || null,
       });
-      return result?.ok ? result.analysis : null;
+      if (result?.ok && result.analysis) {
+        this._analysisUrl = snapshot.url || this.getCurrentUrl?.() || null;
+        return result.analysis;
+      }
+      return null;
     } catch {
       // Analysis is an enhancement. Losing it must never end the session.
       return null;
     }
+  }
+
+  /**
+   * Re-run Agent 6 when the page URL changed (navigate / in-site link).
+   * Fire-and-forget into `_analysisPromise` so the loop can settle briefly.
+   */
+  _refreshAnalysisIfUrlChanged(currentUrl) {
+    const url = String(currentUrl || this.getCurrentUrl?.() || '').trim();
+    if (!url) return;
+    const prev = String(this._analysisUrl || '').trim();
+    if (prev === url) return;
+    if (!prev) {
+      // First URL sighting — do not cancel the landing analysis already in flight.
+      this._analysisUrl = url;
+      if (!this._analysisPromise && this._analysis == null) {
+        this._analysisPromise = this._fetchAnalysis();
+      }
+      return;
+    }
+    // Real navigation / in-site URL change.
+    this._analysis = null;
+    this._analysisUrl = url;
+    this._analysisPromise = this._fetchAnalysis();
   }
 
   /**
@@ -573,27 +665,70 @@ export class NaviBrowserAgent {
     // Record the result whenever it lands, including long after the wait below
     // gave up. That is what lets step 2 have the analysis when step 1 could not.
     pending.then((late) => {
-      if (this._analysis == null) this._analysis = late;
+      if (late != null && this._analysis == null) this._analysis = late;
     });
 
-    await Promise.race([
-      pending,
-      new Promise((resolve) => setTimeout(resolve, ANALYSIS_WAIT_MS)),
+    const raced = await Promise.race([
+      pending.then((value) => ({ value })),
+      new Promise((resolve) => setTimeout(() => resolve({ value: undefined }), ANALYSIS_WAIT_MS)),
     ]);
+    if (raced?.value != null && this._analysis == null) {
+      this._analysis = raced.value;
+    }
   }
 
+  /**
+   * Perform one action in the page, and know why if no answer comes back.
+   *
+   * THE EIGHT SECONDS THIS RECOVERS. A `scrollTo` was injected at the exact
+   * moment the page navigated away (a 403 on a new URL, mid-flight). The script
+   * went into a document that was being torn down, no result was ever posted,
+   * and the loop sat out the full `ACTION_TIMEOUT_MS` before reporting a bare
+   * `timeout` — a word that says nothing about what happened and sent the
+   * planner looking in the wrong place.
+   *
+   * Navigation is observable, so it is now watched: the wait ends as soon as the
+   * URL changes, and the result says `navigated` instead of `timeout`. The
+   * distinction matters to the planner — a navigated action usually DID work.
+   */
   _performAction(action) {
     return new Promise((resolve) => {
       const requestId = `act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      this._pendingAction = resolve;
+      const startedAt = this.getCurrentUrl?.() || null;
+      let watcher = null;
+      let timer = null;
+      let settled = false;
+
+      // A flag rather than an identity check on `_pendingAction`: `handleMessage`
+      // nulls that field before calling it, so comparing against it would make
+      // the real result the one outcome that never lands.
+      const settle = (outcome) => {
+        if (settled) return;
+        settled = true;
+        if (this._pendingAction === deliver) this._pendingAction = null;
+        if (watcher) clearInterval(watcher);
+        if (timer) clearTimeout(timer);
+        resolve(outcome);
+      };
+
+      const deliver = (payload) => settle(payload);
+      this._pendingAction = deliver;
       if (action.ref) this.inject?.(highlightJs(action.ref, this.highlightColor));
       this.inject?.(performActionJs(requestId, action));
-      setTimeout(() => {
-        if (this._pendingAction === resolve) {
-          this._pendingAction = null;
-          resolve({ ok: false, error: 'timeout' });
-        }
-      }, ACTION_TIMEOUT_MS);
+
+      // Cheap poll rather than new plumbing: the host already exposes the
+      // current URL for `reused_page`, and this needs no extra callback wiring
+      // on a path that is easy to get wrong.
+      if (startedAt && this.getCurrentUrl) {
+        watcher = setInterval(() => {
+          const now = this.getCurrentUrl?.();
+          if (now && now !== startedAt) {
+            settle({ ok: true, changed: true, error: null, navigated: true });
+          }
+        }, ACTION_NAV_POLL_MS);
+      }
+
+      timer = setTimeout(() => settle({ ok: false, error: 'timeout' }), ACTION_TIMEOUT_MS);
     });
   }
 
@@ -712,7 +847,25 @@ export class NaviBrowserAgent {
       ok: !!result?.ok,
       error: result?.error ?? null,
       blocked,
+      source: action?.source || null,
+      // DID IT ACTUALLY DO ANYTHING? `ok` only says the call ran. `changed` says
+      // the text stuck, or the click moved something — the distinction between
+      // "I typed it" and "I typed it and the field reverted", which is precisely
+      // the loop the planner could not see itself in. `false` and `undefined`
+      // are different: undefined means the action does not report it.
+      changed: typeof result?.changed === 'boolean' ? result.changed : null,
     });
+
+    // Shopping heuristic progress flags (history never stores typed characters).
+    if (result?.ok && action?.source === 'shopping_heuristic') {
+      if (action.type === 'type') this._shoppingQueryTyped = true;
+      if (
+        action.type === 'submit' ||
+        (action.type === 'click' && /lancer la recherche/i.test(String(action.why || '')))
+      ) {
+        this._shoppingSearchSubmitted = true;
+      }
+    }
   }
 
   async _askUser(question) {
@@ -793,9 +946,17 @@ export class NaviBrowserAgent {
    * `NaviBrowserConversation`.
    */
   continueWithUserInput(text) {
-    const trimmed = String(text || '').trim();
+    const cleaned = normalizeShoppingFollowUp(String(text || '').trim());
+    const trimmed = cleaned;
     if (!trimmed) return 'ignored';
     if (this._stopped) return 'unavailable';
+
+    // Structured shopping intent so heuristics + planner see "moins cher"
+    // even when the user typed "moins couteaux".
+    if (detectCheapestIntent(trimmed) && this._task?.parameters) {
+      this._task.parameters = { ...this._task.parameters, tri: 'moins cher' };
+      this._authorizeUserValue('moins cher');
+    }
 
     this._pendingUserInput = trimmed;
     this._authorizeUserValue(trimmed);
@@ -828,6 +989,12 @@ export class NaviBrowserAgent {
     // and the fifth gets none — the budget exists to bound one goal, not a
     // whole session.
     this._steps = 0;
+    // Recompute the ceiling from THIS instruction. A session that opened as
+    // « va sur X » (navigate → 3) must not keep that ceiling when the user then
+    // asks to search for a hotel.
+    this.stepBudget = estimateStepBudgetFromInstruction(instruction, this._agent5Output);
+    this._rateLimitRetries = 0;
+    this._planTransientRetried = false;
     this._releaseBusy = this._releaseBusy || claimBusy('browser-agent');
     this._setStatus('running', `Navi reprend : « ${instruction} »`);
     const result = await this._runLoop();
@@ -879,35 +1046,49 @@ export class NaviBrowserAgent {
     // additions this session made to it.
     this._asksUsed = 0;
     this._userValueCount = 0;
+    this._consecutiveWaits = 0;
+    this._analysisUrl = analysis?.url || null;
     this._pendingUserInput = null;
+    this._shoppingQueryTyped = false;
+    this._shoppingSearchSubmitted = false;
     this._pendingQuestion = null;
     this._stuckOfferedRetry = false;
     this._planTransientRetried = false;
+    this._rateLimitRetries = 0;
     // Asked at most once per session: a second round of "what goes in this box?"
     // means the first answer did not help, and repeating it will not either.
     this._askedForMissingFields = false;
+    // Which page's consent banner has already been dealt with. Per URL, so a
+    // second site in the same session gets its own single attempt.
+    this._consentTriedFor = null;
+    // How many times each distinct action has been attempted this run, keyed
+    // by `actionKey`. Cleared whenever the page genuinely moves.
+    this._actionAttempts = new Map();
+    // Set by a recovery; read once by the next plan's screenshot decision.
+    this._forceVisionNextPlan = false;
     this._releaseBusy = claimBusy('browser-agent');
 
-    // `direct_navigation` used to stop here, on the reasoning that Agent 5 had
-    // decided there was nothing to do beyond arriving. It never actually ran:
-    // `admitTask` requires a known task type, and a bare "va sur med.tn" carries
-    // none, so the session was refused before reaching this line.
-    //
-    // Now that such a request is admitted (Agent 5 fills `search_general`), it
-    // continues into the planner rather than stopping at the door — arriving on
-    // a site the user asked for is the START of what they wanted, not the end of
-    // it. `checkAction` still vets every step, and the stop-before-payment rule
-    // is unchanged, so an open-ended goal cannot spend anything.
+    // « va sur X » with no parameters: open the site and stop. Continuing into
+    // the planner used to make sense when stopping meant the session was over;
+    // `continueWithUserInput` now re-enters in place with a budget sized for the
+    // follow-up. Planning with nothing to type produced empty_value at step 0
+    // and burned rate-limit quota for no gain.
+    if (goalShape(agent5Output) === 'navigate') {
+      this._setStatus('running', `J’ouvre ${this._task.targetSite}…`);
+      await this._openTargetSite();
+      this._setStatus(
+        'done',
+        `${this._task.targetSite} est ouvert. Que voulez-vous faire ensuite ?`
+      );
+      return this.state;
+    }
+
     this._setStatus(
       'running',
       `Je m’occupe de ${frenchTaskLabel(this._task.taskDescription)}…`
     );
 
-    const startUrl = this._task.targetSite.startsWith('http')
-      ? this._task.targetSite
-      : `https://${this._task.targetSite}`;
-    this.navigate?.(startUrl);
-    await sleep(SETTLE_MS * 2);
+    await this._openTargetSite();
 
     // AGENT 6 ENTERS THE LOOP HERE.
     //
@@ -925,6 +1106,26 @@ export class NaviBrowserAgent {
     }
 
     return this._runLoop();
+  }
+
+  /**
+   * Navigate to the target site unless the WebView is already there.
+   *
+   * Forced reload used to wipe filtered result lists when a follow-up went
+   * through chat → new agent → start(). `isSameSite` is the same bound the
+   * guard already uses for planner navigations.
+   */
+  async _openTargetSite() {
+    const startUrl = this._task.targetSite.startsWith('http')
+      ? this._task.targetSite
+      : `https://${this._task.targetSite}`;
+    const current = this.getCurrentUrl?.() || null;
+    if (current && isSameSite(current, this._task.targetSite)) {
+      this._debug('reused_page', { url: String(current).slice(0, 120), site: this._task.targetSite });
+      return;
+    }
+    this.navigate?.(startUrl);
+    await sleep(SETTLE_MS * 2);
   }
 
   /**
@@ -959,7 +1160,10 @@ export class NaviBrowserAgent {
         // to describe only Agent 6's analysis, which is fetched once at session
         // start — so after a search, the "page context" sent to Agent 5 was the
         // landing page, and « qu'est-ce que tu as trouvé ? » was unanswerable.
-        if (snapshot && !snapshot.error) this._lastSnapshot = snapshot;
+        if (snapshot && !snapshot.error) {
+          this._lastSnapshot = snapshot;
+          this._refreshAnalysisIfUrlChanged(snapshot.url);
+        }
 
         if (!snapshot || snapshot.error) {
           // The budget is gone: the page loaded but never became scriptable.
@@ -971,7 +1175,25 @@ export class NaviBrowserAgent {
             outcome: !snapshot ? 'silence' : 'error',
             error: snapshot?.error ? String(snapshot.error).slice(0, 120) : null,
             httpStatus: navigationError?.status ?? null,
+            botBlocked: !!navigationError?.botBlocked,
           });
+
+          // 403 / bot wall: keep the session resumable (stealth.py CAPTCHA wait
+          // pattern). Hard-erroring at 0 steps left the user with a dead agent
+          // while the WebView still needed a human to clear the block.
+          const botBlocked =
+            navigationError?.botBlocked ||
+            navigationError?.status === 403;
+          if (botBlocked) {
+            const answer = await this._awaitUserInput(
+              'Le site bloque l’accès automatisé. Résolvez le blocage ou rechargez la page, puis dites-moi quand je peux reprendre.'
+            );
+            if (answer == null) break;
+            this.clearNavigationError?.();
+            unchangedStreak = 0;
+            continue;
+          }
+
           this._setStatus('error', unreadPageMessage(snapshot, navigationError));
           break;
         }
@@ -985,11 +1207,45 @@ export class NaviBrowserAgent {
         // planner going in circles, and this is not that) and it leaves the
         // session resumable, because "I've done it, continue" is the expected
         // next thing the user says.
+        // THE COOKIE BANNER, DISMISSED BEFORE ANYTHING ELSE IS ATTEMPTED.
+        //
+        // It is a full-screen overlay: until it is gone the real controls report
+        // `covered`, every planned action fails, and the loop reads the
+        // stillness as a stall. Handled here rather than by the planner because
+        // it is a rule, not a judgement — and a rule costs no round trip, no
+        // step of the budget and no slice of the rate limit.
+        //
+        // Once per page. If the banner is still there after a click it is not
+        // one this rule understands, and the planner gets its turn.
+        const consentKey = `${snapshot.url || ''}`;
+        if (this._consentTriedFor !== consentKey) {
+          const consent = findConsentButton(snapshot.elements || []);
+          if (consent) {
+            this._consentTriedFor = consentKey;
+            this._debug('consent_accept', { ref: consent.ref });
+            this._setStatus('running', 'Navi accepte les cookies pour vous…');
+            const consentResult = await this._performAction({
+              type: 'click',
+              ref: consent.ref,
+            });
+            this._recordStep({ type: 'click', ref: consent.ref }, consentResult);
+            await sleep(SETTLE_MS);
+            // Re-snapshot: the page underneath is a different page now.
+            continue;
+          }
+          this._consentTriedFor = consentKey;
+        }
+
         const wall = detectChallenge(snapshot);
         if (wall) {
           this._debug('challenge', { kind: wall.kind, elements: (snapshot.elements || []).length });
-          this._setStatus('awaiting_user', wall.message);
-          break;
+          // Park with a real await so the dock opens an answer field and voice
+          // auto-listen can fire — `_setStatus('awaiting_user')` alone leaves
+          // `awaitingUser` false because no resolver is set.
+          const answer = await this._awaitUserInput(wall.message);
+          if (answer == null) break;
+          unchangedStreak = 0;
+          continue;
         }
 
         // WHICH VALUE GOES IN WHICH BOX, worked out once per snapshot and used
@@ -1081,75 +1337,97 @@ export class NaviBrowserAgent {
           lastFingerprint = fingerprint;
         }
 
-        this._setStatus('running', this._lastMessage || 'Navi regarde la page…');
+        this._setStatus(
+          'running',
+          this._lastMessage ||
+            (this._task?.parameters?.query
+              ? `Navi cherche « ${this._task.parameters.query} »…`
+              : 'Navi regarde la page…')
+        );
 
-        // Give Agent 6 a bounded moment before the first plan. Returns
-        // immediately once settled, so later steps pay nothing.
-        await this._settleAnalysis();
-        if (this._stopped) break;
-
+        // Local shopping steps (search query / tri moins cher) before a slow
+        // planner round-trip — fixes Boulanger "où cliquer ?" and filter stalls.
+        const heuristic = suggestShoppingAction({
+          elements: snapshot.elements || [],
+          parameters: this._task?.parameters || {},
+          userInput: this._pendingUserInput,
+          history: this._history,
+          steps: this._steps,
+          queryTyped: !!this._shoppingQueryTyped,
+          searchSubmitted: !!this._shoppingSearchSubmitted,
+        });
         let plan;
-        try {
-          plan = await naviRequest('/api/v1/browser/plan', {
-            method: 'POST',
-            body: {
-              task: this._agent5Output,
-              page: {
-                url: snapshot.url || '',
-                title: snapshot.title || '',
-                scrollY: snapshot.scrollY || 0,
-                scrollHeight: snapshot.scrollHeight || 0,
-                viewportHeight: snapshot.viewportHeight || 0,
-                elements: snapshot.elements || [],
-              },
-              history: this._history,
-              analysis: this._analysis,
-              // Names and refs only — the values are already in `task`, and the
-              // planner needs to know WHERE each goes, not to be told them twice.
-              field_bindings: binding.bound.map(({ key, ref, label }) => ({
-                key,
-                ref,
-                label,
-              })),
-              // What the user said since the last plan — an answer to a
-              // question, or a new instruction on the same page. Consumed
-              // below so it informs the next decision rather than every
-              // decision for the rest of the session.
-              user_input: this._pendingUserInput,
-            },
-            // One automatic retry on transient 5xx before we ask the user.
-            maxRetries: 1,
-            timeoutMs: naviConfig.planTimeoutMs || 45000,
+        if (heuristic) {
+          this._debug('shopping_heuristic', {
+            type: heuristic.type,
+            ref: heuristic.ref || null,
+            why: heuristic.why || null,
           });
           this._pendingUserInput = null;
-        } catch (error) {
-          const isTimeout =
-            error?.message?.includes('Timeout') || error?.message === 'Timeout';
-          const status = error?.status || null;
-          const isTransientServer =
-            status === 502 || status === 503 || status === 504;
-          this._debug('plan_error', {
-            timeout: isTimeout,
-            retryable: !!error?.retryable,
-            status,
-            alreadyRetried: this._planTransientRetried,
-          });
-          // One chance to retry a slow or briefly unavailable planner.
-          if ((isTimeout || isTransientServer) && !this._planTransientRetried) {
-            this._planTransientRetried = true;
-            const prompt = isTimeout
-              ? 'La planification a pris trop de temps. Voulez-vous que je réessaie ?'
-              : 'Le serveur a eu un problème. Voulez-vous que je réessaie ?';
-            const answer = await this._askUser(prompt);
-            if (answer == null) break;
-            const low = String(answer).toLowerCase();
-            if (/oui|yes|reessai|réessai|reessayer|réessayer|encore/.test(low)) {
+          plan = { refused: false, action: heuristic };
+        } else {
+          // Give Agent 6 a bounded moment before the first plan. Returns
+          // immediately once settled, so later steps pay nothing.
+          await this._settleAnalysis();
+          if (this._stopped) break;
+
+          try {
+            plan = await naviRequest('/api/v1/browser/plan', {
+              method: 'POST',
+              body: {
+                task: this._agent5Output,
+                page: {
+                  url: snapshot.url || '',
+                  title: snapshot.title || '',
+                  scrollY: snapshot.scrollY || 0,
+                  scrollHeight: snapshot.scrollHeight || 0,
+                  viewportHeight: snapshot.viewportHeight || 0,
+                  elements: capElementsForPlan(snapshot.elements || []),
+                },
+                history: this._history,
+                analysis: this._analysis,
+                field_bindings: binding.bound.map(({ key, ref, label }) => ({
+                  key: String(key || '').slice(0, 80),
+                  ref: String(ref || '').slice(0, 80),
+                  label: String(label || '').slice(0, 200),
+                })),
+                user_input: this._pendingUserInput,
+                screenshot: await this._screenshotIfAmbiguous(snapshot, repeatStreak),
+              },
+              maxRetries: 1,
+              timeoutMs: naviConfig.planTimeoutMs || 45000,
+            });
+            this._pendingUserInput = null;
+          } catch (error) {
+            const isTimeout =
+              error?.message?.includes('Timeout') || error?.message === 'Timeout';
+            const status = error?.status || null;
+            const isTransientServer =
+              status === 502 || status === 503 || status === 504;
+            this._debug('plan_error', {
+              timeout: isTimeout,
+              retryable: !!error?.retryable,
+              status,
+              alreadyRetried: this._planTransientRetried,
+              message: String(error?.message || '').slice(0, 280),
+            });
+            // Silent retry once — asking "Réessayer ?" mid-shop is unfriendly
+            // when the user already stated the goal.
+            if ((isTimeout || isTransientServer) && !this._planTransientRetried) {
+              this._planTransientRetried = true;
+              this._setStatus(
+                'running',
+                isTimeout
+                  ? 'Navi réessaie (la planification a été lente)…'
+                  : 'Navi réessaie (le serveur a eu un souci)…'
+              );
+              await sleep(isTimeout ? 800 : 1500);
               unchangedStreak = 0;
               continue;
             }
+            this._setStatus('error', planFailureMessage(error));
+            break;
           }
-          this._setStatus('error', planFailureMessage(error));
-          break;
         }
 
         if (this._stopped) break;
@@ -1190,22 +1468,59 @@ export class NaviBrowserAgent {
             why: action.why ? String(action.why).slice(0, 160) : null,
           });
 
-          if (action.retryable && !this._planTransientRetried) {
-            this._planTransientRetried = true;
-            const answer = await this._askUser(
-              action.message || 'Navi n’a pas pu préparer l’étape suivante. Réessayer ?'
-            );
-            if (answer == null) break;
-            if (/oui|yes|reessai|réessai|reessayer|réessayer|encore/i.test(String(answer))) {
+          // Rate limit: wait and retry silently — never spend ask budget on a throttle.
+          if (action.reason === 'planner_rate_limited') {
+            const attempt = this._rateLimitRetries || 0;
+            if (attempt < 2) {
+              this._rateLimitRetries = attempt + 1;
+              const waitMs = attempt === 0 ? 2000 : 5000;
+              this._debug('rate_limit_backoff', { attempt: attempt + 1, waitMs });
+              this._setStatus(
+                'running',
+                'Navi attend un instant (le service est occupé)…'
+              );
+              await sleep(waitMs);
               unchangedStreak = 0;
               continue;
             }
+            this._setStatus(
+              'error',
+              action.message ||
+                'Le planificateur est trop sollicité pour le moment. Réessayez dans un instant.'
+            );
+            break;
+          }
+
+          if (action.retryable && !this._planTransientRetried) {
+            this._planTransientRetried = true;
+            this._setStatus(
+              'running',
+              action.message || 'Navi réessaie de préparer l’étape suivante…'
+            );
+            await sleep(1500);
+            unchangedStreak = 0;
+            continue;
           }
           this._setStatus(
             'error',
-            action.message || 'Navi n’a pas pu préparer l’étape suivante.'
+            action.message ||
+              'Navi n’a pas pu préparer l’étape suivante. Vous pouvez continuer à la main.'
           );
           break;
+        }
+
+        // Stale "où cliquer ?" plans: never park the user — wait and re-snapshot.
+        if (
+          action.type === 'ask' &&
+          /page a changé|où cliquer|ou cliquer/i.test(String(action.question || ''))
+        ) {
+          this._debug('ask_suppressed_stale_ref', {
+            question: String(action.question || '').slice(0, 80),
+          });
+          this._setStatus('running', 'Navi regarde à nouveau la page…');
+          await sleep(SETTLE_MS);
+          unchangedStreak = 0;
+          continue;
         }
 
         // REPEATING YOURSELF IS A STALL, even when every call succeeds.
@@ -1270,8 +1585,8 @@ export class NaviBrowserAgent {
           // troubling the user: record it so the planner is told, and re-plan
           // with the binding in front of it. Only after that fails twice does
           // the repeat detector escalate.
-          if (guard.reason === 'wrong_field') {
-            this._recordStep(action, { ok: false }, { blocked: 'wrong_field' });
+          if (guard.reason === 'wrong_field' || guard.reason === 'empty_value') {
+            this._recordStep(action, { ok: false }, { blocked: guard.reason });
             this._setStatus('running', guard.message);
             continue;
           }
@@ -1333,14 +1648,75 @@ export class NaviBrowserAgent {
           this.navigate?.(action.url);
           this._recordStep(action, { ok: true });
           this._steps += 1;
+          this._consecutiveWaits = 0;
           // Navigation is progress even before the next snapshot proves it.
           unchangedStreak = 0;
           this._setStatus('running', action.why || `Navigation vers ${action.url}`);
           await sleep(SETTLE_MS * 2);
+          // Force Agent 6 refresh on the next snapshot for the new URL.
+          this._analysis = null;
+          this._analysisUrl = null;
+          this._analysisPromise = this._fetchAnalysis();
           continue;
         }
 
-        this._setStatus('running', action.why || 'Navi agit…');
+        if (action.type === 'wait') {
+          this._consecutiveWaits += 1;
+          if (this._consecutiveWaits >= MAX_CONSECUTIVE_WAITS) {
+            this._consecutiveWaits = 0;
+            const answer = await this._askUser(
+              'Je ne trouve pas le bon champ. Que dois-je remplir ?'
+            );
+            if (answer == null) break;
+            this._authorizeUserValue(answer);
+            unchangedStreak = 0;
+            continue;
+          }
+          // Used when the planner's ref was stale — re-snapshot next loop.
+          this._recordStep(action, { ok: true, changed: false });
+          this._setStatus(
+            'running',
+            actionStatusMessage(action.why || 'Navi attend que la page se stabilise…')
+          );
+          await sleep(SETTLE_MS * 2);
+          unchangedStreak = 0;
+          continue;
+        }
+
+        this._consecutiveWaits = 0;
+
+        this._currentActionType = action.type || null;
+        this._currentAction = narrateAction(action, snapshot.elements || []);
+        this._setStatus('running', this._currentAction);
+        // How likely is this to work? Logged, and used to decide a recovery —
+        // NEVER to stop and ask permission. The semi-autonomous contract is that
+        // the user is not consulted between every click; a low score makes the
+        // agent try something else, not interrogate them.
+        const preEval = evaluateActionQuality(action, {
+          snapshot,
+          history: this._history,
+        });
+        if (preEval.quality !== 'high') {
+          this._debug('action_quality', {
+            score: Number(preEval.score.toFixed(2)),
+            quality: preEval.quality,
+            warnings: preEval.warnings,
+            confidence: typeof action.confidence === 'number' ? action.confidence : null,
+          });
+        }
+
+        const attemptKey = actionKey(action);
+        const attemptCount = (this._actionAttempts.get(attemptKey) || 0) + 1;
+        this._actionAttempts.set(attemptKey, attemptCount);
+
+        // PMR narrator: describe the action before / as it runs (voice sessions only).
+        try {
+          const { default: naviNarrator } = require('./NaviNarrator');
+          await naviNarrator.narrateAction(action);
+        } catch {
+          // Narrator must never block the agent loop.
+        }
+
         const result = await this._performAction(action);
         this._recordStep(action, result);
         this._steps += 1;
@@ -1354,6 +1730,64 @@ export class NaviBrowserAgent {
           typedLength:
             typeof result?.typedLength === 'number' ? result.typedLength : null,
         });
+
+        // DID IT ACHIEVE ANYTHING? `ok` only says the call ran. The answer needs
+        // a fresh look at the page, which the next pass would take anyway — but
+        // the comparison has to happen while the BEFORE snapshot is still in
+        // hand, so it is taken here.
+        const afterSnapshot = await this._snapshotWhenReady('elements', { quiet: true });
+        const postEval = evaluateActionResult(action, result, snapshot, afterSnapshot);
+
+        if (postEval.impact === 'major' || postEval.impact === 'significant') {
+          // Real movement. Forget the attempt history — a page that changed is a
+          // new problem, and carrying counts across it would make the next
+          // action look like a repeat of something that already worked.
+          this._actionAttempts.clear();
+        }
+
+        if (postEval.recovery?.needsStrategy) {
+          const recovery = suggestRecovery(action, result, afterSnapshot || snapshot, {
+            history: this._history,
+            attemptCount,
+            guardReason: guard.reason || null,
+          });
+
+          this._debug('recovery', {
+            impact: postEval.impact,
+            reason: postEval.recovery.reason,
+            strategy: recovery?.strategy || null,
+            attempt: attemptCount,
+          });
+
+          // EVERY BRANCH HERE `continue`s. `_runLoop` is a while loop, so a
+          // `return` would not re-plan — it would end the session, silently, on
+          // what is supposed to be a recovery.
+          if (recovery?.strategy === 'use_vision') {
+            // The click worked and the page did not move: an overlay, or a
+            // widget that ignores synthetic events. A picture can show that; a
+            // longer element list cannot.
+            this._forceVisionNextPlan = true;
+            unchangedStreak = 0;
+            continue;
+          }
+
+          if (recovery?.strategy === 'retry_with_wait') {
+            await sleep(recovery.waitMs || SETTLE_MS);
+            continue;
+          }
+
+          if (recovery?.strategy === 'ask_user_wrong_field' ||
+              recovery?.strategy === 'ask_user_repeat') {
+            const answer = await this._askUser(recovery.question);
+            if (answer == null) break;
+            this._actionAttempts.clear();
+            unchangedStreak = 0;
+            continue;
+          }
+
+          // 'stale_ref' and null both mean the same thing here: go round again.
+          // The top of the loop re-snapshots, which is the whole remedy.
+        }
 
         // "PROGRESS" USED TO MEAN "THE CALL RETURNED OK", WHICH A NO-OP SATISFIES.
         //

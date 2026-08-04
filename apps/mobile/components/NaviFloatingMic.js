@@ -1,34 +1,15 @@
 /**
- * NAVI — the microphone, which now actually records.
+ * NAVI — floating mic + wake.
  *
- * WHAT IT USED TO DO. `handlePress` set `isListening`, said "Je t'écoute !", and
- * called `setTimeout(() => setIsListening(false), 5000)`. Nothing was
- * transcribed and nothing was sent anywhere: the red dot was the entire feature.
- * The wake-word path was no better — it handed the phrase "hey navi" itself to
- * `onVoiceResult`, so the one string that ever reached the app was the trigger
- * rather than the command.
- *
- * WHAT IT DOES NOW. Tap (or say the name) starts a real `expo-speech-recognition`
- * session through `naviVoice.startDictation`, shows the transcript growing above
- * the button as it is heard, and hands the finished text to `onVoiceResult` —
- * which the root layout routes into the conversation.
- *
- * WHY THE PARTIAL TRANSCRIPT IS ON SCREEN AND NOT JUST IN A VARIABLE. This app is
- * built for people whose speech a recogniser is most likely to get wrong. Showing
- * what was heard, while they are still speaking, is the difference between
- * "Navi misheard me" and "Navi is broken" — and only the first of those is
- * something the user can do anything about.
- *
- * WHY A TAP ALSO STOPS. `continuous: false` ends the utterance on silence, but
- * silence detection is unreliable in a noisy room and on some Android
- * recognisers. A second tap is the escape hatch, and it finalises rather than
- * cancelling: whatever was said still counts.
+ * In the main app: tap / « Hey Navi » opens turn-based conversation mode.
+ * On welcome/auth: one-shot wake + dictation so host guides (speakThenListen) own the mic.
  */
 
 import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Animated, Easing,
+  Animated,
+  Easing,
   Platform,
   StyleSheet,
   Text,
@@ -42,16 +23,21 @@ import {
   isComposerOpen,
   subscribeComposerPresence,
 } from '@/services/naviComposerPresence';
+import { markVoicePreferred } from '@/services/naviVoiceSession';
+import { getVoicePreferences } from '@/services/voice/voicePreferences';
 import naviVoice from './NaviVoice';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
-
-// How long a delivered transcript stays on screen before the label fades. Long
-// enough to read back what was sent, short enough not to sit over the page.
 const ECHO_MS = 2200;
 
-export default function NaviFloatingMic({ onVoiceResult, style }) {
+export default function NaviFloatingMic({
+  onVoiceResult,
+  style,
+  /** When true (main app), keep listening across turns. */
+  enableConversation = true,
+}) {
   const [isListening, setIsListening] = useState(false);
+  const [inConversation, setInConversation] = useState(false);
   const [heard, setHeard] = useState('');
   const [notice, setNotice] = useState(null);
   const [showHint, setShowHint] = useState(true);
@@ -61,16 +47,14 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const hintAnim = useRef(new Animated.Value(1)).current;
   const echoTimer = useRef(null);
+  const enableConversationRef = useRef(enableConversation);
+  enableConversationRef.current = enableConversation;
 
-  // Callbacks handed to the voice service outlive the render that created them —
-  // a dictation started now can finish three renders later. A ref keeps the
-  // delivery pointing at the current handler without restarting the recogniser.
   const onVoiceResultRef = useRef(onVoiceResult);
   onVoiceResultRef.current = onVoiceResult;
 
-  // Position it exactly in the middle of the bottom navigation bar area
   const startY = Platform.OS === 'ios' ? SCREEN_HEIGHT - 100 : SCREEN_HEIGHT - 90;
-  const startX = (SCREEN_WIDTH / 2) - 28;
+  const startX = SCREEN_WIDTH / 2 - 28;
   const pan = useRef(new Animated.ValueXY({ x: startX, y: startY })).current;
 
   useEffect(() => {
@@ -86,8 +70,18 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
     if (isListening) {
       const loop = Animated.loop(
         Animated.sequence([
-          Animated.timing(pulseAnim, { toValue: 1.3, duration: 600, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
-          Animated.timing(pulseAnim, { toValue: 1, duration: 600, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
+          Animated.timing(pulseAnim, {
+            toValue: 1.3,
+            duration: 600,
+            easing: Easing.inOut(Easing.ease),
+            useNativeDriver: true,
+          }),
+          Animated.timing(pulseAnim, {
+            toValue: 1,
+            duration: 600,
+            easing: Easing.inOut(Easing.ease),
+            useNativeDriver: true,
+          }),
         ])
       );
       loop.start();
@@ -97,9 +91,6 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
     return undefined;
   }, [isListening, pulseAnim]);
 
-  // A screen with its own composer owns voice input while it is up. Subscribed
-  // rather than passed down: this component is mounted in the root layout, above
-  // the tab navigator, and cannot see inside any screen's tree.
   useEffect(() => {
     setComposerOpen(isComposerOpen());
     return subscribeComposerPresence(setComposerOpen);
@@ -111,38 +102,66 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
     echoTimer.current = setTimeout(() => setNotice(null), ECHO_MS);
   }, []);
 
-  /**
-   * Deliver a finished utterance.
-   *
-   * Empty is a real outcome — the user tapped the mic and said nothing, or the
-   * room was too loud. Saying so out loud beats silently doing nothing, which is
-   * indistinguishable from a broken microphone.
-   */
-  const deliver = useCallback(
-    (text) => {
+  const deliverOnce = useCallback(
+    (text, { allowEmpty = false } = {}) => {
       setIsListening(false);
       const trimmed = (text || '').trim();
-      if (!trimmed) {
+      if (!trimmed && !allowEmpty) {
         setHeard('');
+        // Quiet: conversation / speakThenListen already retries; only flash on tap path.
         flash('Je n’ai rien entendu.');
         return;
       }
-      setHeard(trimmed);
-      if (echoTimer.current) clearTimeout(echoTimer.current);
-      echoTimer.current = setTimeout(() => setHeard(''), ECHO_MS);
-      getSharedNaviUserStateAgent().recordVoiceUsage();
+      if (trimmed) {
+        setHeard(trimmed);
+        if (echoTimer.current) clearTimeout(echoTimer.current);
+        echoTimer.current = setTimeout(() => setHeard(''), ECHO_MS);
+        getSharedNaviUserStateAgent().recordVoiceUsage();
+      }
       onVoiceResultRef.current?.(trimmed);
     },
     [flash]
   );
 
-  const listen = useCallback(async () => {
+  const openConversation = useCallback(async ({ seedUtterance = '' } = {}) => {
+    markVoicePreferred();
+    setNotice(null);
+    setInConversation(true);
+
+    await naviVoice.enterConversation({
+      seedUtterance,
+      announce: false,
+      onPartial: setHeard,
+      onListeningChange: (listening) => {
+        setIsListening(listening);
+        if (!listening) setHeard('');
+      },
+      onIdleExit: () => {
+        setInConversation(false);
+        setIsListening(false);
+        setHeard('');
+      },
+      onUtterance: async (text) => {
+        const trimmed = String(text || '').trim();
+        if (trimmed) {
+          setHeard(trimmed);
+          if (echoTimer.current) clearTimeout(echoTimer.current);
+          echoTimer.current = setTimeout(() => setHeard(''), ECHO_MS);
+          getSharedNaviUserStateAgent().recordVoiceUsage();
+        }
+        await onVoiceResultRef.current?.(trimmed);
+      },
+    });
+  }, []);
+
+  const oneShotListen = useCallback(async () => {
+    markVoicePreferred();
     setHeard('');
     setNotice(null);
     setIsListening(true);
     const started = await naviVoice.startDictation({
       onPartial: setHeard,
-      onFinal: deliver,
+      onFinal: (text) => deliverOnce(text),
       onError: (code) => {
         setIsListening(false);
         setHeard('');
@@ -156,40 +175,74 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
       },
     });
     if (!started) setIsListening(false);
-  }, [deliver, flash]);
+  }, [deliverOnce, flash]);
 
-  // The wake word starts a dictation rather than being one. If the user said
-  // "Hey Navi, va sur med.tn" in a single breath, `startWakeWordListener` has
-  // already separated the command from the name and it is sent straight through
-  // — asking them to repeat it would be the assistant not listening.
+  // Wake word — pre-auth accepts bare "connecter"/"inscription" without Hey Navi.
   useEffect(() => {
-    naviVoice.startWakeWordListener((command) => {
-      if (command) {
-        deliver(command);
-        return;
+    let cancelled = false;
+    const acceptDirectAuth = !enableConversation;
+    (async () => {
+      const ok = await naviVoice.startWakeWordListener(
+        (command) => {
+          const seed = String(command || '').trim();
+          const auto = getVoicePreferences().autoConversation !== false;
+          if (enableConversationRef.current && auto) {
+            openConversation({ seedUtterance: seed });
+            return;
+          }
+          if (enableConversationRef.current && !auto) {
+            // Pref off: one-shot deliver into chat, no keep-listening loop.
+            deliverOnce(seed, { allowEmpty: true });
+            return;
+          }
+          // Pre-auth: hand off to host (auth guide / welcome).
+          deliverOnce(seed, { allowEmpty: true });
+        },
+        { acceptDirectAuth }
+      );
+      if (!ok && !cancelled) {
+        flash('Wake indisponible — appuie sur le micro');
       }
-      naviVoice.speak('Oui ?');
-      listen();
-    });
+    })();
+
     return () => {
+      cancelled = true;
+      naviVoice.exitConversation({ resumeWake: false });
       naviVoice.stopWakeWordListener();
       naviVoice.cancelDictation();
       if (echoTimer.current) clearTimeout(echoTimer.current);
     };
-  }, [deliver, listen]);
+  }, [openConversation, deliverOnce, flash, enableConversation]);
 
-  const handlePress = useCallback(() => {
-    if (isListening) {
-      // Finalise, do not cancel. What has already been said still counts.
+  // Leaving the app step closes conversation so auth/welcome regain one-shot mic.
+  useEffect(() => {
+    if (!enableConversation && naviVoice.inConversation) {
+      naviVoice.exitConversation({ resumeWake: true });
+      setInConversation(false);
+      setIsListening(false);
+    }
+  }, [enableConversation]);
+
+  const handlePress = useCallback(async () => {
+    if (naviVoice.isListening) {
       naviVoice.stopDictation();
       return;
     }
-    listen();
-  }, [isListening, listen]);
+    if (enableConversationRef.current) {
+      if (naviVoice.inConversation) {
+        await naviVoice.exitConversation({ resumeWake: true });
+        setInConversation(false);
+        setIsListening(false);
+        flash('Écoute arrêtée');
+        return;
+      }
+      // Empty seed → host speaks « Oui ? », then conversation listens.
+      await openConversation({ seedUtterance: '' });
+      return;
+    }
+    await oneShotListen();
+  }, [openConversation, oneShotListen, flash]);
 
-  // `handlePress` is recreated whenever `isListening` flips, and the PanResponder
-  // is created once — so it has to read the CURRENT handler rather than closing
-  // over the first one, or the button stops responding after the first tap.
   const pressRef = useRef(handlePress);
   pressRef.current = handlePress;
 
@@ -202,54 +255,47 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
       onPanResponderGrant: () => {
         pan.setOffset({
           x: pan.x._value,
-          y: pan.y._value
+          y: pan.y._value,
         });
         pan.setValue({ x: 0, y: 0 });
       },
-      onPanResponderMove: Animated.event(
-        [null, { dx: pan.x, dy: pan.y }],
-        { useNativeDriver: false }
-      ),
+      onPanResponderMove: Animated.event([null, { dx: pan.x, dy: pan.y }], {
+        useNativeDriver: false,
+      }),
       onPanResponderRelease: (e, gesture) => {
         pan.flattenOffset();
         if (Math.abs(gesture.dx) < 5 && Math.abs(gesture.dy) < 5) {
-           pressRef.current(); // Tap
+          pressRef.current();
         } else {
-           // Snap to left or right edge if moved
-           const isLeft = pan.x._value < SCREEN_WIDTH / 2 - 28;
-           Animated.spring(pan, {
-             toValue: {
-               x: isLeft ? 10 : SCREEN_WIDTH - 66,
-               y: Math.max(50, Math.min(pan.y._value, SCREEN_HEIGHT - 120))
-             },
-             useNativeDriver: false,
-             friction: 5,
-             tension: 40
-           }).start();
+          const isLeft = pan.x._value < SCREEN_WIDTH / 2 - 28;
+          Animated.spring(pan, {
+            toValue: {
+              x: isLeft ? 10 : SCREEN_WIDTH - 66,
+              y: Math.max(50, Math.min(pan.y._value, SCREEN_HEIGHT - 120)),
+            },
+            useNativeDriver: false,
+            friction: 5,
+            tension: 40,
+          }).start();
         }
-      }
+      },
     })
   ).current;
 
   const bubble = notice || heard;
+  const active = isListening || inConversation;
 
-  // A composer is up and has its own microphone. Yield rather than draw a second
-  // identical target next to it — but never while actually recording, because
-  // vanishing mid-utterance would leave the user talking to nothing with no way
-  // to stop it.
-  if (composerOpen && !isListening) return null;
+  if (composerOpen && !active) return null;
 
   return (
     <Animated.View
       style={[
         s.container,
         style,
-        { transform: [{ translateX: pan.x }, { translateY: pan.y }] }
+        { transform: [{ translateX: pan.x }, { translateY: pan.y }] },
       ]}
       {...panResponder.panHandlers}
     >
-      {/* What Navi is hearing, right now. Replaces the static hint the moment
-          there is something real to show. */}
       {bubble ? (
         <View style={[s.hint, s.transcriptBubble]} accessibilityLiveRegion="polite">
           <Text style={s.transcriptText} numberOfLines={3}>
@@ -257,18 +303,30 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
           </Text>
           <View style={s.hintArrow} />
         </View>
-      ) : showHint ? (
-        <Animated.View style={[s.hint, { opacity: hintAnim }]}>
-          <Text style={s.hintText}>Dis « Hey Navi » ou appuie</Text>
+      ) : showHint || inConversation ? (
+        <Animated.View style={[s.hint, { opacity: inConversation ? 1 : hintAnim }]}>
+          <Text style={s.hintText}>
+            {isListening
+              ? 'Je t’écoute…'
+              : inConversation
+                ? 'Dis la suite, ou « stop »'
+                : 'Dis « Hey Navi » ou appuie'}
+          </Text>
           <View style={s.hintArrow} />
         </Animated.View>
       ) : null}
 
       {isListening && <Animated.View style={[s.pulse, { transform: [{ scale: pulseAnim }] }]} />}
       <View
-        style={[s.btn, isListening && s.btnActive]}
+        style={[s.btn, active && s.btnActive]}
         accessibilityRole="button"
-        accessibilityLabel={isListening ? 'Navi écoute — appuyez pour terminer' : 'Parler à Navi'}
+        accessibilityLabel={
+          isListening
+            ? 'Navi écoute — appuyez pour terminer'
+            : inConversation
+              ? 'Arrêter la conversation vocale'
+              : 'Parler à Navi'
+        }
         accessibilityState={{ busy: isListening }}
       >
         <Ionicons
@@ -281,11 +339,6 @@ export default function NaviFloatingMic({ onVoiceResult, style }) {
   );
 }
 
-/**
- * The mic floats over every screen, so its size follows `minTouchTarget`: a
- * button that moves and is dragged needs to be at least as easy to hit as a
- * stationary one, not less.
- */
 function makeStyles(t) {
   const { colors: c, font, minTouchTarget } = t;
   const size = Math.max(56, minTouchTarget);
@@ -293,11 +346,13 @@ function makeStyles(t) {
   return StyleSheet.create({
     container: {
       position: 'absolute',
-      top: 0, left: 0,
+      top: 0,
+      left: 0,
       zIndex: 9999,
       alignItems: 'center',
       justifyContent: 'center',
-      width: size, height: size,
+      width: size,
+      height: size,
     },
     hint: {
       position: 'absolute',
@@ -310,8 +365,6 @@ function makeStyles(t) {
       alignItems: 'center',
     },
     hintText: { color: c.background, fontSize: font(12), fontWeight: '500' },
-    // Sized for a sentence rather than a label: the whole point is that the user
-    // can read back what was heard before it is acted on.
     transcriptBubble: {
       top: undefined,
       bottom: size + 10,
@@ -325,27 +378,38 @@ function makeStyles(t) {
       textAlign: 'center',
     },
     hintArrow: {
-      position: 'absolute', bottom: -6, alignSelf: 'center',
-      width: 0, height: 0,
-      borderLeftWidth: 6, borderRightWidth: 6, borderTopWidth: 6,
-      borderLeftColor: 'transparent', borderRightColor: 'transparent',
+      position: 'absolute',
+      bottom: -6,
+      alignSelf: 'center',
+      width: 0,
+      height: 0,
+      borderLeftWidth: 6,
+      borderRightWidth: 6,
+      borderTopWidth: 6,
+      borderLeftColor: 'transparent',
+      borderRightColor: 'transparent',
       borderTopColor: c.textPrimary,
     },
     pulse: {
       position: 'absolute',
-      width: size + 4, height: size + 4, borderRadius: (size + 4) / 2,
+      width: size + 4,
+      height: size + 4,
+      borderRadius: (size + 4) / 2,
       backgroundColor: c.glowPurple,
     },
     btn: {
-      width: size, height: size, borderRadius: size / 2,
+      width: size,
+      height: size,
+      borderRadius: size / 2,
       backgroundColor: c.primary,
-      justifyContent: 'center', alignItems: 'center',
-      shadowColor: c.primary, shadowOpacity: 0.4,
-      shadowRadius: 12, shadowOffset: { width: 0, height: 4 },
+      justifyContent: 'center',
+      alignItems: 'center',
+      shadowColor: c.primary,
+      shadowOpacity: 0.4,
+      shadowRadius: 12,
+      shadowOffset: { width: 0, height: 4 },
       elevation: 8,
     },
-    // Listening is signalled by the icon changing shape as well as the colour,
-    // so the state is not carried on red-vs-blue alone.
     btnActive: {
       backgroundColor: c.error,
     },

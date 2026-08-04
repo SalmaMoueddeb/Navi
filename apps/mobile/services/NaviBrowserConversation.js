@@ -40,12 +40,19 @@
 import { admitTask } from '@/services/calculations/agentGuards';
 import { routeUserTurn } from '@/services/calculations/conversationRouting';
 import {
+  applyProductFilters,
+  parseFilterCommand,
+} from '@/services/calculations/productFilters';
+import { getNaviContextManager } from '@/services/NaviContextManager';
+import {
   appendMessage,
   rewriteStaleNavDenial,
   sendChatMessage,
   setInteractionMode,
 } from '@/services/naviChatSession';
+import { prefersVoice } from '@/services/naviVoiceSession';
 import { offerTask } from '@/services/naviTaskHandoff';
+import naviVoice from '@/components/NaviVoice';
 
 // The live browser screen, or null when the Navigator tab is not mounted.
 let host = null;
@@ -99,6 +106,13 @@ export function routeFor({ hasImage = false } = {}) {
   });
 }
 
+function noteSiteFromTask(task) {
+  const site = task?.target_site;
+  if (!site) return;
+  const url = /^https?:\/\//i.test(site) ? site : `https://${site}`;
+  getNaviContextManager().switchSite(site, url);
+}
+
 /**
  * A user turn, from anywhere: the dock composer, the floating mic, the chat tab,
  * or the answer field in the dock's agent-status header.
@@ -109,67 +123,156 @@ export function routeFor({ hasImage = false } = {}) {
  */
 export async function submitUserTurn(
   text,
-  { interactionMode = 'text', speak = null, image = null, imageUri = null } = {}
+  {
+    interactionMode = 'text',
+    speak = null,
+    image = null,
+    imageUri = null,
+    sttCorrected = false,
+  } = {}
 ) {
-  const trimmed = String(text || '').trim();
+  let trimmed = String(text || '').trim();
   if (!trimmed && !image) return { route: 'ignored' };
+
+  // Correct noisy STT before Agent 5 / filters / agent routing — voice only.
+  // Skip when the caller (e.g. handleGlobalVoice) already corrected.
+  if (interactionMode === 'voice' && trimmed && !sttCorrected) {
+    try {
+      const { correctUtterance } = require('@/services/voice/correctUtterance');
+      const pageUrl = String(host.getCurrentUrl?.() || '').slice(0, 120);
+      trimmed = await correctUtterance(trimmed, {
+        context: pageUrl ? { page_url: pageUrl } : { step: 'app' },
+        timeoutMs: 4000,
+      });
+    } catch {
+      // Keep original transcript.
+    }
+  }
 
   // Voice input is spoken back by default: someone who talked to Navi is
   // usually not looking at the screen. Typed input is not, because reading the
   // reply and hearing it at the same time is worse than either.
   const shouldSpeak = speak == null ? interactionMode === 'voice' : speak;
 
-  if (routeFor({ hasImage: !!image }) === 'agent') {
-    const agent = host.getAgent();
-    const outcome = agent.continueWithUserInput(trimmed);
-
-    // The agent path never touches `sendChatMessage`, which is where the mode is
-    // normally recorded. Without this, answering three questions by voice would
-    // leave the session marked 'text' from the last chat turn — and the agent's
-    // next question would arrive silently at a user who has not looked at the
-    // screen since they started talking.
-    setInteractionMode(interactionMode);
-
-    if (outcome === 'resumed' || outcome === 'restarted') {
-      // The transcript is the record of the conversation, and this turn was part
-      // of it even though it never touched `/api/v1/chat`. Without this the user
-      // sees Navi's question, then Navi's next message, and no sign of the
-      // answer they gave in between.
-      appendMessage({ role: 'user', text: trimmed });
-      host.noteUserTurn?.(trimmed);
-      return { route: 'agent', outcome };
-    }
-
-    // 'busy' — the agent is mid-step and not waiting for anything. Falling
-    // through to the chat is right: the user gets an answer rather than silence,
-    // and the agent is not interrupted mid-action.
+  // Pause conversation listen while this turn runs (chat TTS / agent start).
+  // The loop resumes in `finally` — do not exitConversation.
+  const shouldResumeConversation =
+    naviVoice.inConversation && (interactionMode === 'voice' || prefersVoice());
+  if (shouldResumeConversation) {
+    naviVoice.pauseConversationLoop();
   }
 
-  const response = await sendChatMessage(trimmed, {
-    image,
-    imageUri,
-    pageContext: host?.getPageContext?.() || null,
-    interactionMode,
-    speak: shouldSpeak,
-  });
+  try {
+    if (routeFor({ hasImage: !!image }) === 'agent') {
+      const agent = host.getAgent();
+      const outcome = agent.continueWithUserInput(trimmed);
 
-  if (!response || response.isError) {
+      // The agent path never touches `sendChatMessage`, which is where the mode is
+      // normally recorded. Without this, answering three questions by voice would
+      // leave the session marked 'text' from the last chat turn — and the agent's
+      // next question would arrive silently at a user who has not looked at the
+      // screen since they started talking.
+      setInteractionMode(interactionMode);
+
+      if (outcome === 'resumed' || outcome === 'restarted') {
+        // The transcript is the record of the conversation, and this turn was part
+        // of it even though it never touched `/api/v1/chat`. Without this the user
+        // sees Navi's question, then Navi's next message, and no sign of the
+        // answer they gave in between.
+        appendMessage({ role: 'user', text: trimmed });
+        host.noteUserTurn?.(trimmed);
+        return { route: 'agent', outcome };
+      }
+
+      // 'busy' — the agent is mid-step and not waiting for anything. Falling
+      // through to the chat is right: the user gets an answer rather than silence,
+      // and the agent is not interrupted mid-action.
+    }
+
+    const contextManager = getNaviContextManager();
+
+    // Local refine: "filtre selon le prix" / "moins cher" against session results
+    // — do not re-run Agent 5 and navigate home again.
+    if (!image && contextManager.hasRecentResults()) {
+      const command = parseFilterCommand(trimmed);
+      if (command) {
+        setInteractionMode(interactionMode);
+        const filtered = applyProductFilters(contextManager.getLastResults(), command);
+        contextManager.updateAfterFilter(
+          { ...command.filters, sort: command.sort },
+          filtered
+        );
+        appendMessage({ role: 'user', text: trimmed });
+        const reply =
+          filtered.length > 0
+            ? `Voici ${filtered.length} produit${filtered.length > 1 ? 's' : ''} ${command.label}.`
+            : `Aucun produit ne correspond (${command.label}).`;
+        appendMessage({
+          role: 'navi',
+          text: reply,
+          searchResults: filtered,
+          action: 'filter',
+        });
+        if (shouldSpeak) {
+          await naviVoice.chatResponse(reply);
+        }
+        return { route: 'local_filter', filtered, command };
+      }
+    }
+
+    const sessionContext = contextManager.hasRecentResults()
+      ? contextManager.getContextPayload()
+      : null;
+
+    const response = await sendChatMessage(trimmed, {
+      image,
+      imageUri,
+      pageContext: host?.getPageContext?.() || null,
+      sessionContext,
+      interactionMode,
+      speak: shouldSpeak,
+    });
+
+    if (!response || response.isError) {
+      return { route: 'chat', response };
+    }
+
+    if (response.action === 'search' && response.searchResults) {
+      contextManager.updateAfterSearch(
+        response.query,
+        response.searchResults,
+        response.site
+      );
+    }
+    if (response.action === 'filter' && response.filteredResults) {
+      contextManager.updateAfterFilter(response.filters, response.filteredResults);
+    }
+
+    const task = response.webTask;
+    if (response.hasWebTask && task && admitTask(task).admitted) {
+      rewriteStaleNavDenial(task);
+      noteSiteFromTask(task);
+      if (host?.startTask) {
+        // Host being registered only means BrowserScreen is mounted (tabs stay
+        // mounted in the background). The WebView is only "on screen" when a page
+        // is open — otherwise start in place AND ask the caller to focus Navigator
+        // so the user actually sees the site load.
+        const pageOpen = !!host.isPageOpen?.();
+        host.startTask(task);
+        return {
+          route: 'chat',
+          response,
+          started: pageOpen ? 'in_place' : 'handoff',
+        };
+      }
+      offerTask(task, { origin: 'conversation' });
+      return { route: 'chat', response, started: 'handoff' };
+    }
+
     return { route: 'chat', response };
-  }
-
-  const task = response.webTask;
-  if (response.hasWebTask && task && admitTask(task).admitted) {
-    rewriteStaleNavDenial(task);
-    if (host?.startTask) {
-      // The browser is already on screen. Starting in place keeps the user where
-      // they are; `offerTask` + a tab push would move them to a tab they are
-      // already looking at.
-      host.startTask(task);
-      return { route: 'chat', response, started: 'in_place' };
+  } finally {
+    if (shouldResumeConversation) {
+      naviVoice.resumeConversationLoop();
     }
-    offerTask(task, { origin: 'conversation' });
-    return { route: 'chat', response, started: 'handoff' };
   }
-
-  return { route: 'chat', response };
 }

@@ -70,9 +70,53 @@ const FIELD_SYNONYMS = {
   arrivee: ['arrivee', 'to', 'destination', 'vers', 'arrival', 'ville d arrivee'],
   date: ['date', 'jour', 'when', 'quand', 'date de depart', 'checkin', 'check in'],
   date_retour: ['retour', 'return', 'checkout', 'check out', 'date de retour'],
-  query: ['query', 'q', 'recherche', 'search', 'chercher', 'mot cle', 'terme', 'keyword'],
-  ville: ['ville', 'city', 'localisation', 'location', 'lieu', 'ou', 'where', 'adresse'],
-  profession: ['profession', 'metier', 'specialite', 'speciality', 'specialty', 'categorie', 'category'],
+  query: [
+    'query',
+    'q',
+    'recherche',
+    'search',
+    'chercher',
+    'mot cle',
+    'terme',
+    'keyword',
+    'specialite',
+    'specialité',
+    'praticien',
+    'medecin',
+    'médecin',
+    'docteur',
+    'quoi',
+  ],
+  search: ['search', 'recherche', 'chercher', 'query', 'q'],
+  location: [
+    'location',
+    'ville',
+    'city',
+    'localisation',
+    'lieu',
+    'ou',
+    'où',
+    'where',
+    'adresse',
+    'region',
+    'région',
+    'gouvernorat',
+  ],
+  ville: ['ville', 'city', 'localisation', 'location', 'lieu', 'ou', 'où', 'where', 'adresse'],
+  profession: [
+    'profession',
+    'metier',
+    'métier',
+    'specialite',
+    'spécialité',
+    'speciality',
+    'specialty',
+    'categorie',
+    'category',
+    'praticien',
+    'medecin',
+    'médecin',
+  ],
   email: ['email', 'mail', 'courriel', 'e mail'],
   telephone: ['telephone', 'phone', 'tel', 'mobile', 'numero', 'gsm'],
   nom: ['nom', 'name', 'lastname', 'nom de famille'],
@@ -125,6 +169,16 @@ function scoreMatch(spellings, element) {
   const label = normalizeIdentifier(element.label);
   const name = normalizeIdentifier(element.name);
   if (!label && !name) return 0;
+
+  // Price *filter* / facet inputs (Boulanger « Filtrer par Prix… ») must not
+  // steal a `prix` or `query` binding — the agent then types into an empty
+  // facet box instead of searching or sorting.
+  const joined = `${label} ${name}`;
+  if (/\b(filtr|facet|fourchette|slider)\b/.test(joined)) {
+    if (spellings.some((s) => s === 'prix' || s === 'price' || s === 'budget' || s === 'query')) {
+      return 0;
+    }
+  }
 
   let best = 0;
   for (const spelling of spellings) {

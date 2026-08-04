@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agent4_runtime  # noqa: E402
 import agent6_runtime  # noqa: E402
 import config  # noqa: E402
-from routers import browser, capabilities, chat, profile, web  # noqa: E402
+from routers import browser, capabilities, chat, profile, voice, web  # noqa: E402
 
 app = FastAPI(
     title="Navi Unified Backend",
@@ -51,6 +51,7 @@ app.include_router(profile.router)
 app.include_router(capabilities.router)
 app.include_router(web.router)
 app.include_router(browser.router)
+app.include_router(voice.router)
 
 
 def _probe(module_name: str, attribute: str) -> dict:

@@ -72,6 +72,7 @@ const KNOWN_SITE_ALIASES = {
   sncf: 'sncf-connect.com',
   amazon: 'amazon.com',
   decathlon: 'decathlon.com',
+  boulanger: 'boulanger.com',
 };
 
 /**
@@ -126,6 +127,9 @@ const ACTION_TYPES = new Set([
   'select',
   'scroll',
   'scrollTo',
+  // Opens a custom listbox and picks a matching option. Treated exactly like
+  // `select` below: the value must still be one the user authorised.
+  'openAndPick',
   'submit',
   'navigate',
   'wait',
@@ -341,7 +345,14 @@ function checkAction(action, { elements = [], task = null, bindings = null } = {
     );
   }
 
-  if (action.type === 'click' || action.type === 'submit') {
+  // EVERY ACTION THAT CLICKS CROSSES THIS, and `openAndPick` clicks.
+  //
+  // It opens a listbox by calling `el.click()`, so pointing it at a pay button
+  // would spend money exactly as `click` would. It was added to the value-bound
+  // branch below (correctly — it places a value) and that alone would have let
+  // it past the pre-payment stop, because that stop used to be spelled as a list
+  // of two verbs rather than as "anything that clicks".
+  if (action.type === 'click' || action.type === 'submit' || action.type === 'openAndPick') {
     if (matchesAny(TERMINAL_PATTERNS, label, name)) {
       // Success. The agent got them here; the decision is theirs.
       return stop(
@@ -349,10 +360,16 @@ function checkAction(action, { elements = [], task = null, bindings = null } = {
         `Tout est prêt. La dernière étape — « ${element.label || 'valider'} » — vous revient.`
       );
     }
-    return allow();
+    // `click` and `submit` are done here. `openAndPick` carries a value and
+    // still has to clear the bound below.
+    if (action.type !== 'openAndPick') return allow();
   }
 
-  if (action.type === 'type' || action.type === 'select') {
+  // `openAndPick` is grouped with `type`/`select` deliberately: it puts a value
+  // into the page, and the fact that it does so by clicking an option rather
+  // than typing changes nothing about which values are allowed. Leaving it out
+  // of this branch would have made it the one verb that bypassed the bound.
+  if (action.type === 'type' || action.type === 'select' || action.type === 'openAndPick') {
     const text = action.type === 'type' ? action.text : action.value;
     const normalized = normalizeText(text);
 

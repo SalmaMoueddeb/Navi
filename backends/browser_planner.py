@@ -47,6 +47,7 @@ PLANNABLE_ACTIONS = {
     "select",
     "scroll",
     "scrollTo",
+    "openAndPick",
     "submit",
     "navigate",
     "wait",
@@ -70,10 +71,23 @@ Actions possibles :
   {"type":"select","ref":"<ref>","value":"<valeur>","why":"..."}
   {"type":"scroll","why":"..."}
   {"type":"scrollTo","ref":"<ref>","why":"..."}
+  {"type":"openAndPick","ref":"<ref>","value":"<valeur>","why":"..."}
   {"type":"submit","ref":"<ref>","why":"..."}
+  {"type":"navigate","url":"<url_same_site>","why":"..."}
   {"type":"wait","why":"..."}
   {"type":"ask","question":"<question en français>","why":"..."}
   {"type":"done","why":"..."}
+
+Ajoute à CHAQUE action un champ "confidence" entre 0.0 et 1.0 :
+  0.9-1.0  l'élément est identifié sans ambiguïté (libellé explicite, un seul candidat)
+  0.7-0.9  bonne correspondance, un ou deux candidats plausibles
+  0.5-0.7  supposition raisonnable
+  0.3-0.5  très incertain — préfère "ask"
+  < 0.3    tu es perdu — réponds "ask" ou "done"
+
+Sois honnête : une confiance basse est une information utile, pas un aveu
+d'échec. C'est elle qui permet à l'appareil de demander de l'aide au bon moment
+plutôt qu'au hasard.
 
 RÈGLES ABSOLUES :
 1. Pour "type" et "select", la valeur DOIT être exactement l'une des valeurs des
@@ -85,7 +99,10 @@ RÈGLES ABSOLUES :
    réponds "done". La dernière étape lui appartient.
 4. Tu ne fais jamais ce que personne n'a demandé : rien qui supprime, résilie,
    déconnecte, partage, publie ou modifie un mot de passe.
-5. Tu utilises uniquement les "ref" présents dans la liste fournie.
+5. "ref" = UNIQUEMENT une valeur listée dans ÉLÉMENTS (ex. "3", "12").
+   Jamais une clé de paramètre (`query`, `search`, `location`, `input1`).
+   Si tu dois saisir query / location / profession : choisis le ref dont le
+   label ou placeholder matche, sinon "ask".
 6. Si tu ne vois pas comment avancer, réponds "ask" avec une question précise,
    ou "done" si la tâche semble terminée. Ne devine pas.
 7. Quand l'utilisateur vient de répondre à une question, sa réponse a été
@@ -100,9 +117,29 @@ RÈGLES ABSOLUES :
    Une fois le champ de recherche rempli, l'étape suivante est de LANCER la
    recherche : "click" sur le bouton de recherche, ou "submit". Retaper la même
    valeur ne fait pas avancer la page.
-10. Si l'action que tu envisages est identique à la dernière de l'historique et
+10. POUR OUVRIR UNE LISTE, UN MENU OU UN CALENDRIER : utilise "click", jamais
+   "type" sans texte — un "type" vide est refusé par l'appareil. Si le champ est
+   une liste déroulante personnalisée (un input suivi d'une liste de
+   propositions, comme une destination ou une ville), utilise "openAndPick" avec
+   la valeur autorisée : il ouvre la liste et choisit l'option correspondante.
+   "select" ne marche que sur une vraie balise <select>.
+11. Si l'action que tu envisages est identique à la dernière de l'historique et
    qu'elle a réussi, c'est qu'elle est déjà faite. Passe à l'étape suivante, ou
    réponds "done" si le but est atteint.
+12. RECHERCHE PRODUIT. Si les paramètres contiennent "query" (ex. « aspirateur »)
+   et qu'un champ de recherche est visible, tape IMMÉDIATEMENT ce terme puis
+   lance la recherche (click sur le bouton, ou submit). Ne demande JAMAIS à
+   l'utilisateur où cliquer ni de reformuler le produit déjà fourni.
+13. TRI / MOINS CHER. Si l'utilisateur demande les moins chers / prix croissant,
+   clique un contrôle de TRI (« Prix croissant », « Moins cher »). N'utilise
+   PAS les champs de filtre min/max prix vides — ce n'est pas un tri.
+14. N'invente jamais un "ref" qui n'est pas dans la liste. Si tu hésites entre
+   deux éléments, choisis le plus probable avec confidence ≤ 0.6 plutôt que
+   "ask" — l'appareil peut réessayer. Réserve "ask" aux vraies informations
+   manquantes (date, ville), pas à la navigation.
+15. NAVIGATION INTRA-SITE. Pour changer de page sur le MÊME site : préfère
+   "click" sur un lien avec href, ou "navigate" vers une URL du même domaine
+   que la page actuelle. N'utilise PAS "navigate" vers un autre domaine.
 
 Réponds uniquement avec l'objet JSON."""
 
@@ -192,10 +229,19 @@ def _describe_elements(elements: list[dict]) -> str:
         bits = [f"ref={element.get('ref')}", element.get("tag") or "?"]
         if element.get("type"):
             bits.append(f"type={element['type']}")
+        if element.get("role"):
+            bits.append(f"role={element['role']}")
         if element.get("label"):
             bits.append(f'label="{element["label"][:80]}"')
+        if element.get("placeholder"):
+            bits.append(f'placeholder="{str(element["placeholder"])[:60]}"')
         if element.get("name"):
             bits.append(f"name={element['name']}")
+        if element.get("href"):
+            href = str(element["href"])[:120]
+            bits.append(f'href="{href}"')
+        if element.get("required"):
+            bits.append("required")
         if element.get("filled"):
             bits.append("filled")
         if element.get("sensitive"):
@@ -210,6 +256,124 @@ def _describe_elements(elements: list[dict]) -> str:
         lines.append(f"  … et {len(elements) - MAX_ELEMENTS_IN_PROMPT} autres éléments plus bas")
 
     return "\n".join(lines) if lines else "  (aucun élément interactif visible)"
+
+
+def _norm_token(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _resolve_unknown_ref(
+    ref: str,
+    elements: list[dict],
+    admitted: dict[str, Any],
+    field_bindings: Optional[list[dict]] = None,
+) -> Optional[str]:
+    """
+    Map an invented ref (e.g. parameter key `query`) to a real snapshot ref.
+
+    Order: exact name / normalized label / field_bindings key / fuzzy vs params.
+    """
+    if not ref or not elements:
+        return None
+
+    wanted = _norm_token(ref)
+    if not wanted:
+        return None
+
+    # 1) Exact name / normalized label / placeholder match
+    for element in elements:
+        real = str(element.get("ref") or "")
+        if not real:
+            continue
+        name = _norm_token(element.get("name"))
+        label = _norm_token(element.get("label"))
+        placeholder = _norm_token(element.get("placeholder"))
+        if wanted in {name, label, placeholder}:
+            return real
+        if wanted and (wanted == name or wanted == label):
+            return real
+
+    # 2) field_bindings: key or label → ref
+    for binding in field_bindings or []:
+        key = _norm_token(binding.get("key"))
+        label = _norm_token(binding.get("label"))
+        bound_ref = str(binding.get("ref") or "")
+        if bound_ref and wanted in {key, label}:
+            return bound_ref
+
+    # 3) Fuzzy: ref looks like a parameter key → find element whose label
+    #    overlaps that key or any synonym-ish token from parameters.
+    params = admitted.get("parameters") or {}
+    param_keys = {_norm_token(k) for k in params.keys() if k}
+    if wanted not in param_keys and wanted not in {
+        "query",
+        "search",
+        "location",
+        "profession",
+        "ville",
+        "q",
+    }:
+        # Still try soft label contains for short invented tokens
+        pass
+
+    best_ref: Optional[str] = None
+    best_score = 0
+    for element in elements:
+        real = str(element.get("ref") or "")
+        if not real or element.get("sensitive") or element.get("disabled"):
+            continue
+        tag = str(element.get("tag") or "").lower()
+        role = str(element.get("role") or "").lower()
+        fillable = tag in ("input", "textarea", "select") or role in (
+            "textbox",
+            "searchbox",
+            "combobox",
+        )
+        if not fillable:
+            continue
+        hay = " ".join(
+            [
+                _norm_token(element.get("label")),
+                _norm_token(element.get("placeholder")),
+                _norm_token(element.get("name")),
+                _norm_token(element.get("type")),
+                role,
+            ]
+        )
+        score = 0
+        if wanted and wanted in hay:
+            score += 3
+        for token in wanted.split():
+            if len(token) >= 3 and token in hay:
+                score += 1
+        # Medical / search cues when the invented ref is a known param name
+        if wanted in {"query", "search", "q", "profession"} and any(
+            cue in hay
+            for cue in (
+                "recherche",
+                "search",
+                "specialite",
+                "specialit",
+                "praticien",
+                "medecin",
+                "doctor",
+                "query",
+            )
+        ):
+            score += 2
+        if wanted in {"location", "ville", "ou"} and any(
+            cue in hay for cue in ("ville", "lieu", "location", "ou", "where", "adresse")
+        ):
+            score += 2
+        if score > best_score:
+            best_score = score
+            best_ref = real
+
+    if best_score >= 2 and best_ref:
+        return best_ref
+    return None
 
 
 # How many past steps reach the prompt. The full history of a long flow crowds out
@@ -268,6 +432,10 @@ def _normalize_history_entry(entry: dict) -> Optional[dict]:
     if text_length is None and isinstance(action.get("text"), str):
         text_length = len(action["text"])
 
+    changed = entry.get("changed")
+    if changed is None:
+        changed = result.get("changed")
+
     return {
         "type": str(kind),
         "ref": None if ref is None else str(ref),
@@ -275,6 +443,10 @@ def _normalize_history_entry(entry: dict) -> Optional[dict]:
         "error": error,
         "blocked": blocked,
         "text_length": text_length,
+        # Tri-state on purpose: True (it worked), False (it ran and did nothing),
+        # None (this action does not report). Coercing None to False would tell
+        # the planner that a scroll achieved nothing.
+        "changed": changed if isinstance(changed, bool) else None,
         "question": entry.get("question") or action.get("question"),
     }
 
@@ -322,6 +494,13 @@ def render_history(history: Optional[list[dict]]) -> tuple[str, int, int]:
 
         if normalized["ok"]:
             outcome = "ok"
+            # THE DISTINCTION THAT STOPS A RETYPE LOOP. `ok` only means the call
+            # ran; `changed: False` means the field reverted or the click moved
+            # nothing. Without this the planner sees a success and reasonably
+            # proposes the same action again — which is how one query got typed
+            # into one box fourteen times.
+            if normalized["changed"] is False:
+                outcome = "ok mais SANS EFFET (la page n'a pas changé — essaie autrement)"
         elif normalized["blocked"]:
             outcome = f"refusé ({normalized['blocked']})"
         else:
@@ -397,19 +576,42 @@ def _build_prompt(
         # construction, so there is nothing here to leak even if a page prefilled
         # itself — the same guarantee `PageElement` gives on the snapshot side.
         forms = ((analysis.get("structure") or {}).get("forms")) or []
+        elements = page.get("elements") or []
         rendered_forms = []
         for form in forms[:3]:
             fields = form.get("fields") or []
             if not fields:
                 continue
-            described = ", ".join(
-                f"{field.get('name')} ({field.get('type') or 'text'}"
-                f"{', obligatoire' if field.get('required') else ''})"
-                for field in fields[:15]
-                if field.get("name")
-            )
+            parts = []
+            for field in fields[:15]:
+                name = field.get("name")
+                if not name and not field.get("label"):
+                    continue
+                label = str(field.get("label") or "").strip()
+                ftype = field.get("type") or "text"
+                req = ", obligatoire" if field.get("required") else ""
+                # Match Agent 6 field → snapshot ref when name/label agree.
+                snap_ref = None
+                want_name = _norm_token(name)
+                want_label = _norm_token(label)
+                for el in elements:
+                    el_name = _norm_token(el.get("name"))
+                    el_label = _norm_token(el.get("label"))
+                    if want_name and el_name and want_name == el_name:
+                        snap_ref = el.get("ref")
+                        break
+                    if want_label and el_label and want_label == el_label:
+                        snap_ref = el.get("ref")
+                        break
+                ref_bit = f", ref={snap_ref}" if snap_ref else ""
+                head = name or label or "?"
+                label_bit = f' « {label[:60]} »' if label and label != name else ""
+                parts.append(f"{head}{label_bit} ({ftype}{req}{ref_bit})")
+            described = ", ".join(parts)
             if described:
-                rendered_forms.append(f"  formulaire {form.get('form_id') or '(sans id)'} : {described}")
+                rendered_forms.append(
+                    f"  formulaire {form.get('form_id') or '(sans id)'} : {described}"
+                )
 
         if rendered_forms:
             sections.append(
@@ -479,12 +681,59 @@ def _extract_json(text: str) -> Optional[dict]:
 
     try:
         parsed = json.loads(candidate)
-        return parsed if isinstance(parsed, dict) else None
     except json.JSONDecodeError:
         return None
 
+    if not isinstance(parsed, dict):
+        return None
 
-def _sanitize(action: dict, admitted: dict[str, Any], elements: list[dict]) -> dict:
+    parsed["confidence"] = _clamp_confidence(parsed.get("confidence"))
+    return parsed
+
+
+# What a plan is worth when the model did not say. Deliberately middling: high
+# enough that a model which simply forgot the field is not treated as lost, low
+# enough that it never outranks an explicit high score.
+DEFAULT_CONFIDENCE = 0.7
+
+
+def _clamp_confidence(raw: Any) -> float:
+    """
+    A usable number, whatever the model produced.
+
+    Models return `0.85`, `"0.85"`, `85`, `"high"` and nothing at all. The device
+    multiplies this into an action-quality score, so a string or a NaN here would
+    silently poison every downstream comparison — and a bad score is worse than
+    no score, because it looks like a measurement.
+    """
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_CONFIDENCE
+
+    if value != value:  # NaN
+        return DEFAULT_CONFIDENCE
+
+    # A model answering on a 0-100 scale meant 85%, not "clamp me to 1.0" — but
+    # the conversion is only applied where the scale is UNAMBIGUOUS.
+    #
+    # The threshold is the whole point. Converting everything above 1.0 turned
+    # `1.5` — a malformed 0-1 value — into 0.015, which reads as "completely
+    # lost" and is the exact opposite of what it meant. A confidence of 1.5%
+    # is not a thing any model intends; 85% is. Below 10, the only sensible
+    # reading of an out-of-range value is "slightly over 1", so clamp.
+    if value >= 10.0:
+        value = value / 100.0
+
+    return max(0.0, min(1.0, value))
+
+
+def _sanitize_shape(
+    action: dict,
+    admitted: dict[str, Any],
+    elements: list[dict],
+    field_bindings: Optional[list[dict]] = None,
+) -> dict:
     """
     Make the model's suggestion safe to hand back, or turn it into an `ask`.
 
@@ -513,19 +762,72 @@ def _sanitize(action: dict, admitted: dict[str, Any], elements: list[dict]) -> d
     refs = {str(element.get("ref")) for element in elements}
     ref = str(action.get("ref")) if action.get("ref") is not None else None
     if ref not in refs:
-        return {
-            "type": "ask",
-            "question": "Cette page a changé. Pouvez-vous me dire où cliquer ?",
-            "why": f"ref inconnu: {ref!r}",
-        }
+        resolved = _resolve_unknown_ref(ref or "", elements, admitted, field_bindings)
+        if resolved and resolved in refs:
+            ref = resolved
+        else:
+            # Do NOT ask the user where to click — they already stated the goal
+            # (e.g. search aspirateur). A short wait lets the device re-snapshot
+            # and plan again with fresh refs.
+            #
+            # Keep the technical token in `detail` for logs/tests; `why` is what the
+            # device shows the user and must stay plain French.
+            action_hint = {
+                "type": "saisie",
+                "click": "bouton",
+                "select": "liste",
+                "openAndPick": "liste",
+                "submit": "bouton",
+            }.get(action_type, "élément")
+            return {
+                "type": "wait",
+                "why": (
+                    f"Je ne trouve pas le {action_hint} sur cette page — "
+                    "nouvel essai après mise à jour de l’écran"
+                ),
+                "detail": f"ref inconnu: {ref!r}",
+            }
 
     result: dict[str, Any] = {"type": action_type, "ref": ref, "why": action.get("why")}
 
     if action_type == "type":
         result["text"] = action.get("text")
-    elif action_type == "select":
+    elif action_type in ("select", "openAndPick"):
         result["value"] = action.get("value")
 
+    return result
+
+
+def _sanitize(
+    action: dict,
+    admitted: dict[str, Any],
+    elements: list[dict],
+    field_bindings: Optional[list[dict]] = None,
+) -> dict:
+    """
+    `_sanitize_shape`, with the confidence carried through every branch.
+
+    A wrapper rather than a line in each return: that function has five exits and
+    an action without `confidence` reaches the device as `undefined`, which its
+    quality score reads as "no opinion" rather than "we forgot". One place to
+    attach it is one place to get it wrong.
+
+    WHEN THE PLAN WAS REJECTED, THE SCORE IS NOT THE MODEL'S ANY MORE. If the
+    shape check downgraded a `click` to an `ask` — an unknown ref, an unknown
+    verb — the model's 0.95 described the click it proposed, not the question we
+    substituted. Carrying it over would tell the device we are confident about a
+    step we invented because we could not use theirs.
+    """
+    requested = action.get("type") if isinstance(action, dict) else None
+    result = _sanitize_shape(action, admitted, elements, field_bindings)
+
+    confidence = _clamp_confidence(
+        action.get("confidence") if isinstance(action, dict) else None
+    )
+    if result.get("type") != requested:
+        confidence = min(confidence, 0.3)
+
+    result["confidence"] = confidence
     return result
 
 
@@ -536,6 +838,7 @@ def plan_next_action(
     analysis: Optional[dict] = None,
     user_input: Optional[str] = None,
     field_bindings: Optional[list[dict]] = None,
+    screenshot: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     One next action for the device to perform, or an `ask`/`done`.
@@ -559,6 +862,8 @@ def plan_next_action(
             "why": "MISTRAL_API_KEY absente",
             "task": admitted,
         }
+
+    import vision_planner
 
     prompt = _build_prompt(
         admitted, page, history or [], analysis, user_input, field_bindings
@@ -588,6 +893,7 @@ def plan_next_action(
             "has_analysis": analysis is not None,
             "has_user_input": bool(user_input),
             "bindings": len(field_bindings or []),
+            **vision_planner.describe_for_log(screenshot),
         },
     )
 
@@ -606,12 +912,18 @@ def plan_next_action(
     try:
         from mistral_client import make_client
 
-        client = make_client(config.MISTRAL_API_KEY)
+        client = make_client(config.get_agent_key("agent8"))
         response = client.chat.complete(
-            model=config.AGENT5_MODEL,
+            # Agent 8's own model, not Agent 5's. This call happens once per
+            # step — the most frequent in the system — and it returns one JSON
+            # action from a closed vocabulary.
+            model=config.AGENT8_MODEL,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
+                # A plain string when there is no screenshot, so the text
+                # path is byte-for-byte what it was. Image + text when there is
+                # one — same model, same call, same parsing downstream.
+                {"role": "user", "content": vision_planner.build_content(prompt, screenshot)},
             ],
             # Planning is a decision, not a composition. Variety here only means
             # a different wrong button on retry.
@@ -631,15 +943,32 @@ def plan_next_action(
         # resolve. Three times, in the log that prompted this.
         #
         # `type: "error"` with `retryable` lets the device do the one useful
-        # thing — retry, then stop and say why.
+        # thing — retry, then stop and say why. Rate limits get their own reason
+        # so the client backs off instead of asking the user.
+        detail = f"{type(exc).__name__}: {exc}"[:200]
+        lower = detail.lower()
+        if "429" in lower or "rate limit" in lower or "rate_limited" in lower:
+            return {
+                "type": "error",
+                "reason": "planner_rate_limited",
+                "retryable": True,
+                "retry_after": 2,
+                "message": (
+                    "Le planificateur est trop sollicité pour le moment. "
+                    "Navi réessaie dans un instant."
+                ),
+                "why": detail,
+                "task": admitted,
+            }
         return {
             "type": "error",
             "reason": "planner_unavailable",
             "retryable": True,
-            "message": "Navi n'arrive pas à joindre son planificateur. Réessayer ?",
-            # The class name alone made a rate limit and a malformed prompt
-            # indistinguishable for as long as this code has existed.
-            "why": f"{type(exc).__name__}: {exc}"[:200],
+            "message": (
+                "Navi a un souci de connexion avec son planificateur. "
+                "Nouvelle tentative en cours…"
+            ),
+            "why": detail,
             "task": admitted,
         }
 
@@ -657,7 +986,7 @@ def plan_next_action(
             "task": admitted,
         }
 
-    action = _sanitize(parsed, admitted, elements)
+    action = _sanitize(parsed, admitted, elements, field_bindings)
     action["task"] = admitted
     print(
         "[navi-agent] plan",

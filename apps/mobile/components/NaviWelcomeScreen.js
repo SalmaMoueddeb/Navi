@@ -15,7 +15,7 @@ import naviVoice from './NaviVoice';
  * login, the last one shown before we know anything about the user at all. It
  * therefore has to be readable on the accessible defaults alone.
  */
-export default function NaviWelcomeScreen({ onGetStarted }) {
+export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(50)).current;
   const btnAnim = useRef(new Animated.Value(0)).current;
@@ -121,7 +121,22 @@ export default function NaviWelcomeScreen({ onGetStarted }) {
             <Text style={s.btnText}>C&apos;est parti !</Text>
           </LinearGradient>
         </TouchableOpacity>
-        <Text style={s.terms}>En continuant, tu acceptes nos conditions</Text>
+        {onSkipToAuth ? (
+          <TouchableOpacity
+            onPress={() => {
+              naviVoice.stop();
+              onSkipToAuth();
+            }}
+            style={{ marginTop: 12, minHeight: minTouchTarget, justifyContent: 'center' }}
+            accessibilityRole="button"
+            accessibilityLabel="Aller à la connexion"
+          >
+            <Text style={[s.terms, { textDecorationLine: 'underline' }]}>
+              Déjà un compte ? Connexion
+            </Text>
+          </TouchableOpacity>
+        ) : null}
+        <Text style={s.terms}>Dis « Hey Navi » ou appuie pour continuer</Text>
       </Animated.View>
     </LinearGradient>
   );

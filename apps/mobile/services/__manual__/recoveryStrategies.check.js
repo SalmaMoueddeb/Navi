@@ -1,0 +1,151 @@
+/**
+ * NAVI — what to try when an action achieved nothing.
+ *
+ * Four of these decisions already lived inside `_runLoop` and worked; they were
+ * simply unreachable from a test. The fifth — `use_vision` on a click that
+ * succeeded and moved nothing — is new, and it is the signature of the failure
+ * that started this whole effort: a synthetic click absorbed by an overlay, or
+ * by a widget that only listens for `pointerdown`.
+ *
+ * ORDER IS THE DESIGN. `wrong_field` is checked before everything because it is
+ * the only case where we know exactly what to ask. `stale_ref` before the vision
+ * check because a moved element is not a silent one. And the repeat question
+ * last, because it is the one that costs the user a turn.
+ *
+ * Run: node services/__manual__/recoveryStrategies.check.js
+ */
+
+const assert = require('assert');
+const { suggestRecovery, MAX_ATTEMPTS_BEFORE_ASKING } = require('../calculations/recoveryStrategies');
+
+let checks = 0;
+function check(label, fn) {
+  fn();
+  checks += 1;
+  console.log(`  ok  ${label}`);
+}
+
+const CLICK = { type: 'click', ref: '8' };
+const snap = () => ({ url: 'https://x.tn', elements: [] });
+
+// --- the new one -----------------------------------------------------------
+
+check('a click that succeeded and changed nothing asks for a screenshot', () => {
+  // THE case. `ok` with no change is exactly what an overlay-absorbed click
+  // looks like, and no length of element list can show it — a picture can.
+  const recovery = suggestRecovery(CLICK, { ok: true, changed: false }, snap(), {});
+  assert.strictEqual(recovery.strategy, 'use_vision');
+  assert.strictEqual(recovery.reason, 'click_had_no_effect');
+});
+
+check('a click that DID change something needs no recovery', () => {
+  assert.strictEqual(suggestRecovery(CLICK, { ok: true, changed: true }, snap(), {}), null);
+});
+
+check('vision is for clicks, not for typing', () => {
+  // A `type` that did not stick is a framework reverting a value; a picture of
+  // an empty field adds nothing the executor did not already report.
+  const recovery = suggestRecovery(
+    { type: 'type', ref: '7', text: 'pc gamer' },
+    { ok: true, changed: false },
+    snap(),
+    {}
+  );
+  assert.notStrictEqual(recovery?.strategy, 'use_vision');
+});
+
+// --- the ones that were already in the loop --------------------------------
+
+check('a timeout is retried once, after a wait', () => {
+  const recovery = suggestRecovery(CLICK, { ok: false, error: 'timeout' }, snap(), {
+    attemptCount: 1,
+  });
+  assert.strictEqual(recovery.strategy, 'retry_with_wait');
+  assert.ok(recovery.waitMs >= 1000);
+  assert.deepStrictEqual(recovery.thenRetry, CLICK);
+});
+
+check('a timeout is not retried forever', () => {
+  const recovery = suggestRecovery(CLICK, { ok: false, error: 'timeout' }, snap(), {
+    attemptCount: MAX_ATTEMPTS_BEFORE_ASKING,
+  });
+  assert.notStrictEqual(recovery?.strategy, 'retry_with_wait');
+});
+
+check('a stale ref does not ask for an explicit re-read', () => {
+  // The loop re-snapshots at the top of every pass. Instructing it to do so
+  // again would be a second answer to a question already settled.
+  for (const error of ['stale_ref', 'ref_not_found']) {
+    const recovery = suggestRecovery(CLICK, { ok: false, error }, snap(), {});
+    assert.strictEqual(recovery.strategy, 'stale_ref');
+    assert.ok(!('action' in recovery), 'it must suggest nothing to perform');
+  }
+});
+
+check('a wrong-field block asks a question that names the problem', () => {
+  const recovery = suggestRecovery(
+    { type: 'type', ref: '4', text: 'Paris' },
+    { ok: false },
+    snap(),
+    { guardReason: 'wrong_field' }
+  );
+  assert.strictEqual(recovery.strategy, 'ask_user_wrong_field');
+  assert.ok(recovery.question.includes('?'));
+});
+
+check('the wrong-field question outranks everything else', () => {
+  // Even on a timeout: we know precisely what went wrong, so guessing would be
+  // a worse answer than the one we have.
+  const recovery = suggestRecovery(CLICK, { ok: false, error: 'timeout' }, snap(), {
+    guardReason: 'wrong_field',
+    attemptCount: 1,
+  });
+  assert.strictEqual(recovery.strategy, 'ask_user_wrong_field');
+});
+
+check('two identical attempts ask the user rather than guessing again', () => {
+  const history = [CLICK, CLICK];
+  const recovery = suggestRecovery(CLICK, { ok: false, error: 'covered' }, snap(), {
+    history,
+    attemptCount: MAX_ATTEMPTS_BEFORE_ASKING,
+  });
+  assert.strictEqual(recovery.strategy, 'ask_user_repeat');
+  // Three real options, not a yes/no — the user should be able to redirect.
+  assert.ok(/autrement/.test(recovery.question));
+  assert.ok(/passe/.test(recovery.question));
+  assert.ok(/arr[êe]te/.test(recovery.question));
+});
+
+check('a repeat count without matching history does not ask', () => {
+  // Attempts at DIFFERENT actions are progress, not a loop.
+  const recovery = suggestRecovery(CLICK, { ok: false, error: 'covered' }, snap(), {
+    history: [{ type: 'type', ref: '7', text: 'a' }, { type: 'scroll' }],
+    attemptCount: 3,
+  });
+  assert.strictEqual(recovery, null);
+});
+
+// --- nothing invented ------------------------------------------------------
+
+check('an ordinary failure with no known remedy returns null', () => {
+  // Returning a strategy for everything would mean the loop never gives up, and
+  // "keeps trying forever" is a worse failure than "stopped and said so".
+  assert.strictEqual(
+    suggestRecovery(CLICK, { ok: false, error: 'element_disabled' }, snap(), {}),
+    null
+  );
+});
+
+check('garbage input never throws and never invents a strategy', () => {
+  for (const [action, result] of [
+    [null, null],
+    [undefined, {}],
+    [CLICK, undefined],
+    [{}, { ok: true }],
+  ]) {
+    const recovery = suggestRecovery(action, result, snap(), {});
+    assert.ok(recovery === null || typeof recovery.strategy === 'string');
+  }
+});
+
+console.log(`\n${checks} checks passed`);

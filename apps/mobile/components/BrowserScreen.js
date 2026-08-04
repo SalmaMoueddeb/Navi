@@ -24,6 +24,7 @@ import {
   View,
 } from 'react-native';
 import { WebView } from 'react-native-webview';
+import { captureRef } from 'react-native-view-shot';
 import {
   ACTION_RESULT_CHANNEL,
   NAVI_AGENT_SCRIPT,
@@ -35,10 +36,11 @@ import { BRAND_COLORS } from '@/constants/brandColors';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { analyzePage } from '@/services/NaviPageAnalysis';
 import { estimateStepBudget } from '@/services/calculations/estimateStepBudget';
+import { isMainDocumentHttpFailure } from '@/services/calculations/mainDocumentError';
 import { NaviBrowserAgent } from '@/services/NaviBrowserAgent';
 // Turns are submitted by the dock, which is now the only composer on this screen
 // — the agent overlay that used to carry its own answer field is a stub.
-import { registerBrowserHost } from '@/services/NaviBrowserConversation';
+import { registerBrowserHost, submitUserTurn } from '@/services/NaviBrowserConversation';
 import {
   appendMessage,
   isVoiceConversation,
@@ -50,6 +52,7 @@ import {
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { subscribePendingTask, takePendingTask } from '@/services/naviTaskHandoff';
 import NaviChatDock from './NaviChatDock';
+import NaviErrorRecovery from './NaviErrorRecovery';
 import NaviMascot from './NaviMascot';
 import naviVoice from './NaviVoice';
 
@@ -69,8 +72,8 @@ const POPULAR_SITES = [
   { name: 'Instagram', url: 'https://instagram.com', icon: 'logo-instagram', color: BRAND_COLORS.instagram },
   { name: 'Wikipedia', url: 'https://wikipedia.org', icon: 'book-outline', color: BRAND_COLORS.wikipedia },
   { name: 'Amazon', url: 'https://amazon.com', icon: 'logo-amazon', color: BRAND_COLORS.amazon },
+  { name: 'Boulanger', url: 'https://www.boulanger.com', icon: 'storefront-outline', color: BRAND_COLORS.boulanger },
   { name: 'GitHub', url: 'https://github.com', icon: 'logo-github', color: BRAND_COLORS.github },
-  { name: 'Reddit', url: 'https://reddit.com', icon: 'logo-reddit', color: BRAND_COLORS.reddit },
 ];
 
 // Search suggestions
@@ -136,6 +139,11 @@ export default function BrowserScreen() {
   // The last failed navigation, for the agent. Cleared on every new load, so a
   // 503 on one page cannot make the next page look dead.
   const navigationError = useRef(null);
+  // Kept in sync for onHttpError / agent getCurrentUrl without waiting a re-render.
+  const currentUrlRef = useRef(null);
+  useEffect(() => {
+    currentUrlRef.current = currentUrl;
+  }, [currentUrl]);
 
   // Filter suggestions based on input
   useEffect(() => {
@@ -251,27 +259,35 @@ export default function BrowserScreen() {
     const { nativeEvent } = syntheticEvent;
     console.warn('HTTP error:', nativeEvent);
 
-    // Only show error UI for 4xx/5xx codes
-    if (nativeEvent.statusCode >= 400) {
-      // THE AGENT CANNOT SEE WEBVIEW EVENTS. Recorded here so it can stop waiting
-      // for a page that will never answer: in the run that prompted this, a 503
-      // produced ten snapshot attempts over 16 seconds and then a message
-      // blaming Navi's own script.
-      //
-      // A ref, not state: the agent reads it from inside a loop that must not
-      // wait for a re-render, and it is never rendered.
-      navigationError.current = {
-        status: nativeEvent.statusCode,
-        description: nativeEvent.description || '',
-      };
-      setHasError(true);
-      setErrorInfo({
-        type: 'http',
-        code: nativeEvent.statusCode,
-        description: nativeEvent.description || `Erreur HTTP ${nativeEvent.statusCode}`,
-      });
+    if (nativeEvent.statusCode < 400) return;
+
+    const errorUrl = nativeEvent.url || '';
+    const mainUrl = currentUrlRef.current || currentUrl;
+    // Sub-resource 503/403 must not poison a working main document.
+    if (!isMainDocumentHttpFailure(errorUrl, mainUrl)) {
+      return;
     }
-  }, []);
+
+    // HTTP 403 often means bot detection - provide better context
+    const is403 = nativeEvent.statusCode === 403;
+    const description = is403
+      ? 'Ce site bloque les accès automatisés. Vous pouvez continuer manuellement.'
+      : nativeEvent.description || `Erreur HTTP ${nativeEvent.statusCode}`;
+
+    navigationError.current = {
+      status: nativeEvent.statusCode,
+      description: nativeEvent.description || '',
+      url: errorUrl,
+      botBlocked: is403,
+    };
+    setHasError(true);
+    setErrorInfo({
+      type: 'http',
+      code: nativeEvent.statusCode,
+      description,
+      botBlocked: is403,
+    });
+  }, [currentUrl]);
 
   const onShouldStartLoadWithRequest = useCallback((request) => {
     return true;
@@ -285,8 +301,15 @@ export default function BrowserScreen() {
    * user does inside a page becomes visible.
    */
   const onMessage = useCallback((event) => {
+    const raw = event.nativeEvent.data;
+    // Pages and injected scripts sometimes post plain strings (e.g. "dom…");
+    // only JSON objects/arrays are for our bridge.
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return;
+
     try {
-      const payload = JSON.parse(event.nativeEvent.data);
+      const payload = JSON.parse(trimmed);
 
       // The agent loop owns its own snapshot/action channels when a session is
       // live. Hand those off before the one-shot explain-page waiter sees them.
@@ -406,15 +429,56 @@ export default function BrowserScreen() {
       // with no way to answer it.
       onAskUser: (question) => {
         appendMessage({ role: 'navi', text: question });
-        // A question the user cannot hear is a question that stops the
-        // conversation: they are watching the page, not the transcript behind
-        // the sheet, and the agent is parked until they answer.
-        if (isVoiceConversation()) naviVoice.chatResponse(question);
+        // Hands-free: speak then wait for an answer when the user is in a
+        // voice session (Hey Navi / mic). Typed sessions stay silent.
+        if (!isVoiceConversation()) return;
+        (async () => {
+          try {
+            const heard = await naviVoice.speakThenListen({
+              say: question,
+              retries: 2,
+              quietEmptyRetries: 1,
+              emptyPrompt: 'Je vous écoute. Répondez à voix haute, ou tapez dans le champ.',
+            });
+            if (!heard.ok) return;
+            submitUserTurn(heard.text, { interactionMode: 'voice' });
+          } catch {
+            // Speak/listen failures must not crash the parked agent.
+          }
+        })();
       },
       // A run the user restarted by talking. Nobody is awaiting it, so this is
       // the only place its outcome can reach the transcript.
-      onFollowUp: (result) => reportAgentOutcome(result, { task: agent5Output }),
+      onFollowUp: (result) =>
+        reportAgentOutcome(result, {
+          task: agent5Output,
+          pageContext: agent.getPageContext?.() || null,
+        }),
       getNavigationError: () => navigationError.current,
+      clearNavigationError: () => {
+        navigationError.current = null;
+        setHasError(false);
+        setErrorInfo(null);
+      },
+      // Agent 8's eyes. Captured from the WebView the user is looking at, so
+      // the planner sees the same page in the same session — not a server-side
+      // render of a logged-out copy. Downscaled hard: the planner needs layout,
+      // not a poster.
+      captureScreenshot: async () => {
+        if (!webViewRef.current) return null;
+        return captureRef(webViewRef, {
+          format: 'jpg',
+          quality: 0.5,
+          width: 720,
+          result: 'base64',
+        });
+      },
+      // The ref ONLY, deliberately. `currentUrl` here would be captured when the
+      // agent was created and never updated — and this is read from inside a
+      // loop that runs for minutes, to answer "am I already on the target
+      // site?". A stale answer there re-navigates and destroys the page the user
+      // is looking at, which is the exact failure `reused_page` exists to stop.
+      getCurrentUrl: () => currentUrlRef.current,
       // The injected script runs inside the page and cannot reach the theme, so
       // the one mark the agent draws on a page is handed its colour from here.
       highlightColor: colors.primary,
@@ -428,7 +492,10 @@ export default function BrowserScreen() {
     // THE 8 -> 5 RETURN LEG. The run is over; the conversation is where the user
     // finds out how it went. Without this the agent finished silently on a tab
     // the user may already have left.
-    reportAgentOutcome(result, { task: agent5Output });
+    reportAgentOutcome(result, {
+      task: agent5Output,
+      pageContext: agent.getPageContext?.() || null,
+    });
   }, [colors.primary]);
 
   /**
@@ -443,10 +510,11 @@ export default function BrowserScreen() {
     return registerBrowserHost({
       getAgent: () => agentRef.current,
       getPageContext: () => agentRef.current?.getPageContext() || null,
-      isPageOpen: () => !!currentUrl && !hasError,
+      // Soft HTTP banners keep the WebView mounted — the page is still "open".
+      isPageOpen: () => !!currentUrl,
       startTask: startAgentForTask,
     });
-  }, [startAgentForTask, currentUrl, hasError]);
+  }, [startAgentForTask, currentUrl]);
 
   useEffect(() => {
     const consume = (pending) => {
@@ -475,9 +543,43 @@ export default function BrowserScreen() {
     }
   };
 
+  // Soft banner over a still-mounted WebView (403/4xx must not unmount the page).
+  // MUST stay above any early return — a conditional useCallback breaks the
+  // Search Home → WebView transition (Rules of Hooks) and the agent never opens.
+  const handleSoftErrorAction = useCallback((actionId) => {
+    switch (actionId) {
+      case 'retry':
+        handleReload();
+        break;
+      case 'back':
+        setHasError(false);
+        setErrorInfo(null);
+        handleGoBack();
+        break;
+      case 'home':
+        handleHome();
+        break;
+      case 'manual':
+        setHasError(false);
+        setErrorInfo(null);
+        agentRef.current?.stop('Vous reprenez la main.');
+        agentRef.current = null;
+        setAgentState(null);
+        clearWebTasksStarted();
+        break;
+      case 'dismiss':
+        setHasError(false);
+        setErrorInfo(null);
+        break;
+      default:
+        setHasError(false);
+        setErrorInfo(null);
+    }
+  }, []);
+
   // ── Search Home Screen ─────────────────────
 
-  if (!currentUrl && !hasError) {
+  if (!currentUrl) {
     return (
       <KeyboardAvoidingView
         style={s.container}
@@ -559,54 +661,6 @@ export default function BrowserScreen() {
     );
   }
 
-  // ── Error UI ───────────────────────────────
-
-  if (hasError && errorInfo) {
-    return (
-      <View style={s.container}>
-        <View style={s.errorContainer}>
-          <Ionicons
-            name={errorInfo.type === 'http' ? 'cloud-offline-outline' : 'warning-outline'}
-            size={64}
-            color={colors.error}
-          />
-          <Text style={s.errorTitle}>
-            {errorInfo.type === 'http'
-              ? `Erreur ${errorInfo.code}`
-              : 'Impossible de se connecter'}
-          </Text>
-          <Text style={s.errorMessage}>
-            {errorInfo.description || 'Vérifie ta connexion internet ou réessaie.'}
-          </Text>
-
-          <View style={s.errorActions}>
-            <TouchableOpacity style={s.errorBtn} onPress={handleReload}>
-              <Ionicons name="refresh-outline" size={20} color={colors.primary} />
-              <Text style={s.errorBtnText}>Réessayer</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={[s.errorBtn, s.errorBtnSecondary]} onPress={handleHome}>
-              <Ionicons name="home-outline" size={20} color={colors.textMuted} />
-              <Text style={[s.errorBtnText, s.errorBtnTextSecondary]}>Accueil</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        {/* Bottom nav bar */}
-        <View style={s.navBar}>
-          <TouchableOpacity onPress={handleGoBack} disabled={!canGoBack} style={s.navBtn}>
-            <Ionicons name="chevron-back" size={24} color={canGoBack ? colors.primary : colors.textMuted} />
-          </TouchableOpacity>
-          <TouchableOpacity onPress={handleHome} style={s.navBtn}>
-            <Ionicons name="home-outline" size={22} color={colors.primary} />
-          </TouchableOpacity>
-          <TouchableOpacity onPress={handleReload} style={s.navBtn}>
-            <Ionicons name="refresh" size={22} color={colors.primary} />
-          </TouchableOpacity>
-        </View>
-      </View>
-    );
-  }
-
   // ── Browser view (WebView) ─────────────────
 
   return (
@@ -638,7 +692,16 @@ export default function BrowserScreen() {
         )}
       </View>
 
-      {/* WebView */}
+      {hasError && errorInfo ? (
+        <NaviErrorRecovery
+          variant="banner"
+          errorInfo={errorInfo}
+          onAction={handleSoftErrorAction}
+          canGoBack={canGoBack}
+        />
+      ) : null}
+
+      {/* WebView — kept mounted on HTTP errors so cookies / challenge UI survive */}
       <WebView
         ref={webViewRef}
         source={{ uri: currentUrl }}
@@ -649,6 +712,8 @@ export default function BrowserScreen() {
         allowsInlineMediaPlayback
         sharedCookiesEnabled={Platform.OS === 'ios'}
         thirdPartyCookiesEnabled={Platform.OS === 'android'}
+        // Persistent cookie/storage jar (mobile equivalent of stealth.py bot_profile).
+        cacheEnabled
         onLoadStart={onLoadStart}
         onLoadProgress={onLoadProgress}
         onLoad={onLoad}
@@ -671,7 +736,7 @@ export default function BrowserScreen() {
         setBuiltInZoomControls
         setDisplayZoomControls={false}
         scalesPageToFit
-        userAgent="Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1 NaviAssistant/1.0"
+        // Platform-default WebView UA — no NaviAssistant token (fingerprints as a bot).
       />
 
       {/* Bottom navigation bar */}

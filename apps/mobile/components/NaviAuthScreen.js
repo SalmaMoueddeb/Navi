@@ -1,6 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert,
   Animated,
@@ -11,10 +11,23 @@ import {
 } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { supabase } from '../lib/supabase';
+import {
+  isAffirmative,
+  isReadyAfterTyping,
+  isTypingRequest,
+  looksUsable,
+  nextStep,
+  passwordLengthConfirm,
+  readBackFor,
+  spokenToEmail,
+  spokenToPassword,
+} from '@/services/calculations/voiceAuthFlow';
+import { isNegative, markVoicePreferred } from '@/services/naviVoiceSession';
+import { correctAuthField } from '@/services/voice/correctUtterance';
 import NaviMascot from './NaviMascot';
 import naviVoice from './NaviVoice';
 
-export default function NaviAuthScreen({ onLogin }) {
+const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
   const { tokens } = useNaviTheme();
   const { colors, gradients } = tokens;
   const s = useMemo(() => makeStyles(tokens), [tokens]);
@@ -41,10 +54,330 @@ export default function NaviAuthScreen({ onLogin }) {
   }, []);
 
   useEffect(() => {
+    if (authSucceeded.current) return;
     updateNaviMessage();
   }, [mode, email, password, name]);
 
+  // ── Voice-guided sign-in ───────────────────
+  //
+  // The screen already spoke and never listened, on the surface with the most
+  // typing and the smallest targets in the app. This closes that loop: Navi asks
+  // for a field, listens, fills it, reads it back, and moves on.
+  //
+  // The sequencing lives in `calculations/voiceAuthFlow` so it can be exercised
+  // by `npm run check` rather than only by talking to a phone. This component
+  // does the parts only it can: touching state and the recogniser.
+  //
+  // THE PASSWORD IS DICTATABLE — your decision, and the reason is real: a user
+  // who cannot type a long password on a phone keyboard is otherwise locked out
+  // of their own account. The flow module marks it `secret`, which means the
+  // recogniser is asked to stay on-device and the value is never read back,
+  // never logged, and never put in an accessibility label.
+  const [voiceGuiding, setVoiceGuiding] = useState(false);
+  const voiceValues = useRef({ name: '', email: '', password: '' });
+  const voiceCancelled = useRef(false);
+  const authSucceeded = useRef(false);
+  const passwordInputRef = useRef(null);
+  const passwordLiveRef = useRef('');
+
+  const stopVoiceGuide = useCallback(() => {
+    voiceCancelled.current = true;
+    setVoiceGuiding(false);
+    naviVoice.stop();
+    naviVoice.cancelDictation();
+  }, []);
+
+  const switchMode = useCallback((newMode) => {
+    if (loading || authSucceeded.current) return;
+    setMode(newMode);
+    naviVoice.stop();
+    setTimeout(() => naviVoice.authGreeting(newMode), 300);
+  }, [loading]);
+
+  const submitWithValues = useCallback(
+    async ({ email: e, password: p, name: n, mode: m }) => {
+      if (!e || !p || (m === 'register' && !n)) {
+        await naviVoice.speak('Il me manque encore des informations.');
+        Alert.alert('Oups', "Remplis tous les champs s'il te plaît !");
+        return;
+      }
+
+      // Stop the field guide before success TTS so it cannot retry "mot de passe".
+      stopVoiceGuide();
+      setLoading(true);
+      try {
+        if (m === 'register') {
+          const { data, error } = await supabase.auth.signUp({
+            email: e,
+            password: p,
+            options: { data: { full_name: n } },
+          });
+          if (error) throw error;
+          authSucceeded.current = true;
+          setMood('love');
+          setNaviMessage('Compte créé ! Vérifie tes emails ✉️');
+          await naviVoice.authSuccess();
+          if (data?.session) setTimeout(() => onLogin?.(), 800);
+        } else {
+          const { error } = await supabase.auth.signInWithPassword({
+            email: e,
+            password: p,
+          });
+          if (error) throw error;
+          authSucceeded.current = true;
+          setMood('love');
+          setNaviMessage("Bienvenue dans l'aventure ! 💜");
+          await naviVoice.authSuccess();
+          setTimeout(() => onLogin?.(), 800);
+        }
+      } catch (error) {
+        authSucceeded.current = false;
+        setMood('sleep');
+        setNaviMessage('Oups, une erreur est survenue...');
+        await naviVoice.speak(
+          'La connexion a échoué. Vérifiez vos identifiants, ou réessayez à la voix.'
+        );
+        Alert.alert("Erreur d'authentification", error.message);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onLogin, stopVoiceGuide]
+  );
+
+  const runVoiceGuide = useCallback(async () => {
+    if (loading || authSucceeded.current) return;
+    if (voiceGuiding) {
+      stopVoiceGuide();
+      return;
+    }
+
+    markVoicePreferred();
+    voiceCancelled.current = false;
+    setVoiceGuiding(true);
+    voiceValues.current = { name, email, password };
+
+    const onDeviceReady = await naviVoice.isOnDeviceAvailable();
+
+    for (let turn = 0; turn < 16; turn += 1) {
+      if (voiceCancelled.current) return;
+
+      const step = nextStep({
+        mode,
+        values: voiceValues.current,
+        onDeviceReady,
+      });
+
+      if (step.done) {
+        await naviVoice.speak(step.say || 'Parfait, je vous connecte.');
+        if (voiceCancelled.current) return;
+        setVoiceGuiding(false);
+        const submitEmail = voiceValues.current.email;
+        const submitPassword = voiceValues.current.password;
+        const submitName = voiceValues.current.name;
+        if (submitEmail) setEmail(submitEmail);
+        if (submitPassword) setPassword(submitPassword);
+        if (submitName) setName(submitName);
+        await submitWithValues({
+          email: submitEmail,
+          password: submitPassword,
+          name: submitName,
+          mode,
+        });
+        return;
+      }
+
+      const fieldRetries = 2;
+      const isPassword = step.field === 'password';
+      const heard = await naviVoice.speakThenListen({
+        say: step.say,
+        onDevice: step.onDevice,
+        secret: !!step.secret,
+        // Email/name: Voxtral preferred; password: OS only (never upload secret audio).
+        preferVoxtral: !step.secret,
+        retries: fieldRetries,
+        quietEmptyRetries: 1,
+        // Password: longer silence so slow letter-by-letter dictation survives.
+        silenceMs: isPassword ? 5000 : undefined,
+        noSpeechTimeoutMs: isPassword ? 15000 : undefined,
+        dictationTimeoutMs: isPassword ? 25000 : undefined,
+        emptyPrompt:
+          step.field === 'email'
+            ? 'Je vous écoute. Épellez votre email lentement.'
+            : 'Je vous écoute. Ou dites « taper » pour le clavier.',
+      });
+      if (voiceCancelled.current) return;
+
+      // Password: optional keyboard path (« taper »).
+      if (step.field === 'password' && isTypingRequest(heard.text)) {
+        await naviVoice.speak(
+          "D'accord, tapez votre mot de passe. Dites « prêt » quand vous avez fini."
+        );
+        setShowPassword(false);
+        setTimeout(() => passwordInputRef.current?.focus?.(), 300);
+        const ready = await naviVoice.speakThenListen({
+          say: '',
+          retries: 2,
+          quietEmptyRetries: 1,
+          emptyPrompt: "Dites « prêt » quand le mot de passe est tapé.",
+        });
+        if (voiceCancelled.current) return;
+        if (!isReadyAfterTyping(ready.text) && !isAffirmative(ready.text)) {
+          await naviVoice.speak('On réessaie le mot de passe.');
+          continue;
+        }
+        const livePassword = String(passwordLiveRef.current || password || '').trim();
+        if (!livePassword) {
+          await naviVoice.speak("Je n'ai pas trouvé de mot de passe. On réessaie.");
+          continue;
+        }
+        voiceValues.current.password = livePassword;
+        setPassword(livePassword);
+        const lengthConfirm = passwordLengthConfirm(livePassword);
+        const confirm = await naviVoice.speakThenListen({
+          say: lengthConfirm,
+          retries: 1,
+          quietEmptyRetries: 1,
+          emptyPrompt: 'Dites oui ou non.',
+        });
+        if (voiceCancelled.current) return;
+        if (!confirm.ok || isNegative(confirm.text) || !isAffirmative(confirm.text)) {
+          await naviVoice.speak('D’accord, on recommence le mot de passe.');
+          voiceValues.current.password = '';
+          setPassword('');
+          continue;
+        }
+        continue;
+      }
+
+      // Local heuristic first, then LLM field correction (falls back to heuristic).
+      let value =
+        step.field === 'email'
+          ? spokenToEmail(heard.text)
+          : step.field === 'password'
+            ? spokenToPassword(heard.text)
+            : String(heard.text || '').trim();
+
+      if (heard.ok && value) {
+        try {
+          const corrected = await correctAuthField(step.field, heard.text, {
+            timeoutMs: 4000,
+          });
+          if (corrected) {
+            if (step.field === 'email') {
+              value = spokenToEmail(corrected) || value;
+            } else if (step.field === 'password') {
+              value = spokenToPassword(corrected) || value;
+            } else {
+              value = String(corrected).trim() || value;
+            }
+          }
+        } catch {
+          // Keep heuristic value.
+        }
+      }
+
+      // Password: always confirm length on the normalized secret.
+      if (step.field === 'password') {
+        value = spokenToPassword(value);
+      }
+
+      if (!heard.ok || !looksUsable(step.field, value)) {
+        await naviVoice.speak(
+          step.field === 'password'
+            ? "Je n'ai pas bien entendu votre mot de passe. Dictez-le à nouveau, ou dites « taper » pour le clavier."
+            : "Je n'ai pas bien entendu. On réessaie ce champ."
+        );
+        continue;
+      }
+
+      if (step.readBack) {
+        const confirmation = readBackFor(step.field, value);
+        const confirm = await naviVoice.speakThenListen({
+          say: confirmation,
+          retries: 1,
+          quietEmptyRetries: 1,
+          emptyPrompt: 'Dites oui ou non.',
+        });
+        if (voiceCancelled.current) return;
+        if (!confirm.ok || isNegative(confirm.text)) {
+          await naviVoice.speak('D’accord, on recommence ce champ.');
+          continue;
+        }
+        if (!isAffirmative(confirm.text)) {
+          const again = await naviVoice.speakThenListen({
+            say: 'Dites oui pour confirmer, ou non pour recommencer.',
+            retries: 0,
+            quietEmptyRetries: 1,
+          });
+          if (voiceCancelled.current) return;
+          if (!isAffirmative(again.text)) {
+            await naviVoice.speak('D’accord, on recommence ce champ.');
+            continue;
+          }
+        }
+      } else if (step.confirmLength) {
+        const lengthConfirm = passwordLengthConfirm(value);
+        const confirm = await naviVoice.speakThenListen({
+          say: lengthConfirm,
+          retries: 1,
+          quietEmptyRetries: 1,
+          emptyPrompt: 'Dites oui ou non.',
+        });
+        if (voiceCancelled.current) return;
+        if (!confirm.ok || isNegative(confirm.text) || !isAffirmative(confirm.text)) {
+          await naviVoice.speak('D’accord, on recommence le mot de passe.');
+          continue;
+        }
+      }
+
+      voiceValues.current[step.field] = value;
+      if (step.field === 'name') setName(value);
+      else if (step.field === 'email') setEmail(value);
+      else if (step.field === 'password') {
+        passwordLiveRef.current = value;
+        setPassword(value);
+      }
+    }
+
+    setVoiceGuiding(false);
+  }, [
+    voiceGuiding,
+    stopVoiceGuide,
+    loading,
+    mode,
+    name,
+    email,
+    password,
+    submitWithValues,
+  ]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      startVoiceGuide: () => {
+        if (loading || authSucceeded.current || voiceGuiding) return;
+        runVoiceGuide();
+      },
+      stopVoiceGuide,
+      isBusy: () => !!(loading || voiceGuiding || authSucceeded.current),
+      switchMode: (next) => switchMode(next),
+      getMode: () => mode,
+    }),
+    [voiceGuiding, runVoiceGuide, stopVoiceGuide, mode, switchMode, loading]
+  );
+
+  useEffect(
+    () => () => {
+      voiceCancelled.current = true;
+      naviVoice.cancelDictation();
+      naviVoice.stop();
+    },
+    []
+  );
+
   const updateNaviMessage = () => {
+    if (authSucceeded.current) return;
     if (mode === 'register' && !name && !email) {
       setNaviMessage("Enchanté ! Dis-moi ton prénom 😊");
       setMood('happy');
@@ -82,60 +415,8 @@ export default function NaviAuthScreen({ onLogin }) {
     updateNaviMessage();
   };
 
-  // 👈 Integrated real Supabase auth logic
   const onSubmit = async () => {
-    if (!email || !password || (mode === 'register' && !name)) {
-      Alert.alert("Oups", "Remplis tous les champs s'il te plaît !");
-      return;
-    }
-
-    setLoading(true);
-
-    try {
-      if (mode === 'register') {
-        const { data, error } = await supabase.auth.signUp({
-          email,
-          password,
-          options: {
-            data: { full_name: name },
-          },
-        });
-
-        if (error) throw error;
-
-        setMood('love');
-        setNaviMessage("Compte créé ! Vérifie tes emails ✉️");
-        naviVoice.authSuccess();
-        
-        if (data?.session) {
-          setTimeout(() => onLogin?.(), 1500);
-        }
-      } else {
-        const { data, error } = await supabase.auth.signInWithPassword({
-          email,
-          password,
-        });
-
-        if (error) throw error;
-
-        setMood('love');
-        setNaviMessage("Bienvenue dans l'aventure ! 💜");
-        naviVoice.authSuccess();
-        setTimeout(() => onLogin?.(), 1500);
-      }
-    } catch (error) {
-      setMood('sleep');
-      setNaviMessage("Oups, une erreur est survenue...");
-      Alert.alert("Erreur d'authentification", error.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const switchMode = (newMode) => {
-    setMode(newMode);
-    naviVoice.stop();
-    setTimeout(() => naviVoice.authGreeting(newMode), 300);
+    await submitWithValues({ email, password, name, mode });
   };
 
   return (
@@ -168,6 +449,28 @@ export default function NaviAuthScreen({ onLogin }) {
 
           {/* Form */}
           <View style={s.form}>
+            {/* Voice-guided sign-in. Offered, never imposed: the fields below
+                stay fully usable by typing, which also matters because
+                `expo-speech-recognition` does not exist in Expo Go. */}
+            <TouchableOpacity
+              style={[s.voiceGuideBtn, voiceGuiding && s.voiceGuideBtnActive]}
+              onPress={runVoiceGuide}
+              accessibilityRole="button"
+              accessibilityLabel={
+                voiceGuiding ? 'Arrêter la saisie vocale' : 'Se connecter à la voix'
+              }
+              accessibilityState={{ busy: voiceGuiding }}
+            >
+              <Ionicons
+                name={voiceGuiding ? 'stop-circle' : 'mic'}
+                size={20}
+                color={voiceGuiding ? colors.textOnPrimary : colors.primary}
+              />
+              <Text style={[s.voiceGuideText, voiceGuiding && s.voiceGuideTextActive]}>
+                {voiceGuiding ? 'Navi vous écoute — appuyez pour arrêter' : 'Faire à la voix'}
+              </Text>
+            </TouchableOpacity>
+
             {mode === 'register' && (
               <View style={s.inputWrap}>
                 <Ionicons name="person-outline" size={18} color={colors.primary} style={s.inputIcon} />
@@ -180,7 +483,21 @@ export default function NaviAuthScreen({ onLogin }) {
             </View>
             <View style={s.inputWrap}>
               <Ionicons name="lock-closed-outline" size={18} color={colors.primary} style={s.inputIcon} />
-              <TextInput style={s.input} placeholder="Mot de passe" placeholderTextColor={colors.textMuted} value={password} onChangeText={setPassword} secureTextEntry={!showPassword} onFocus={() => onFieldFocus('password')} onBlur={onFieldBlur} accessibilityLabel="Mot de passe" />
+              <TextInput
+                ref={passwordInputRef}
+                style={s.input}
+                placeholder="Mot de passe"
+                placeholderTextColor={colors.textMuted}
+                value={password}
+                onChangeText={(t) => {
+                  passwordLiveRef.current = t;
+                  setPassword(t);
+                }}
+                secureTextEntry={!showPassword}
+                onFocus={() => onFieldFocus('password')}
+                onBlur={onFieldBlur}
+                accessibilityLabel="Mot de passe"
+              />
               <TouchableOpacity
                 onPress={() => setShowPassword(!showPassword)}
                 style={s.eyeBtn}
@@ -222,7 +539,9 @@ export default function NaviAuthScreen({ onLogin }) {
       </LinearGradient>
     </KeyboardAvoidingView>
   );
-}
+});
+
+export default NaviAuthScreen;
 
 /**
  * This is the screen the mini-games exist to improve.
@@ -260,6 +579,23 @@ function makeStyles(t) {
     tabText: { fontSize: font(14), fontWeight: '500', color: c.textSecondary },
     tabTextActive: { color: c.primary, fontWeight: '700' },
     form: { width: '100%', gap: 14 },
+    voiceGuideBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 8,
+      minHeight: tap,
+      paddingHorizontal: 16,
+      borderRadius: 14,
+      backgroundColor: c.surfaceAlt,
+      borderWidth: 1,
+      borderColor: c.primary,
+    },
+    // Listening changes the icon as well as the fill, so the state is not
+    // carried on colour alone.
+    voiceGuideBtnActive: { backgroundColor: c.primary, borderColor: c.primary },
+    voiceGuideText: { color: c.primary, fontWeight: '700', fontSize: font(15) },
+    voiceGuideTextActive: { color: c.textOnPrimary },
     inputWrap: {
       flexDirection: 'row', alignItems: 'center', backgroundColor: c.surface, borderRadius: 14,
       paddingHorizontal: 14, borderWidth: 1, borderColor: c.cardBorder, minHeight: tap + 8,
