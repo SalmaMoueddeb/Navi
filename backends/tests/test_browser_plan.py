@@ -88,7 +88,7 @@ def test_null_label_and_selected_index_do_not_422(client, monkeypatch):
     whole plan call and abort the agent at step 0.
     """
 
-    def fake_plan(task, page, history=None, analysis=None, user_input=None):
+    def fake_plan(task, page, history=None, analysis=None, user_input=None, **_extra):
         return {"type": "done", "why": "ok"}
 
     monkeypatch.setattr(browser_planner, "plan_next_action", fake_plan)
@@ -122,7 +122,7 @@ def test_null_label_and_selected_index_do_not_422(client, monkeypatch):
 
 
 def test_null_parameter_values_are_stripped(client, monkeypatch):
-    def fake_plan(task, page, history=None, analysis=None, user_input=None):
+    def fake_plan(task, page, history=None, analysis=None, user_input=None, **_extra):
         assert "location" not in task["parameters"]
         assert task["parameters"]["profession"] == "dentiste"
         return {"type": "ask", "question": "?", "why": "test"}
@@ -180,7 +180,7 @@ def test_unknown_task_with_site_is_clamped_not_refused(client, monkeypatch):
     )
     assert admitted["task_description"] == "search_general"
 
-    def fake_plan(task, page, history=None, analysis=None, user_input=None):
+    def fake_plan(task, page, history=None, analysis=None, user_input=None, **_extra):
         # Stub after admit_task assertion above — route must not refuse.
         return {"type": "done", "why": "ok"}
 
@@ -248,7 +248,7 @@ def test_an_admissible_task_reaches_the_planner(client, monkeypatch):
     """
     captured = {}
 
-    def fake_plan(task, page, history=None, analysis=None, user_input=None):
+    def fake_plan(task, page, history=None, analysis=None, user_input=None, **_extra):
         captured["task"] = task
         captured["page"] = page
         captured["user_input"] = user_input
@@ -281,7 +281,7 @@ def test_the_users_answer_reaches_the_planner(client, monkeypatch):
     """
     captured = {}
 
-    def fake_plan(task, page, history=None, analysis=None, user_input=None):
+    def fake_plan(task, page, history=None, analysis=None, user_input=None, **_extra):
         captured["user_input"] = user_input
         return {"type": "type", "ref": "1", "text": "Lyon", "why": "saisir la destination"}
 

@@ -34,17 +34,21 @@ import { BROWSER_INJECTED_SCRIPT } from '@/components/webview/naviInjectedScript
 import { BRAND_COLORS } from '@/constants/brandColors';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { analyzePage } from '@/services/NaviPageAnalysis';
+import { estimateStepBudget } from '@/services/calculations/estimateStepBudget';
 import { NaviBrowserAgent } from '@/services/NaviBrowserAgent';
-import { registerBrowserHost, submitUserTurn } from '@/services/NaviBrowserConversation';
+// Turns are submitted by the dock, which is now the only composer on this screen
+// — the agent overlay that used to carry its own answer field is a stub.
+import { registerBrowserHost } from '@/services/NaviBrowserConversation';
 import {
   appendMessage,
   isVoiceConversation,
+  clearWebTasksStarted,
+  markWebTasksStarted,
   reportAgentOutcome,
   rewriteStaleNavDenial,
 } from '@/services/naviChatSession';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { subscribePendingTask, takePendingTask } from '@/services/naviTaskHandoff';
-import NaviAgentOverlay from './NaviAgentOverlay';
 import NaviChatDock from './NaviChatDock';
 import NaviMascot from './NaviMascot';
 import naviVoice from './NaviVoice';
@@ -125,11 +129,13 @@ export default function BrowserScreen() {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [pageSummary, setPageSummary] = useState(null);
   const [agentState, setAgentState] = useState(null);
-  const [chatDockOpen, setChatDockOpen] = useState(false);
   // Resolver for the snapshot currently being awaited, or null. A ref rather
   // than state because resolving it must not wait for a re-render.
   const pendingSnapshot = useRef(null);
   const agentRef = useRef(null);
+  // The last failed navigation, for the agent. Cleared on every new load, so a
+  // 503 on one page cannot make the next page look dead.
+  const navigationError = useRef(null);
 
   // Filter suggestions based on input
   useEffect(() => {
@@ -199,6 +205,9 @@ export default function BrowserScreen() {
     setLoadProgress(0.1);
     setHasError(false);
     setErrorInfo(null);
+    // A new navigation clears the last failure. Without this the agent would
+    // treat every subsequent page as dead for the rest of the session.
+    navigationError.current = null;
   }, []);
 
   const onLoadProgress = useCallback(({ nativeEvent }) => {
@@ -227,6 +236,7 @@ export default function BrowserScreen() {
   const onError = useCallback((syntheticEvent) => {
     const { nativeEvent } = syntheticEvent;
     console.warn('WebView error:', nativeEvent);
+    navigationError.current = { status: null, description: nativeEvent.description };
     setHasError(true);
     setErrorInfo({
       type: 'error',
@@ -243,6 +253,17 @@ export default function BrowserScreen() {
 
     // Only show error UI for 4xx/5xx codes
     if (nativeEvent.statusCode >= 400) {
+      // THE AGENT CANNOT SEE WEBVIEW EVENTS. Recorded here so it can stop waiting
+      // for a page that will never answer: in the run that prompted this, a 503
+      // produced ten snapshot attempts over 16 seconds and then a message
+      // blaming Navi's own script.
+      //
+      // A ref, not state: the agent reads it from inside a loop that must not
+      // wait for a re-render, and it is never rendered.
+      navigationError.current = {
+        status: nativeEvent.statusCode,
+        description: nativeEvent.description || '',
+      };
       setHasError(true);
       setErrorInfo({
         type: 'http',
@@ -361,6 +382,8 @@ export default function BrowserScreen() {
 
     // Drop contradictory "I can't navigate" bubbles before the WebView acts.
     rewriteStaleNavDenial(agent5Output);
+    // Hide re-admit CTAs so the dock does not offer "Ouvrir…" mid-run.
+    markWebTasksStarted(agent5Output);
 
     const agent = new NaviBrowserAgent({
       inject: (js) => webViewRef.current?.injectJavaScript(js),
@@ -371,6 +394,10 @@ export default function BrowserScreen() {
         setHasError(false);
         setErrorInfo(null);
         setPageSummary(null);
+        // An agent-driven navigation is a fresh page. `onLoadStart` also clears
+        // this, but it fires asynchronously and the agent starts asking for a
+        // snapshot before it does.
+        navigationError.current = null;
       },
       onStateChange: setAgentState,
       // The agent's question goes into the conversation, on the surface the
@@ -387,9 +414,12 @@ export default function BrowserScreen() {
       // A run the user restarted by talking. Nobody is awaiting it, so this is
       // the only place its outcome can reach the transcript.
       onFollowUp: (result) => reportAgentOutcome(result, { task: agent5Output }),
+      getNavigationError: () => navigationError.current,
       // The injected script runs inside the page and cannot reach the theme, so
       // the one mark the agent draws on a page is handed its colour from here.
       highlightColor: colors.primary,
+      // Ceiling from the query — not a fixed 12 for every task.
+      stepBudget: estimateStepBudget(agent5Output),
     });
     agentRef.current = agent;
 
@@ -728,13 +758,14 @@ export default function BrowserScreen() {
         </View>
       )}
 
-      <NaviAgentOverlay
-        state={agentState}
-        dockOpen={chatDockOpen}
-        onStop={() => agentRef.current?.stop()}
-        onPause={() => agentRef.current?.pause()}
-        onResume={() => agentRef.current?.resume()}
-        onDismiss={() => {
+      {/* Sole conversation surface: transcript, composer, and agent status. */}
+      <NaviChatDock
+        onOpenTask={startAgentForTask}
+        agentState={agentState}
+        onAgentStop={() => agentRef.current?.stop()}
+        onAgentPause={() => agentRef.current?.pause()}
+        onAgentResume={() => agentRef.current?.resume()}
+        onAgentDismiss={() => {
           // Dismissing a question is the user declining to answer it. The loop
           // is parked on a promise nothing else will resolve, so it has to be
           // stopped rather than abandoned — otherwise the busy claim is held
@@ -742,12 +773,9 @@ export default function BrowserScreen() {
           agentRef.current?.stop('Vous reprenez la main.');
           agentRef.current = null;
           setAgentState(null);
+          clearWebTasksStarted();
         }}
       />
-
-      {/* Sole conversation composer on this tab. Agent answers go here — the
-          overlay is status/controls only, so the two never fight as modals. */}
-      <NaviChatDock onOpenTask={startAgentForTask} onOpenChange={setChatDockOpen} />
     </View>
   );
 }

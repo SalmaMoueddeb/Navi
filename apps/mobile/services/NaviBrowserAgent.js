@@ -49,6 +49,13 @@ import { naviConfig } from '@/lib/naviConfig';
 import { claimBusy } from '@/lib/naviBusy';
 import { analyzePage } from '@/services/NaviPageAnalysis';
 import { admitTask, admitUserValue, checkAction } from '@/services/calculations/agentGuards';
+import { detectChallenge } from '@/services/calculations/challengeDetection';
+import { bindFields } from '@/services/calculations/fieldBinding';
+import {
+  countsAsProgress,
+  trackRepeat,
+  REPEAT_ACTION_LIMIT,
+} from '@/services/calculations/repeatDetection';
 import { agentDebug } from '@/services/calculations/naviAgentDebug';
 import {
   fingerprintShort,
@@ -65,7 +72,8 @@ import {
   requestSnapshotJs,
 } from '@/components/webview/naviAgentScripts';
 
-export const STEP_BUDGET = 12;
+/** Hard ceiling for a session — `estimateStepBudget` picks a lower value per task. */
+export const STEP_BUDGET = 16;
 export const NO_PROGRESS_LIMIT = 3;
 const SNAPSHOT_TIMEOUT_MS = 5000;
 const ACTION_TIMEOUT_MS = 8000;
@@ -81,6 +89,11 @@ const SETTLE_MS = 700;
  * one of them ends.
  */
 export const ASK_BUDGET = 6;
+
+// The repeat detector — "am I doing the same thing again?", as distinct from the
+// page fingerprint's "did anything change?" — lives in
+// `calculations/repeatDetection`, where `npm run check` can exercise it without a
+// WebView. See that file for why the two questions are not the same one.
 
 // The caps on user-supplied values live in `agentGuards.admitUserValue`, with
 // the rule they widen.
@@ -99,7 +112,27 @@ function sleep(ms) {
 }
 
 /** Snapshot failure copy that names the cause without sounding like the page is blank. */
-function unreadPageMessage(snapshot) {
+function unreadPageMessage(snapshot, navigationError = null) {
+  // NAME THE REAL CAUSE WHEN IT IS KNOWN.
+  //
+  // « le script n'a pas répondu » was shown for a page that had returned HTTP
+  // 503 — technically true, actively misleading, and it points the user at Navi
+  // when the site is down. The host sees the status; the agent just had no way
+  // to hear about it.
+  if (navigationError) {
+    const { status, description } = navigationError;
+    if (status && status >= 500) {
+      return `Le site a répondu « erreur ${status} ». Ce n’est pas vous — réessayez dans un moment.`;
+    }
+    if (status === 404) {
+      return 'Cette page n’existe pas (erreur 404). Voulez-vous que je revienne en arrière ?';
+    }
+    if (status && status >= 400) {
+      return `Le site a refusé la page (erreur ${status}). Vous pouvez continuer à la main.`;
+    }
+    return `La page ne s’est pas chargée${description ? ` (${description})` : ''}. Vous pouvez réessayer.`;
+  }
+
   if (!snapshot) {
     return (
       'Navi n’a pas pu se brancher sur cette page (le script n’a pas répondu). ' +
@@ -174,6 +207,11 @@ export class NaviBrowserAgent {
     // `start`'s caller is no longer awaiting — it returned turns ago. Without
     // it, every follow-up instruction would finish silently.
     onFollowUp,
+    // `() => ({status, description}) | null` — the last failed navigation, from
+    // the host's own `onHttpError` / `onError`. The agent cannot see WebView
+    // events; without this it waits out a 15s snapshot budget on a page that
+    // returned 503 and then blames its own script.
+    getNavigationError,
     stepBudget = STEP_BUDGET,
     // The outline drawn around the element the agent is about to touch. Passed
     // in because the injected script runs inside the page and cannot reach
@@ -186,7 +224,8 @@ export class NaviBrowserAgent {
     this.onStateChange = onStateChange;
     this.onAskUser = onAskUser;
     this.onFollowUp = onFollowUp;
-    this.stepBudget = stepBudget;
+    this.getNavigationError = getNavigationError;
+    this.stepBudget = Math.min(STEP_BUDGET, Math.max(1, Number(stepBudget) || STEP_BUDGET));
     this.highlightColor = highlightColor;
 
     this._releaseBusy = null;
@@ -216,6 +255,12 @@ export class NaviBrowserAgent {
     // Set only while the loop is parked inside `_awaitUserInput`. Its presence
     // is what makes "is the agent waiting on me?" answerable without inferring
     // it from a status string that several other paths also set.
+    // Identity for the trace. Short and random rather than incrementing: two
+    // instances created in the same tick must not collide, and the id only has
+    // to be distinguishable within one log, not unique in the world.
+    this._sessionId = Math.random().toString(36).slice(2, 8);
+    this._seq = 0;
+
     this._userInputResolver = null;
     this._pendingQuestion = null;
     // Carried into the NEXT plan request and then cleared, so an answer informs
@@ -225,7 +270,10 @@ export class NaviBrowserAgent {
     this._userValueCount = 0;
     // One retry question after a false "stuck" — not a loop of the same ask.
     this._stuckOfferedRetry = false;
-    this._planTimeoutRetried = false;
+    this._planTransientRetried = false;
+    // Asked at most once per session: a second round of "what goes in this box?"
+    // means the first answer did not help, and repeating it will not either.
+    this._askedForMissingFields = false;
     // True while `_runLoop` is executing, whether or not it is parked on a
     // question. Distinguishes "busy" from "finished but resumable".
     this._looping = false;
@@ -262,7 +310,8 @@ export class NaviBrowserAgent {
       stepBudget: this.stepBudget,
       task: this._task,
       paused: this._paused,
-      // The overlay renders an answer field off these two rather than off
+      // The dock's agent-status header renders an answer field off these two
+      // rather than off
       // `status === 'awaiting_user'`, which is also set by the pre-payment stop
       // — a state where there is nothing to answer.
       awaitingUser: this.isAwaitingUser,
@@ -290,9 +339,10 @@ export class NaviBrowserAgent {
    */
   getPageContext() {
     const analysis = this._analysis;
-    if (!analysis) return null;
+    const live = this._lastSnapshot;
+    if (!analysis && !live) return null;
 
-    const structure = analysis.structure || {};
+    const structure = analysis?.structure || {};
     const forms = structure.forms || [];
 
     // Flattened across forms: Agent 5 is answering "can I filter by price on
@@ -310,26 +360,70 @@ export class NaviBrowserAgent {
       }
     }
 
+    // WHAT IS ON THE PAGE RIGHT NOW, not what was on it when the session began.
+    //
+    // The list the agent just produced is the thing the user asked for — « et
+    // voir liste » — and it was the one thing this context could never carry:
+    // `analysis` is fetched once, before the search runs, so after searching it
+    // still described the landing page.
+    //
+    // LINK TEXT ONLY, BOUNDED. Same risk class as `controls`, which has always
+    // been sent: short labels a person can read on screen. Still no
+    // `main_content_text`, which is page prose and the field most likely to
+    // carry something personal.
+    const resultSample = (live?.elements || [])
+      .filter(
+        (element) =>
+          element.tag === 'a' &&
+          element.label &&
+          element.label.trim().length >= 12 &&
+          element.inViewport !== false
+      )
+      .map((element) => element.label.trim().slice(0, 120))
+      .slice(0, 8);
+
     return {
-      url: analysis.url || '',
-      title: structure.headings?.[0] || '',
-      site_type: analysis.site_type || '',
-      page_summary: analysis.page_summary || '',
+      // Live URL and title first: they are cheap, exact, and the two fields most
+      // obviously wrong when they are stale.
+      url: live?.url || analysis?.url || '',
+      title: live?.title || structure.headings?.[0] || '',
+      site_type: analysis?.site_type || '',
+      page_summary: analysis?.page_summary || '',
       headings: (structure.headings || []).slice(0, 10),
       form_fields: formFields,
       controls: (structure.interactive_elements || [])
         .map((element) => element.text)
         .filter(Boolean)
         .slice(0, 20),
+      result_sample: resultSample,
       agent_status: this._status,
     };
+  }
+
+  /**
+   * Every diagnostic line, stamped with who emitted it and when.
+   *
+   * THE QUESTION THIS MAKES ANSWERABLE. In the log that prompted this work, a
+   * run ended at `steps: 14` and the very next line planned `steps: 9`. Nothing
+   * in the trace could distinguish "a second agent is running over the first"
+   * from "a stale request resolved late" — two problems with completely
+   * different fixes, and no way to tell which one to write.
+   *
+   * `sessionId` separates instances. `seq` is monotonic per instance and never
+   * resets, so it stays truthful when `_steps` legitimately goes backwards —
+   * `_resume` sets `_steps = 0` on every follow-up instruction, which is exactly
+   * the thing that made the original trace ambiguous.
+   */
+  _debug(event, fields = {}) {
+    this._seq += 1;
+    agentDebug(event, { sid: this._sessionId, seq: this._seq, ...fields });
   }
 
   _setStatus(status, message = null) {
     this._status = status;
     if (message != null) this._lastMessage = message;
     if (status !== 'running') {
-      agentDebug('status', {
+      this._debug('status', {
         status,
         steps: this._steps,
         message: message ? String(message).slice(0, 160) : null,
@@ -364,7 +458,7 @@ export class NaviBrowserAgent {
       //
       // This used to return true unconditionally, which meant that once an agent
       // instance existed — including a finished one, since `agentRef` is only
-      // cleared when the overlay is dismissed — the screen's own "expliquer
+      // cleared when the status card is dismissed — the screen's own "expliquer
       // cette page" snapshot was swallowed and the button spun until it timed
       // out. Routing by id makes "is this mine?" answerable, so it can be
       // answered honestly.
@@ -406,6 +500,12 @@ export class NaviBrowserAgent {
     return waitForSnapshot({
       attempt: (timeoutMs) => this._requestSnapshot(mode, timeoutMs),
       isStopped: () => this._stopped,
+      // A page that already failed to load will not become scriptable, so the
+      // retry budget buys nothing but a longer wait before the same answer.
+      isPageDead: () => {
+        const failure = this.getNavigationError?.();
+        return failure ? `http_${failure.status || 'error'}` : false;
+      },
       sleep,
       // `quiet` is for the Agent 6 fetch, which runs alongside the loop and must
       // not narrate over the step the user is actually watching.
@@ -416,7 +516,7 @@ export class NaviBrowserAgent {
         ? null
         : ({ attempts, elapsedMs, outcome, error }) => {
             if (outcome === 'ok' && attempts === 1) return;
-            agentDebug('snapshot_wait', {
+            this._debug('snapshot_wait', {
               mode,
               attempts,
               elapsedMs,
@@ -537,9 +637,9 @@ export class NaviBrowserAgent {
     if (!resolve) return false;
     this._userInputResolver = null;
     // Tell the surfaces the question is answered BEFORE the loop wakes up. The
-    // overlay's answer field and the dock's "Répondre à Navi…" placeholder are
-    // both driven by `awaitingUser`, and leaving them up while the agent is
-    // already acting invites a second answer to a question that is gone.
+    // dock's answer field and its "Répondre à Navi…" placeholder are both driven
+    // by `awaitingUser`, and leaving them up while the agent is already acting
+    // invites a second answer to a question that is gone.
     this.onStateChange?.(this.state);
     resolve(value);
     return true;
@@ -561,7 +661,7 @@ export class NaviBrowserAgent {
     // `_setStatus` and `onAskUser` publish that state. Assigning the resolver
     // afterwards — inside the promise executor, as the obvious spelling of this
     // would — meant every listener was handed a snapshot saying the agent was
-    // NOT waiting, at the exact moment it started waiting. The overlay showed a
+    // NOT waiting, at the exact moment it started waiting. The dock showed a
     // question with no answer field under it, which is the bug this whole path
     // exists to remove.
     let resolver;
@@ -586,6 +686,35 @@ export class NaviBrowserAgent {
    * questions and made no progress is not going to be unblocked by a seventh;
    * handing the page back is the honest outcome.
    */
+  /**
+   * Record a completed step in the shape the planner actually reads.
+   *
+   * THE BUG THIS EXISTS TO KILL. The two call sites used to push
+   * `{ action, result, why }`, while `browser_planner._build_prompt` read
+   * `entry['type']`, `entry['ref']` and `entry['ok']` off the top level. Nothing
+   * raised — the history simply rendered as `1. None -> échec` for every step
+   * ever taken, so the planner was told on every call that nothing had worked and
+   * re-proposed its first action forever.
+   *
+   * One writer, one shape. The server also tolerates the old nested form now, but
+   * that is a safety net, not the contract — this is the contract.
+   *
+   * NO TYPED TEXT. `textLength` tells the planner a field was filled and roughly
+   * how much went in; the characters themselves have never left the device and do
+   * not start here.
+   */
+  _recordStep(action, result, { blocked = null } = {}) {
+    const typed = action?.type === 'type' ? action.text : action?.value;
+    this._history.push({
+      type: action?.type ?? null,
+      ref: action?.ref ?? null,
+      textLength: typeof typed === 'string' && typed.length ? typed.length : null,
+      ok: !!result?.ok,
+      error: result?.error ?? null,
+      blocked,
+    });
+  }
+
   async _askUser(question) {
     if (this._asksUsed >= ASK_BUDGET) {
       this._setStatus(
@@ -721,7 +850,7 @@ export class NaviBrowserAgent {
     }
 
     const admission = admitTask(agent5Output);
-    agentDebug('admit', {
+    this._debug('admit', {
       admitted: admission.admitted,
       reason: admission.reason || null,
       site: agent5Output?.target_site || null,
@@ -753,7 +882,10 @@ export class NaviBrowserAgent {
     this._pendingUserInput = null;
     this._pendingQuestion = null;
     this._stuckOfferedRetry = false;
-    this._planTimeoutRetried = false;
+    this._planTransientRetried = false;
+    // Asked at most once per session: a second round of "what goes in this box?"
+    // means the first answer did not help, and repeating it will not either.
+    this._askedForMissingFields = false;
     this._releaseBusy = claimBusy('browser-agent');
 
     // `direct_navigation` used to stop here, on the reasoning that Agent 5 had
@@ -810,6 +942,10 @@ export class NaviBrowserAgent {
   async _runLoop() {
     let unchangedStreak = 0;
     let lastFingerprint = '';
+    // Repeat detection is per-run and deliberately local, like the streak: a
+    // follow-up instruction may legitimately re-do what the last run just did.
+    let lastActionKey = '';
+    let repeatStreak = 0;
     this._looping = true;
 
     try {
@@ -819,25 +955,94 @@ export class NaviBrowserAgent {
 
         const snapshot = await this._snapshotWhenReady('elements');
         if (this._stopped) break;
+        // Kept so `getPageContext` can describe the page as it is NOW. It used
+        // to describe only Agent 6's analysis, which is fetched once at session
+        // start — so after a search, the "page context" sent to Agent 5 was the
+        // landing page, and « qu'est-ce que tu as trouvé ? » was unanswerable.
+        if (snapshot && !snapshot.error) this._lastSnapshot = snapshot;
 
         if (!snapshot || snapshot.error) {
           // The budget is gone: the page loaded but never became scriptable.
           // Usually a site that blocks injected scripts, or one still stuck
           // behind a consent wall it will not leave on its own.
-          agentDebug('snapshot_fail', {
+          const navigationError = this.getNavigationError?.() || null;
+          this._debug('snapshot_fail', {
             steps: this._steps,
             outcome: !snapshot ? 'silence' : 'error',
             error: snapshot?.error ? String(snapshot.error).slice(0, 120) : null,
+            httpStatus: navigationError?.status ?? null,
           });
-          this._setStatus('error', unreadPageMessage(snapshot));
+          this._setStatus('error', unreadPageMessage(snapshot, navigationError));
           break;
+        }
+
+        // A WALL, BEFORE ANY PLANNING. Checked here rather than after a plan
+        // because there is nothing to plan: the agent cannot pass a captcha, and
+        // asking the server for an action first would spend a round trip to be
+        // told to click something that will not work.
+        //
+        // Not an `_askUser`: this costs no asking budget (the budget bounds a
+        // planner going in circles, and this is not that) and it leaves the
+        // session resumable, because "I've done it, continue" is the expected
+        // next thing the user says.
+        const wall = detectChallenge(snapshot);
+        if (wall) {
+          this._debug('challenge', { kind: wall.kind, elements: (snapshot.elements || []).length });
+          this._setStatus('awaiting_user', wall.message);
+          break;
+        }
+
+        // WHICH VALUE GOES IN WHICH BOX, worked out once per snapshot and used
+        // three times: as guidance to the planner, as the `wrong_field` check on
+        // whatever it proposes, and as the list of questions worth asking.
+        const binding = bindFields({
+          elements: snapshot.elements || [],
+          parameters: this._task?.parameters || {},
+        });
+
+        // THE QUESTIONS WORTH ASKING, ASKED ONCE AND UP FRONT.
+        //
+        // In the failing run the agent asked three questions, all of them late
+        // and none of them answerable. Required fields nobody supplied a value
+        // for are knowable from the first snapshot, and asking for them together
+        // beats discovering them one blocked action at a time.
+        //
+        // DELIBERATELY CONSERVATIVE. Only when something ALSO bound — that is
+        // the evidence we are looking at the task's own form rather than a
+        // newsletter box on a results page — and only on the first step. A
+        // spurious question here is worse than the blocked action it replaces,
+        // because the user cannot tell it is spurious.
+        if (
+          !this._askedForMissingFields &&
+          this._steps === 0 &&
+          binding.missing.length > 0 &&
+          binding.bound.length > 0
+        ) {
+          this._askedForMissingFields = true;
+          const names = binding.missing
+            .map((field) => field.label)
+            .filter(Boolean)
+            .slice(0, 4);
+          if (names.length > 0) {
+            this._debug('missing_fields', { count: names.length });
+            const answer = await this._askUser(
+              names.length === 1
+                ? `Il me manque « ${names[0]} ». Que faut-il mettre ?`
+                : `Il me manque ${names.length} informations : ${names
+                    .map((name) => `« ${name} »`)
+                    .join(', ')}. Pouvez-vous me les donner ?`
+            );
+            if (answer == null) break;
+            unchangedStreak = 0;
+            continue;
+          }
         }
 
         const fingerprint = pageFingerprint(snapshot);
         if (fingerprint && fingerprint === lastFingerprint) {
           unchangedStreak += 1;
           if (unchangedStreak >= NO_PROGRESS_LIMIT) {
-            agentDebug('stuck', {
+            this._debug('stuck', {
               steps: this._steps,
               streak: unchangedStreak,
               fp: fingerprintShort(fingerprint),
@@ -899,31 +1104,43 @@ export class NaviBrowserAgent {
               },
               history: this._history,
               analysis: this._analysis,
+              // Names and refs only — the values are already in `task`, and the
+              // planner needs to know WHERE each goes, not to be told them twice.
+              field_bindings: binding.bound.map(({ key, ref, label }) => ({
+                key,
+                ref,
+                label,
+              })),
               // What the user said since the last plan — an answer to a
               // question, or a new instruction on the same page. Consumed
               // below so it informs the next decision rather than every
               // decision for the rest of the session.
               user_input: this._pendingUserInput,
             },
-            maxRetries: 0,
+            // One automatic retry on transient 5xx before we ask the user.
+            maxRetries: 1,
             timeoutMs: naviConfig.planTimeoutMs || 45000,
           });
           this._pendingUserInput = null;
         } catch (error) {
           const isTimeout =
             error?.message?.includes('Timeout') || error?.message === 'Timeout';
-          agentDebug('plan_error', {
+          const status = error?.status || null;
+          const isTransientServer =
+            status === 502 || status === 503 || status === 504;
+          this._debug('plan_error', {
             timeout: isTimeout,
             retryable: !!error?.retryable,
-            status: error?.status || null,
-            alreadyRetried: this._planTimeoutRetried,
+            status,
+            alreadyRetried: this._planTransientRetried,
           });
-          // One chance to retry a slow planner before aborting the session.
-          if (isTimeout && !this._planTimeoutRetried) {
-            this._planTimeoutRetried = true;
-            const answer = await this._askUser(
-              'La planification a pris trop de temps. Voulez-vous que je réessaie ?'
-            );
+          // One chance to retry a slow or briefly unavailable planner.
+          if ((isTimeout || isTransientServer) && !this._planTransientRetried) {
+            this._planTransientRetried = true;
+            const prompt = isTimeout
+              ? 'La planification a pris trop de temps. Voulez-vous que je réessaie ?'
+              : 'Le serveur a eu un problème. Voulez-vous que je réessaie ?';
+            const answer = await this._askUser(prompt);
             if (answer == null) break;
             const low = String(answer).toLowerCase();
             if (/oui|yes|reessai|réessai|reessayer|réessayer|encore/.test(low)) {
@@ -938,7 +1155,7 @@ export class NaviBrowserAgent {
         if (this._stopped) break;
 
         if (plan?.refused) {
-          agentDebug('plan_refused', { reason: plan.reason || null });
+          this._debug('plan_refused', { reason: plan.reason || null });
           this._setStatus('refused', plan.message || 'Cette tâche ne peut pas continuer.');
           break;
         }
@@ -949,7 +1166,7 @@ export class NaviBrowserAgent {
           break;
         }
 
-        agentDebug('plan', {
+        this._debug('plan', {
           steps: this._steps,
           streak: unchangedStreak,
           fp: fingerprintShort(fingerprint),
@@ -961,12 +1178,80 @@ export class NaviBrowserAgent {
           elements: (snapshot.elements || []).length,
         });
 
+        // An outage wearing a plan's clothes. `browser_planner` used to return
+        // `{"type":"ask","why":"SDKError"}` on any exception, so a model failure
+        // arrived as a 200 the transport retry could not recognise — and became
+        // a question the user had no way to answer. Handled before the guard,
+        // which has no verdict for a non-action.
+        if (action.type === 'error') {
+          this._debug('plan_error_body', {
+            reason: action.reason || null,
+            retryable: !!action.retryable,
+            why: action.why ? String(action.why).slice(0, 160) : null,
+          });
+
+          if (action.retryable && !this._planTransientRetried) {
+            this._planTransientRetried = true;
+            const answer = await this._askUser(
+              action.message || 'Navi n’a pas pu préparer l’étape suivante. Réessayer ?'
+            );
+            if (answer == null) break;
+            if (/oui|yes|reessai|réessai|reessayer|réessayer|encore/i.test(String(answer))) {
+              unchangedStreak = 0;
+              continue;
+            }
+          }
+          this._setStatus(
+            'error',
+            action.message || 'Navi n’a pas pu préparer l’étape suivante.'
+          );
+          break;
+        }
+
+        // REPEATING YOURSELF IS A STALL, even when every call succeeds.
+        //
+        // Checked before the guard so a loop is caught whatever the verdict would
+        // have been, and before the action is performed so the fourteenth
+        // identical keystroke is never sent.
+        const repeat = trackRepeat(action, {
+          lastKey: lastActionKey,
+          repeats: repeatStreak,
+          limit: REPEAT_ACTION_LIMIT,
+        });
+        lastActionKey = repeat.key;
+        repeatStreak = repeat.repeats;
+
+        if (repeatStreak > 0) {
+          this._debug('repeat', {
+            steps: this._steps,
+            repeats: repeatStreak,
+            type: action.type || null,
+            ref: action.ref || null,
+            fp: fingerprintShort(fingerprint),
+          });
+        }
+
+        if (repeat.isStall) {
+          // Recorded so the planner is TOLD it is repeating. Without this a
+          // resumed run reads a history of successes and proposes it again.
+          this._recordStep(action, { ok: false }, { blocked: 'repeated_action' });
+          const answer = await this._askUser(
+            'Je répète la même action sans que la page avance. Voulez-vous que j’essaie autrement, ou préférez-vous continuer à la main ?'
+          );
+          if (answer == null) break;
+          repeatStreak = 0;
+          lastActionKey = '';
+          unchangedStreak = 0;
+          continue;
+        }
+
         const guard = checkAction(action, {
           elements: snapshot.elements || [],
           task: this._task,
+          bindings: binding.bound,
         });
 
-        agentDebug('guard', {
+        this._debug('guard', {
           verdict: guard.verdict,
           reason: guard.reason || null,
           type: action.type || null,
@@ -981,13 +1266,19 @@ export class NaviBrowserAgent {
         }
 
         if (guard.verdict === 'block') {
+          // The value was right and the box was wrong. Recoverable without
+          // troubling the user: record it so the planner is told, and re-plan
+          // with the binding in front of it. Only after that fails twice does
+          // the repeat detector escalate.
+          if (guard.reason === 'wrong_field') {
+            this._recordStep(action, { ok: false }, { blocked: 'wrong_field' });
+            this._setStatus('running', guard.message);
+            continue;
+          }
+
           if (guard.reason === 'stale_ref' || guard.reason === 'value_not_in_parameters') {
             // Recoverable: re-snapshot / ask rather than abort the whole run.
-            this._history.push({
-              action,
-              result: { ok: false, blocked: guard.reason },
-              why: action.why,
-            });
+            this._recordStep(action, { ok: false }, { blocked: guard.reason });
 
             if (guard.reason === 'value_not_in_parameters') {
               // The planner wanted to type something nobody authorised. That is
@@ -1040,7 +1331,7 @@ export class NaviBrowserAgent {
 
         if (action.type === 'navigate') {
           this.navigate?.(action.url);
-          this._history.push({ action, result: { ok: true }, why: action.why });
+          this._recordStep(action, { ok: true });
           this._steps += 1;
           // Navigation is progress even before the next snapshot proves it.
           unchangedStreak = 0;
@@ -1051,10 +1342,10 @@ export class NaviBrowserAgent {
 
         this._setStatus('running', action.why || 'Navi agit…');
         const result = await this._performAction(action);
-        this._history.push({ action, result, why: action.why });
+        this._recordStep(action, result);
         this._steps += 1;
 
-        agentDebug('act', {
+        this._debug('act', {
           steps: this._steps,
           type: action.type || null,
           ref: action.ref || null,
@@ -1064,15 +1355,20 @@ export class NaviBrowserAgent {
             typeof result?.typedLength === 'number' ? result.typedLength : null,
         });
 
-        // The asking budget counts questions asked WITHOUT progress. An action
-        // that worked is progress, so the count starts again — otherwise a long
-        // successful flow that legitimately needs a seventh piece of information
-        // would be cut off by a limit meant for a planner going in circles.
+        // "PROGRESS" USED TO MEAN "THE CALL RETURNED OK", WHICH A NO-OP SATISFIES.
         //
-        // Same for the no-progress streak: a successful type/click on one form
-        // must not look like a stall just because the URL and refs stayed put
-        // (med.tn search at 3/12).
-        if (result?.ok) {
+        // This was `if (result?.ok) { this._asksUsed = 0; unchangedStreak = 0; }`,
+        // and it is why the mytek.tn run went fourteen steps. Re-typing the same
+        // text into the same field returns ok every time, so both detectors were
+        // reset on every step and neither could ever fire.
+        //
+        // The reset now requires the action to have been genuinely new. The
+        // fingerprint is NOT part of that test: a successful type on a form
+        // legitimately leaves URL and refs untouched, and demanding a page change
+        // would call a working multi-field flow a stall. `repeatStreak` is what
+        // distinguishes "filling in a form" from "filling in the same box again",
+        // and it is the honest signal here.
+        if (countsAsProgress(result, repeatStreak)) {
           this._asksUsed = 0;
           unchangedStreak = 0;
         }
@@ -1105,7 +1401,7 @@ export class NaviBrowserAgent {
       if (this._status === 'running') {
         this._setStatus(this._stopped ? 'stopped' : 'done', this._lastMessage);
       }
-      agentDebug('loop_end', {
+      this._debug('loop_end', {
         status: this._status,
         steps: this._steps,
       });

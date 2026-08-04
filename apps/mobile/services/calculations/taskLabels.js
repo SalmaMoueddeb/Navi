@@ -2,7 +2,7 @@
  * NAVI — French labels for Agent 5 task_description enums.
  *
  * Internal names (search_professional) must never appear in the transcript,
- * the agent overlay, or history notes that Agent 3/5 re-read.
+ * the dock's agent-status header, or history notes that Agent 3/5 re-read.
  */
 
 const TASK_TRANSLATIONS = {

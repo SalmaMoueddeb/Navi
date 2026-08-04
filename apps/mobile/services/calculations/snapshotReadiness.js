@@ -55,6 +55,12 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * @param {Function} [io.isStopped] () => boolean. Checked between attempts so a
  *                                 user pressing "reprendre la main" is obeyed
  *                                 during the wait, not after it.
+ * @param {Function} [io.isPageDead] () => truthy when the page has already
+ *                                 failed to load — an HTTP 4xx/5xx or a network
+ *                                 error the host saw. Silence from a page that
+ *                                 returned 503 is not ambiguous, and waiting out
+ *                                 the full budget for it is 15 seconds spent
+ *                                 confirming something already known.
  * @param {Function} [io.sleep]    injectable, so tests need no real timers.
  * @param {Function} [io.now]      injectable, same reason.
  * @returns {Promise<object|null>} the snapshot, or null if it never came.
@@ -64,6 +70,7 @@ async function waitForSnapshot({
   onWaiting = null,
   onAttempt = null,
   isStopped = () => false,
+  isPageDead = () => false,
   sleep = defaultSleep,
   now = () => Date.now(),
   attemptTimeoutMs = READY_ATTEMPT_TIMEOUT_MS,
@@ -76,6 +83,30 @@ async function waitForSnapshot({
   let attempts = 0;
 
   while (!isStopped() && now() < deadline) {
+    // SILENCE FROM A PAGE THAT RETURNED 503 IS NOT AMBIGUOUS.
+    //
+    // The whole retry policy above exists because silence usually means "not
+    // loaded yet". When the host has already seen the load fail, that reasoning
+    // does not apply and the budget buys nothing: in the run that prompted this,
+    // a 503 produced ten identical `outcome:"silence"` attempts over 16 seconds
+    // before the agent gave up and blamed the script.
+    //
+    // Checked at the top of each pass rather than once before the loop, because
+    // the failure can land mid-wait — the navigation is still in flight when the
+    // first attempt goes out.
+    const dead = isPageDead();
+    if (dead) {
+      if (typeof onAttempt === 'function') {
+        onAttempt({
+          attempts,
+          elapsedMs: now() - startedAt,
+          outcome: 'page_unavailable',
+          error: typeof dead === 'string' ? dead : null,
+        });
+      }
+      return null;
+    }
+
     attempts += 1;
     const snapshot = await attempt(attemptTimeoutMs);
 

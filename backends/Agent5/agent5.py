@@ -377,6 +377,100 @@ def _looks_uncertain(text: str) -> bool:
     return any(marker in lower for marker in UNCERTAINTY_MARKERS)
 
 
+# Verbs that describe LOOKING. Accent-stripped, because they are matched against
+# `_normalize`d text — a pattern with an accent in it is silently dead code.
+_EXPLORATORY_MARKERS = (
+    "cherch",      # chercher, cherche, recherche
+    "trouv",       # trouver, trouve
+    "montre",      # montre-moi
+    "affich",      # affiche, afficher
+    "voir", "vois", "regarde",
+    "liste", "listing",
+    "quels", "quelles", "quel est", "quelle est",
+    "compare", "comparer",
+    "c'est quoi", "est-ce que",
+    # English, kept because the guards and half the UI are bilingual.
+    "search", "find", "show", "list", "browse", "look",
+)
+
+# Verbs that describe COMMITTING. One of these anywhere and the request is not
+# exploratory, whatever else it contains.
+_TRANSACTIONAL_MARKERS = (
+    "achet",       # acheter, achète
+    "command",     # commander, commande
+    "reserv",      # réserver, réserve
+    "paie", "payer", "paiement",
+    "panier", "checkout", "caisse",
+    "louer", "loue",
+    "abonne",      # abonner, abonnement
+    "inscri",      # inscrire, inscription
+    "rendez-vous", "rdv",
+    "buy", "order", "book", "pay", "subscribe", "rent",
+)
+
+# Task types that mean "the user is committing to something". Downgrading one of
+# these is only safe because the guards re-check every step regardless: a
+# `search_general` session that somehow reached a pay button still stops there.
+_TRANSACTIONAL_TASKS = frozenset(
+    {
+        "buy_train_ticket",
+        "buy_plane_ticket",
+        "buy_backpack",
+        "buy_product",
+        "book_hotel",
+        "book_appointment",
+        "order_food",
+    }
+)
+
+
+def _clamp_transactional_to_search(result: dict, user_text: str) -> dict:
+    """
+    A request to LOOK must not be planned as a request to BUY.
+
+    WHAT THIS FIXES. « Va sur mytek.tn et chercher des PCs gamer et voir liste »
+    was classified `buy_product`. Nobody asked to buy anything — but that label
+    puts the task in the form-heavy tier, which grants a 14-step budget, and the
+    agent spent all fourteen. The user asked for a list and got a spent budget.
+
+    WHY A DETERMINISTIC CLAMP RATHER THAN A BETTER PROMPT. Prompt wording drifts
+    with every model change and cannot be asserted on. This is a rule, it is
+    testable, and it costs no model call. `_ensure_task_description` next door
+    takes the same approach for a different failure — that one fills a MISSING
+    task type, this one corrects an OVERSTATED one. They are deliberately
+    separate: conflating them would make "no label" and "wrong label" one branch
+    with two very different risk profiles.
+
+    THE ASYMMETRY IS INTENTIONAL. Only downgrades, never upgrades. Reading
+    "acheter" and inferring a purchase the user did not ask for is the error that
+    spends money; reading "cherche" and planning a search is the error that
+    shows a list. Those are not equally bad, so the rule is not symmetric.
+
+    NOT A SECURITY BOUNDARY. `agentGuards.checkAction` and the pre-payment stop
+    are unchanged and still run on every step of whatever session results.
+    """
+    if not isinstance(result, dict) or result.get("status") != "feasible":
+        return result
+
+    if result.get("task_description") not in _TRANSACTIONAL_TASKS:
+        return result
+
+    lowered = _normalize(user_text or "")
+    if not lowered:
+        return result
+
+    # Any commitment verb at all and we leave the classification alone. "cherche
+    # un hôtel et réserve-le" is a booking that happens to start with a search.
+    if any(marker in lowered for marker in _TRANSACTIONAL_MARKERS):
+        return result
+
+    if not any(marker in lowered for marker in _EXPLORATORY_MARKERS):
+        return result
+
+    result["task_description"] = "search_general"
+    return result
+
+
 def _ensure_task_description(result: dict) -> dict:
     """
     A feasible result must name a task the guards recognise, or it is unusable.
@@ -1002,6 +1096,12 @@ class Agent5:
         # Fill the task type first, then decide. Only a confirmed result (see
         # _finalize_pending) skips the gate, so this doesn't loop forever.
         result = _ensure_task_description(result)
+        # AFTER the fill, before the confirmation gate. Order matters twice over:
+        # a task type has to exist before it can be corrected, and the risk tier
+        # that decides whether to ask "je continue ?" must be computed from the
+        # CORRECTED type — otherwise a search the user asked for is confirmed as
+        # though it were a purchase.
+        result = _clamp_transactional_to_search(result, user_text)
         # Avant la porte de confirmation : sans terme, la bonne question à poser
         # est « quoi chercher ? », pas « je continue ? ».
         result = _ensure_query(result, user_text)

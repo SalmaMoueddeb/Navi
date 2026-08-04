@@ -116,6 +116,51 @@ export const NAVI_AGENT_SCRIPT = `
     return SENSITIVE.test(haystack);
   }
 
+  /**
+   * Is this page a wall the agent cannot pass?
+   *
+   * WHY IT IS DETECTED IN THE PAGE AND NOT FROM THE ELEMENT LIST. A reCAPTCHA is
+   * an <iframe>, and an iframe is not in INTERACTIVE — so from the snapshot's
+   * element list a challenge page looks like a page with almost nothing on it.
+   * The agent then reads the resulting stillness as a stall and tells the user
+   * "Navi n'avance plus", which is true and useless: it does not say the site is
+   * asking them to prove they are human.
+   *
+   * A FLAG, NOT CONTENT. Returns one short string or null. No markup, no text,
+   * nothing that could carry what the page says — the same discipline as the
+   * rest of this file.
+   *
+   * DELIBERATELY NOT COOKIE BANNERS. A consent dialog is something the agent CAN
+   * click, and clicking it is exactly the tedium it exists to absorb. Handing
+   * those back to the user would be a downgrade dressed as caution.
+   */
+  function detectChallenge() {
+    try {
+      var frames = document.querySelectorAll('iframe[src]');
+      for (var i = 0; i < frames.length; i++) {
+        var src = frames[i].getAttribute('src') || '';
+        if (/recaptcha|hcaptcha|turnstile|challenges\\.cloudflare/i.test(src)) {
+          return 'captcha';
+        }
+      }
+
+      if (document.querySelector('.g-recaptcha,.h-captcha,[data-sitekey],#cf-challenge-running,#challenge-form')) {
+        return 'captcha';
+      }
+
+      // Cloudflare and friends interstitials, which carry no captcha widget of
+      // their own until they decide to show one.
+      var title = (document.title || '').toLowerCase();
+      if (/just a moment|attention required|un instant|verification requise|checking your browser/i.test(title)) {
+        return 'bot_check';
+      }
+    } catch (e) {
+      // A cross-origin frame or a locked-down document. Not knowing is fine —
+      // the agent falls back to its ordinary stall handling.
+    }
+    return null;
+  }
+
   /** Stamp a fresh ref on every interactive element, and return them in order. */
   function stamp() {
     var previous = document.querySelectorAll('[' + REF_ATTR + ']');
@@ -162,6 +207,11 @@ export const NAVI_AGENT_SCRIPT = `
       // still needs filling; it never needs to know what is in it.
       filled: value.length > 0,
       valueLength: value.length,
+      // Whether the form insists on this one. Used to work out which questions
+      // are worth asking the user BEFORE the agent starts clicking — a required
+      // field nobody supplied a value for is exactly a question worth asking.
+      // A boolean about the field, never anything about its contents.
+      required: !!(el.required || (el.getAttribute && el.getAttribute('aria-required') === 'true')),
       // For <select> only: which option index is chosen. Used by the no-progress
       // fingerprint so changing Spécialité counts as progress without sending
       // the option text to the server.
@@ -188,6 +238,8 @@ export const NAVI_AGENT_SCRIPT = `
           scrollY: window.scrollY || 0,
           scrollHeight: (document.documentElement && document.documentElement.scrollHeight) || 0,
           viewportHeight: window.innerHeight || 0,
+          // One short string or null. See detectChallenge().
+          challenge: detectChallenge(),
           elements: entries.map(describe)
         };
         if (mode === 'analysis') {

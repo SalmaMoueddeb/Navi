@@ -161,6 +161,14 @@ def _agent5_for(session_key: str):
 PAGE_CONTEXT_KEYS = (
     "url", "title", "site_type", "page_summary",
     "headings", "form_fields", "controls", "agent_status",
+    # A few link labels off the live page — the results the agent just produced.
+    # Without this, « et voir liste » had no answer: the rest of this context
+    # comes from Agent 6's analysis, which is fetched once BEFORE the search runs
+    # and therefore still describes the landing page.
+    #
+    # Same risk class as `controls`: short labels a person can already read on
+    # screen. Still nothing resembling `main_content_text`.
+    "result_sample",
 )
 PAGE_CONTEXT_LIST_CAP = 20
 PAGE_CONTEXT_FIELD_KEYS = ("name", "type", "label", "required")
@@ -223,7 +231,7 @@ def _sanitize_page_context(raw: Optional[dict]) -> Optional[dict]:
         if value is None:
             continue
 
-        if key in ("headings", "controls"):
+        if key in ("headings", "controls", "result_sample"):
             clean[key] = [str(item)[:200] for item in value if item][:PAGE_CONTEXT_LIST_CAP]
         elif key == "form_fields":
             fields = []

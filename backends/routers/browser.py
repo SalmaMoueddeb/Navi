@@ -158,6 +158,21 @@ class TaskClassification(BaseModel):
         return clean
 
 
+class FieldBinding(BaseModel):
+    """
+    One authorised parameter, and the field on the page it belongs in.
+
+    NO VALUE FIELD, BY CONSTRUCTION — the same guarantee `PageElement` gives on
+    the snapshot side. The parameter's value is already in `task.parameters`;
+    repeating it here would be a second copy to keep in sync and a second place
+    for it to leak.
+    """
+
+    key: str = Field(max_length=80)
+    ref: str = Field(max_length=20)
+    label: str = Field(default="", max_length=120)
+
+
 class PlanRequest(BaseModel):
     task: TaskClassification
     page: PageSnapshot
@@ -174,6 +189,10 @@ class PlanRequest(BaseModel):
     # cap is well past any real instruction and well short of anything that
     # could crowd the page out of the prompt.
     user_input: Optional[str] = Field(default=None, max_length=500)
+    # Which authorised parameter belongs in which field, worked out on the device
+    # from the labels in the snapshot. Names and refs only — the values are
+    # already in `task` and do not need sending twice.
+    field_bindings: list[FieldBinding] = Field(default_factory=list, max_length=30)
 
 
 @router.post("/browser/plan")
@@ -194,6 +213,7 @@ async def plan_step(
             history=payload.history[-MAX_HISTORY:],
             analysis=payload.analysis,
             user_input=payload.user_input,
+            field_bindings=[binding.model_dump() for binding in payload.field_bindings],
         )
     except browser_planner.PlanRefused as refused:
         # 200, not 4xx. The client asked a reasonable question and got a real

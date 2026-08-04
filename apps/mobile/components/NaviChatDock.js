@@ -17,17 +17,9 @@
  * by session id. A confirmation asked in the chat tab has to be answerable here,
  * on the surface the user is actually looking at. See that module's header.
  *
- * WHY IT NO LONGER CALLS `sendChatMessage` ITSELF. It used to, and threw the
- * response away — so a task typed here was classified by Agent 5, came back
- * feasible, and started nothing, while the same words typed in the chat tab
- * opened the browser and acted. Every turn now goes through
- * `NaviBrowserConversation`, which is the one place that decides between "this
- * is a follow-up for the agent already working" and "this is a new request".
- *
- * WHY THERE IS A MICROPHONE HERE. The dock is the composer that sits over the
- * page the user is talking about, and it was text-only — so the one surface
- * where a spoken instruction has the most context was the one surface that could
- * not take one.
+ * WHY AGENT STATUS LIVES HERE. A separate floating status card stacked with this
+ * dock looked like two chats. Pause / Stop / steps belong in this header so
+ * there is one conversation surface on the Navigation tab.
  */
 
 import { Ionicons } from '@expo/vector-icons';
@@ -43,17 +35,37 @@ import {
   View,
 } from 'react-native';
 
+import { STATUS_COPY, toneColor } from '@/constants/naviAgentStatus';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import {
   isAgentAwaitingUser,
   routeFor,
   submitUserTurn,
 } from '@/services/NaviBrowserConversation';
+import { claimComposer } from '@/services/naviComposerPresence';
 import { getMessages, isSending, subscribeMessages } from '@/services/naviChatSession';
 import NaviMessageBubble from './NaviMessageBubble';
 import naviVoice from './NaviVoice';
 
-export default function NaviChatDock({ onOpenTask, onOpenChange }) {
+function agentIsActive(agentState) {
+  if (!agentState || agentState.status === 'idle') return false;
+  return true;
+}
+
+function agentIsLive(agentState) {
+  if (!agentState) return false;
+  const { status, awaitingUser } = agentState;
+  return status === 'running' || status === 'paused' || !!awaitingUser;
+}
+
+export default function NaviChatDock({
+  onOpenTask,
+  agentState = null,
+  onAgentStop,
+  onAgentPause,
+  onAgentResume,
+  onAgentDismiss,
+}) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
   const { colors } = tokens;
@@ -66,6 +78,9 @@ export default function NaviChatDock({ onOpenTask, onOpenChange }) {
   const [listening, setListening] = useState(false);
   const [micNotice, setMicNotice] = useState(null);
   const scrollRef = useRef(null);
+
+  const agentActive = agentIsActive(agentState);
+  const live = agentIsLive(agentState);
 
   // The sheet is absolutely positioned at bottom:0, which a KeyboardAvoidingView
   // cannot lift — and BrowserScreen's browsing branch has no KAV to inherit, so
@@ -173,18 +188,23 @@ export default function NaviChatDock({ onOpenTask, onOpenChange }) {
 
   // A pending confirmation must never be hidden behind a collapsed pill: the
   // agent is waiting on an answer the user cannot see they were asked for. The
-  // same is true of the browser agent's own questions, which are the whole point
-  // of it being able to ask them.
+  // same is true of the browser agent's own questions — and while any agent
+  // status is non-idle, collapsing would bring back the "two chats" pill.
   const awaitingAnswer =
     messages.some((m) => m.webTask?.status === 'needs_clarification' && m.webTask?.target_site) ||
     isAgentAwaitingUser();
-  const isOpen = expanded || awaitingAnswer;
+  const isOpen = expanded || awaitingAnswer || agentActive;
 
-  // Let the agent status bar sit above this sheet instead of under it.
+  // While this composer is up it owns voice input, and the global floating mic
+  // hides. Two identical microphones a centimetre apart, with nothing saying
+  // which is which, is a worse choice to offer than one.
   useEffect(() => {
-    onOpenChange?.(isOpen);
-  }, [isOpen, onOpenChange]);
+    if (!isOpen) return undefined;
+    return claimComposer();
+  }, [isOpen]);
 
+  // While the agent is live, never show the collapsed pill (it stacked with the
+  // old status card). Open the sheet instead.
   if (!isOpen) {
     return (
       <TouchableOpacity
@@ -203,20 +223,128 @@ export default function NaviChatDock({ onOpenTask, onOpenChange }) {
     );
   }
 
+  const meta = agentActive
+    ? STATUS_COPY[agentState.status] || STATUS_COPY.running
+    : null;
+  const statusColor = meta ? toneColor(meta.tone, colors) : colors.primary;
+  const awaitingUserAnswer = !!agentState?.awaitingUser;
+  const isTerminal = agentActive && !live;
+
   return (
     <View style={[s.sheet, { bottom: keyboardHeight }]}>
-      <View style={s.header}>
-        <Ionicons name="chatbubble-ellipses" size={18} color={colors.primary} />
-        <Text style={s.headerTitle}>Navi</Text>
-        <TouchableOpacity
-          onPress={() => setExpanded(false)}
-          style={s.collapse}
-          accessibilityRole="button"
-          accessibilityLabel="Réduire la conversation"
+      {agentActive && meta ? (
+        <View
+          style={s.agentStatus}
+          accessibilityRole="summary"
+          accessibilityLiveRegion="polite"
         >
-          <Ionicons name="chevron-down" size={22} color={colors.textMuted} />
-        </TouchableOpacity>
-      </View>
+          <View style={s.agentStatusHeader}>
+            <Ionicons name={meta.icon} size={18} color={statusColor} />
+            <Text style={[s.agentStatusTitle, { color: statusColor }]}>{meta.title}</Text>
+            {typeof agentState.steps === 'number' && agentState.stepBudget ? (
+              <Text style={s.agentSteps}>
+                {agentState.steps}/{agentState.stepBudget}
+              </Text>
+            ) : null}
+            {!live && !awaitingAnswer ? (
+              <TouchableOpacity
+                onPress={() => {
+                  onAgentDismiss?.();
+                  setExpanded(false);
+                }}
+                style={s.collapse}
+                accessibilityRole="button"
+                accessibilityLabel="Fermer le statut"
+              >
+                <Ionicons name="close" size={22} color={colors.textMuted} />
+              </TouchableOpacity>
+            ) : null}
+          </View>
+          <Text style={s.agentMessage} numberOfLines={2}>
+            {agentState.message || 'Navi prépare la prochaine étape…'}
+          </Text>
+          {agentState.task?.targetSite ? (
+            <Text style={s.agentSite} numberOfLines={1}>
+              {agentState.task.targetSite}
+            </Text>
+          ) : null}
+          <View style={s.agentActions}>
+            {awaitingUserAnswer ? (
+              <TouchableOpacity
+                style={[s.agentBtn, s.agentBtnSecondary]}
+                onPress={onAgentStop}
+                accessibilityRole="button"
+                accessibilityLabel="Continuer moi-même"
+              >
+                <Ionicons name="hand-left" size={16} color={colors.textPrimary} />
+                <Text style={s.agentBtnSecondaryText}>Continuer moi-même</Text>
+              </TouchableOpacity>
+            ) : live ? (
+              <>
+                {agentState.status === 'paused' ? (
+                  <TouchableOpacity
+                    style={[s.agentBtn, s.agentBtnPrimary]}
+                    onPress={onAgentResume}
+                    accessibilityRole="button"
+                    accessibilityLabel="Reprendre"
+                  >
+                    <Ionicons name="play" size={16} color={colors.textOnPrimary} />
+                    <Text style={s.agentBtnPrimaryText}>Reprendre</Text>
+                  </TouchableOpacity>
+                ) : (
+                  <TouchableOpacity
+                    style={[s.agentBtn, s.agentBtnSecondary]}
+                    onPress={onAgentPause}
+                    accessibilityRole="button"
+                    accessibilityLabel="Mettre en pause"
+                  >
+                    <Ionicons name="pause" size={16} color={colors.textPrimary} />
+                    <Text style={s.agentBtnSecondaryText}>Pause</Text>
+                  </TouchableOpacity>
+                )}
+                <TouchableOpacity
+                  style={[s.agentBtn, s.agentBtnDanger]}
+                  onPress={onAgentStop}
+                  accessibilityRole="button"
+                  accessibilityLabel="Arrêter et reprendre la main"
+                >
+                  <Ionicons name="hand-left" size={16} color={colors.textOnPrimary} />
+                  <Text style={s.agentBtnDangerText}>Reprendre la main</Text>
+                </TouchableOpacity>
+              </>
+            ) : isTerminal ? (
+              <TouchableOpacity
+                style={[s.agentBtn, s.agentBtnSecondary]}
+                onPress={() => {
+                  onAgentDismiss?.();
+                  setExpanded(false);
+                }}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  agentState.status === 'awaiting_user' ? 'Continuer moi-même' : 'Fermer'
+                }
+              >
+                <Text style={s.agentBtnSecondaryText}>
+                  {agentState.status === 'awaiting_user' ? 'Continuer moi-même' : 'Fermer'}
+                </Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        </View>
+      ) : (
+        <View style={s.header}>
+          <Ionicons name="chatbubble-ellipses" size={18} color={colors.primary} />
+          <Text style={s.headerTitle}>Navi</Text>
+          <TouchableOpacity
+            onPress={() => setExpanded(false)}
+            style={s.collapse}
+            accessibilityRole="button"
+            accessibilityLabel="Réduire la conversation"
+          >
+            <Ionicons name="chevron-down" size={22} color={colors.textMuted} />
+          </TouchableOpacity>
+        </View>
+      )}
 
       <ScrollView
         ref={scrollRef}
@@ -234,6 +362,7 @@ export default function NaviChatDock({ onOpenTask, onOpenChange }) {
               key={i}
               message={message}
               compact
+              agentLive={live}
               onConfirm={() => send('oui')}
               onReject={() => send('non')}
               onPickOption={(option) => send(option)}
@@ -354,6 +483,69 @@ function makeStyles(t) {
     },
     headerTitle: { flex: 1, fontSize: font(15), fontWeight: '700', color: c.textPrimary },
     collapse: { minWidth: tap, minHeight: tap, alignItems: 'center', justifyContent: 'center' },
+
+    agentStatus: {
+      paddingHorizontal: 14,
+      paddingTop: 10,
+      paddingBottom: 8,
+      borderBottomWidth: 1,
+      borderBottomColor: c.cardBorder,
+    },
+    agentStatusHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      marginBottom: 4,
+    },
+    agentStatusTitle: { flex: 1, fontSize: font(15), fontWeight: '700' },
+    agentSteps: {
+      fontSize: font(12),
+      color: c.textMuted,
+      fontWeight: '600',
+    },
+    agentMessage: {
+      fontSize: font(13),
+      lineHeight: font(18),
+      color: c.textSecondary,
+      marginBottom: 2,
+    },
+    agentSite: {
+      fontSize: font(11),
+      color: c.textMuted,
+      marginBottom: 6,
+    },
+    agentActions: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 8,
+      marginTop: 4,
+    },
+    agentBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      minHeight: Math.min(tap, 40),
+      paddingHorizontal: 12,
+      borderRadius: 12,
+    },
+    agentBtnPrimary: { backgroundColor: c.primary },
+    agentBtnPrimaryText: {
+      color: c.textOnPrimary,
+      fontWeight: '700',
+      fontSize: font(13),
+    },
+    agentBtnSecondary: { backgroundColor: c.surfaceAlt },
+    agentBtnSecondaryText: {
+      color: c.textPrimary,
+      fontWeight: '600',
+      fontSize: font(13),
+    },
+    agentBtnDanger: { backgroundColor: c.error },
+    agentBtnDangerText: {
+      color: c.textOnPrimary,
+      fontWeight: '700',
+      fontSize: font(13),
+    },
 
     transcript: { flexGrow: 0 },
     transcriptContent: { paddingHorizontal: 14, paddingBottom: 8 },

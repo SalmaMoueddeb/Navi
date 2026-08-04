@@ -72,6 +72,44 @@ export function rewriteStaleNavDenial(task) {
 }
 
 /**
+ * Hide "Ouvrir et essayer pour toi" once a session is actually running for that
+ * task — otherwise the dock still shows a re-admit CTA at step 5.
+ */
+export function markWebTasksStarted(task) {
+  const site = task?.target_site;
+  let changed = false;
+  const next = messages.map((m) => {
+    if (m.role !== 'navi' || !m.webTask || m.webTask.status !== 'feasible') {
+      return m;
+    }
+    if (m.webTask.started) return m;
+    if (site && m.webTask.target_site && m.webTask.target_site !== site) {
+      return m;
+    }
+    changed = true;
+    return { ...m, webTask: { ...m.webTask, started: true } };
+  });
+  if (changed) {
+    setMessages(next);
+    agentDebug('web_task_started', { site: site || null });
+  }
+  return changed;
+}
+
+/** After dismiss, allow the admit CTA again so the user can retry. */
+export function clearWebTasksStarted() {
+  let changed = false;
+  const next = messages.map((m) => {
+    if (m.role !== 'navi' || !m.webTask?.started) return m;
+    changed = true;
+    const { started: _drop, ...webTask } = m.webTask;
+    return { ...m, webTask };
+  });
+  if (changed) setMessages(next);
+  return changed;
+}
+
+/**
  * How the user last spoke to Navi.
  *
  * WHY IT IS REMEMBERED. Navi says things the user did not directly ask for: the
@@ -274,7 +312,8 @@ export function reportAgentOutcome(result, { task = null } = {}) {
   const site = task?.target_site || '';
   const onSite = site ? ` sur ${site}` : '';
 
-  // The wording comes from `constants/naviAgentStatus`, shared with the overlay,
+  // The wording comes from `constants/naviAgentStatus`, shared with the dock's
+  // agent-status header,
   // so the floating sheet and the conversation can never describe the same run
   // differently. Null means this status should say nothing — `stopped` is the
   // user having pressed "Reprendre la main".

@@ -1,9 +1,9 @@
 /**
  * NAVI — what each browser-agent status is called, in one place.
  *
- * WHY IT IS SHARED. Two surfaces describe the same event: the floating overlay
+ * WHY IT IS SHARED. Two surfaces describe the same event: the dock status header
  * while the agent runs, and the chat transcript once it stops. If they carry
- * their own copies, the overlay ends up saying "Terminé" while the message in
+ * their own copies, the header ends up saying "Terminé" while the message in
  * the conversation says something that reads like a failure — about the same
  * run. The user has no way to tell which one is right.
  *
@@ -14,7 +14,7 @@
  * fails at the end of every purchase.
  */
 
-/** Overlay presentation: icon, tone, short title. */
+/** Status presentation: icon, tone, short title (dock header + transcript). */
 export const STATUS_COPY = {
   running: { icon: 'play-circle', tone: 'active', title: 'Navi travaille' },
   paused: { icon: 'pause-circle', tone: 'idle', title: 'En pause' },
