@@ -1,0 +1,203 @@
+/**
+ * NAVI — judging an action before and after, and one rule that must never bend.
+ *
+ * THE RULE: **refs are never compared across snapshots.** `stamp()` strips every
+ * `data-navi-ref` and renumbers from 1 on each pass, so ref 7 before and ref 7
+ * after are almost certainly different elements. Comparing them yields a
+ * confident, meaningless answer — the worst kind, because nothing downstream can
+ * tell it apart from a real one.
+ *
+ * The other half is `impact`. `ok` only means the call ran: a click absorbed by
+ * a cookie overlay reports `ok` and changes nothing, and the loop reads that as
+ * progress. These assertions are what make "it worked" and "it did something"
+ * two different answers.
+ *
+ * Run: node services/__manual__/actionEvaluation.check.js
+ */
+
+const assert = require('assert');
+const {
+  evaluateActionQuality,
+  evaluateActionResult,
+  detectChanges,
+} = require('../calculations/actionEvaluation');
+
+let checks = 0;
+function check(label, fn) {
+  fn();
+  checks += 1;
+  console.log(`  ok  ${label}`);
+}
+
+const snap = (over = {}) => ({
+  url: 'https://mytek.tn',
+  title: 'Mytek',
+  scrollY: 0,
+  elements: [{ ref: '7', tag: 'input', label: 'Rechercher', inViewport: true }],
+  ...over,
+});
+
+// --- the rule about refs ---------------------------------------------------
+
+check('identical refs across snapshots are NOT read as the same element', () => {
+  // Both snapshots have a ref 7, and they are different elements. Nothing in
+  // the result may claim otherwise.
+  const before = snap({ elements: [{ ref: '7', label: 'Rechercher' }] });
+  const after = snap({ elements: [{ ref: '7', label: 'Filtrer' }] });
+
+  const changes = detectChanges(before, after);
+  assert.deepStrictEqual(Object.keys(changes).sort(), [
+    'elementDelta', 'errors', 'filledDelta', 'scrolled', 'title', 'url',
+  ]);
+  assert.strictEqual(changes.elementDelta, 0, 'counts are comparable; identities are not');
+});
+
+check('only re-stamp-proof facts are compared', () => {
+  const changes = detectChanges(
+    snap({ url: 'https://a.tn', scrollY: 0, title: 'A' }),
+    snap({ url: 'https://b.tn', scrollY: 400, title: 'B' })
+  );
+  assert.strictEqual(changes.url, true);
+  assert.strictEqual(changes.title, true);
+  assert.strictEqual(changes.scrolled, 400);
+});
+
+check('a missing snapshot yields a neutral diff rather than throwing', () => {
+  for (const [a, b] of [[null, snap()], [snap(), null], [null, null]]) {
+    const changes = detectChanges(a, b);
+    assert.strictEqual(changes.url, false);
+    assert.strictEqual(changes.scrolled, 0);
+  }
+});
+
+// --- impact ----------------------------------------------------------------
+
+check('a navigation is major', () => {
+  const evaluated = evaluateActionResult(
+    { type: 'click', ref: '8' },
+    { ok: true },
+    snap(),
+    snap({ url: 'https://mytek.tn/results' })
+  );
+  assert.strictEqual(evaluated.impact, 'major');
+  assert.strictEqual(evaluated.recovery, null);
+});
+
+check('a page that rearranged itself is significant', () => {
+  const after = snap({ elements: Array.from({ length: 20 }, (_, i) => ({ ref: String(i) })) });
+  assert.strictEqual(
+    evaluateActionResult({ type: 'click' }, { ok: true }, snap(), after).impact,
+    'significant'
+  );
+});
+
+check('a filled field is minor progress, not nothing', () => {
+  const before = snap({ elements: [{ ref: '7', filled: false }] });
+  const after = snap({ elements: [{ ref: '7', filled: true }] });
+  assert.strictEqual(
+    evaluateActionResult({ type: 'type' }, { ok: true }, before, after).impact,
+    'minor'
+  );
+});
+
+check('ok with nothing changed is the case that needs a strategy', () => {
+  // A click absorbed by an overlay. THE failure this file exists to catch.
+  const evaluated = evaluateActionResult({ type: 'click' }, { ok: true }, snap(), snap());
+  assert.strictEqual(evaluated.impact, 'none');
+  assert.strictEqual(evaluated.recovery.needsStrategy, true);
+  assert.strictEqual(evaluated.recovery.reason, 'silent_action');
+});
+
+check('the executor saying changed:false overrides a hopeful diff', () => {
+  // The page renders a spinner, so the element count moved — but the typed text
+  // was reverted by the framework and the executor knows it.
+  const after = snap({ elements: Array.from({ length: 30 }, (_, i) => ({ ref: String(i) })) });
+  const evaluated = evaluateActionResult(
+    { type: 'type', ref: '7', text: 'pc gamer' },
+    { ok: true, changed: false },
+    snap(),
+    after
+  );
+  assert.strictEqual(evaluated.impact, 'none');
+});
+
+check('a failed action always needs a strategy', () => {
+  const evaluated = evaluateActionResult({ type: 'click' }, { ok: false, error: 'covered' }, snap(), snap());
+  assert.strictEqual(evaluated.impact, 'none');
+  assert.strictEqual(evaluated.recovery.reason, 'covered');
+});
+
+// --- quality ---------------------------------------------------------------
+
+check('a clean action on a visible element scores high', () => {
+  const evaluated = evaluateActionQuality(
+    { type: 'click', ref: '7', confidence: 0.95 },
+    { snapshot: snap(), history: [] }
+  );
+  assert.strictEqual(evaluated.quality, 'high');
+  assert.strictEqual(evaluated.shouldAsk, false);
+});
+
+check('a ref that is not on the page scores zero', () => {
+  const evaluated = evaluateActionQuality(
+    { type: 'click', ref: '999' },
+    { snapshot: snap(), history: [] }
+  );
+  assert.strictEqual(evaluated.score, 0);
+  assert.ok(evaluated.warnings.includes('ref_not_in_snapshot'));
+});
+
+check('repetition compounds, so a loop scores itself down fast', () => {
+  const action = { type: 'type', ref: '7', text: 'pc gamer' };
+  const once = evaluateActionQuality(action, { snapshot: snap(), history: [action] });
+  const twice = evaluateActionQuality(action, {
+    snapshot: snap(),
+    history: [action, action],
+  });
+  assert.ok(twice.score < once.score, 'the second repeat must score lower than the first');
+  assert.ok(once.warnings.includes('repeated_action'));
+});
+
+check('the planner’s confidence can only lower the score, never raise it', () => {
+  // A model claiming 1.0 does not get to overrule an off-screen, disabled target.
+  const target = { ref: '7', inViewport: false, disabled: true };
+  const evaluated = evaluateActionQuality(
+    { type: 'click', ref: '7', confidence: 1.0 },
+    { snapshot: snap({ elements: [target] }), history: [] }
+  );
+  assert.ok(evaluated.score < 0.5, `expected a low score, got ${evaluated.score}`);
+});
+
+check('a loading page lowers the score without condemning the action', () => {
+  const evaluated = evaluateActionQuality(
+    { type: 'click', ref: '7', confidence: 1 },
+    { snapshot: snap({ semantic: { isLoading: true } }), history: [] }
+  );
+  assert.ok(evaluated.score < 1 && evaluated.score > 0.5);
+  assert.ok(evaluated.warnings.includes('page_loading'));
+});
+
+check('page errors are surfaced as a warning, not a penalty', () => {
+  const evaluated = evaluateActionQuality(
+    { type: 'click', ref: '7', confidence: 1 },
+    { snapshot: snap({ semantic: { errors: ['Champ obligatoire'] } }), history: [] }
+  );
+  assert.ok(evaluated.warnings.includes('page_shows_errors'));
+  assert.strictEqual(evaluated.score, 1, 'the page being unhappy is not the action being wrong');
+});
+
+check('an absent confidence is treated as no opinion, not as zero', () => {
+  // The planner defaults it to 0.7 server-side; a client-side action without one
+  // must not be scored as if the model despaired.
+  const evaluated = evaluateActionQuality({ type: 'click', ref: '7' }, { snapshot: snap() });
+  assert.strictEqual(evaluated.score, 1);
+});
+
+check('garbage input never throws', () => {
+  for (const bad of [null, undefined, {}, { ref: '7' }]) {
+    const evaluated = evaluateActionQuality(bad, { snapshot: snap() });
+    assert.ok(evaluated && typeof evaluated.score === 'number', JSON.stringify(bad));
+  }
+});
+
+console.log(`\n${checks} checks passed`);

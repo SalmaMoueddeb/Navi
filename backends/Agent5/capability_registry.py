@@ -53,6 +53,7 @@ KNOWN_SITE_ALIASES = {
     "sncf": "sncf-connect.com",
     "amazon": "amazon.com",
     "decathlon": "decathlon.com",
+    "boulanger": "boulanger.com",
 }
 
 # ---------------------------------------------------------------------------
@@ -121,6 +122,20 @@ TASK_CATEGORIES = {
         ],
         "task_description": "order_food",
         "options": ["une application de livraison", "un restaurant précis que vous avez en tête", "à emporter plutôt qu'en livraison"],
+    },
+    "electronics": {
+        "keywords": [
+            "aspirateur", "electromenager", "television", "televiseur", "ordinateur",
+            "ordi", "smartphone", "machine a laver", "frigo", "refrigerateur",
+            "boulanger", "high tech", "hifi", "casque audio", "console",
+            "electronics", "appliance", "vacuum",
+        ],
+        "task_description": "buy_product",
+        "options": [
+            "Boulanger",
+            "Amazon (le plus grand choix)",
+            "une marque précise que vous avez en tête",
+        ],
     },
 }
 

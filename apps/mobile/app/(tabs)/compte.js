@@ -1,4 +1,5 @@
 import NaviMascot from '@/components/NaviMascot';
+import VoiceSettingsPanel from '@/components/VoiceSettingsPanel';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { supabase } from '@/lib/supabase';
 import { Ionicons } from '@expo/vector-icons';
@@ -272,6 +273,13 @@ export default function CompteScreen() {
             isLast
           />
         </View>
+      </View>
+
+      <View style={s.section}>
+        <Text style={[s.sectionTitle, { color: colors.textSecondary, fontSize: font(13) }]}>
+          Accessibilité vocale
+        </Text>
+        <VoiceSettingsPanel />
       </View>
 
       <View style={s.section}>

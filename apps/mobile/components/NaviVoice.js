@@ -1,36 +1,33 @@
 /**
  * NAVI — the voice, in both directions.
  *
- * SPEAKING was already here. LISTENING was not: `startWakeWordListener` heard
- * "Hey Navi" and handed the wake phrase itself to the caller as if it were a
- * command, and the floating mic's tap handler set a red dot for five seconds and
- * transcribed nothing at all. Every spoken instruction in this app — "va sur
- * med.tn", "montre-moi les dentistes" — was being thrown away at the microphone.
- *
- * ONE RECOGNISER, TWO MODES. `expo-speech-recognition` wraps a single native
- * recogniser; starting a session while another is live either fails or silently
- * replaces it. So the wake-word listener and dictation are not two objects that
- * happen to share a module, they are two modes of one, and `_mode` is what makes
- * "am I already recording?" a question with an answer.
- *
- *   'wake'       continuous, low value, listening for a name.
- *   'dictation'  one utterance, the thing the user actually wants understood.
- *
- * WHY SPEAKING SUPPRESSES HEARING. Navi's own replies come out of the speaker
- * the microphone is listening to, and Navi's replies contain the word "Navi".
- * Without `_isSpeaking` gating the wake handler, the assistant wakes itself up,
- * repeatedly, in a loop the user cannot interrupt because it is talking.
- *
- * EXPO GO. The native module is absent there, and every entry point below
- * degrades to a documented no-op that returns false rather than throwing — the
- * app has to stay usable on a build that cannot listen.
+ * Stack (preferred → fallback):
+ *   Wake:     expo-speech-recognition → @react-native-voice/voice → whisper (when ready)
+ *   Dictation:expo-speech-recognition → @react-native-voice/voice
+ *   TTS:      expo-speech
+ *   Convo:    turn-based listen → handle → speak → listen (Hey Navi / mic)
  */
 
 import * as Speech from 'expo-speech';
 
 import { markdownToSpeech } from '@/services/calculations/markdown';
+import {
+  startBackgroundListen,
+  stopBackgroundListen,
+} from '@/services/voice/backgroundListen';
+import {
+  WAKE_CONTEXTUAL_STRINGS,
+  WAKE_PHRASES,
+  commandFromWakeTranscript,
+  isStopPhrase,
+  randomExitMessage,
+  shouldTriggerWake,
+  stripWakePhrase,
+} from '@/services/voice/phrases';
+import { getVoicePreferences } from '@/services/voice/voicePreferences';
+import rnVoiceEngine from '@/services/voice/rnVoiceEngine';
+import whisperEngine from '@/services/voice/whisperEngine';
 
-// Safe require for Expo Go
 let ExpoSpeechRecognitionModule = null;
 try {
   ExpoSpeechRecognitionModule = require('expo-speech-recognition').ExpoSpeechRecognitionModule;
@@ -40,54 +37,28 @@ try {
 
 const VOICE_CONFIG = {
   language: 'fr-FR',
-  pitch: 1.1,      // friendly pitch
-  rate: 0.95,       // natural pace
+  pitch: 1.1,
+  rate: 0.95,
 };
 
-const LANG = 'fr-FR';
-
-// How long a dictation may run before it is finalised with whatever was heard.
-// Android's recogniser sometimes never emits `isFinal` when the user trails off
-// mid-sentence, and a mic that stays red forever is worse than a partial
-// transcript the user can see and correct.
-const DICTATION_TIMEOUT_MS = 12000;
-
-// After the last partial, how long of a silence ends the utterance. Deliberately
-// generous: these users often pause mid-sentence, and cutting them off at 800ms
-// turns "va sur med point t n… euh… et cherche un dentiste" into two commands.
-const SILENCE_MS = 1800;
-
-/** Wake phrases, accent- and case-insensitive once normalised. */
-const WAKE_PHRASES = ['hey navi', 'ok navi', 'salut navi', 'navi'];
-
-function normalize(text) {
-  return String(text || '')
-    .toLowerCase()
-    .normalize('NFD')
-    // Accents stripped so the wake phrase matches however the recogniser chose
-    // to spell it: NFD splits "é" into "e" + a combining mark, and the class
-    // below is the combining-marks block (U+0300–U+036F).
-    .replace(/[̀-ͯ]/g, '')
-    .trim();
+function liveVoiceConfig() {
+  const prefs = getVoicePreferences();
+  return {
+    ...VOICE_CONFIG,
+    pitch: typeof prefs.speechPitch === 'number' ? prefs.speechPitch : VOICE_CONFIG.pitch,
+    rate: typeof prefs.speechRate === 'number' ? prefs.speechRate : VOICE_CONFIG.rate,
+  };
 }
 
-/**
- * Strip the wake phrase off the front of a transcript.
- *
- * "hey navi va sur med.tn" is one utterance, and the half that matters is the
- * half after the name. Returning the whole thing is what made the old wake
- * handler pass "hey navi" to the chat as a message.
- */
-function stripWakePhrase(transcript) {
-  let rest = String(transcript || '').trim();
-  const normalized = normalize(rest);
-  for (const phrase of WAKE_PHRASES) {
-    if (normalized.startsWith(phrase)) {
-      rest = rest.slice(phrase.length);
-      break;
-    }
-  }
-  return rest.replace(/^[\s,.!?:;]+/, '').trim();
+const LANG = 'fr-FR';
+const DICTATION_TIMEOUT_MS = 18000;
+const SILENCE_MS = 2800;
+const NO_SPEECH_TIMEOUT_MS = 10000;
+const POST_TTS_GRACE_MS = 800;
+const CONVO_IDLE_EXITS = 2;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 class NaviVoiceService {
@@ -97,26 +68,54 @@ class NaviVoiceService {
     this.onSpeakStart = null;
     this.onSpeakEnd = null;
 
-    // --- recogniser state ---
-    this._mode = null;            // null | 'wake' | 'dictation'
+    this._mode = null;
+    this._engine = null; // 'whisper' | 'rn-voice' | 'expo'
     this._subscriptions = [];
     this._wakeCallback = null;
-    // Set while a wake session was interrupted by dictation, so it can be
-    // brought back afterwards without the caller having to re-register.
     this._wakeWanted = false;
+    this._wakeAcceptDirectAuth = false;
     this._dictation = null;
+    this._bgEnabled = true;
+    this._conversation = null;
+    this._suppressWakeResume = false;
+
+    rnVoiceEngine.setSpeakingGate(() => this.isSpeaking);
+    whisperEngine.setSpeakingGate(() => this.isSpeaking);
+
+    if (whisperEngine.available) {
+      whisperEngine.ensureReady().catch(() => {});
+    }
   }
 
   get isAvailable() {
-    return !!ExpoSpeechRecognitionModule;
+    return !!(
+      ExpoSpeechRecognitionModule ||
+      rnVoiceEngine.available ||
+      whisperEngine.available
+    );
   }
 
   get isListening() {
-    return this._mode === 'dictation';
+    return this._mode === 'dictation' || !!this._conversation?.listening;
+  }
+
+  get inConversation() {
+    return !!this._conversation?.active;
+  }
+
+  get activeEngine() {
+    return this._engine;
+  }
+
+  setSpeechConfig({ rate, pitch } = {}) {
+    if (typeof rate === 'number') VOICE_CONFIG.rate = rate;
+    if (typeof pitch === 'number') VOICE_CONFIG.pitch = pitch;
   }
 
   // ── Parler (TTS Core) ────────────────────
   async speak(text, options = {}) {
+    const prefs = getVoicePreferences();
+    if (prefs.voiceEnabled === false) return;
     if (!this.isEnabled || !text) return;
     await this.stop();
 
@@ -131,7 +130,7 @@ class NaviVoiceService {
       };
 
       Speech.speak(text, {
-        ...VOICE_CONFIG,
+        ...liveVoiceConfig(),
         ...options,
         onStart: () => {
           this.isSpeaking = true;
@@ -144,7 +143,6 @@ class NaviVoiceService {
     });
   }
 
-  // ── Arrêter ──────────────────────────────
   async stop() {
     if (this.isSpeaking) {
       await Speech.stop();
@@ -153,31 +151,58 @@ class NaviVoiceService {
     }
   }
 
-  // ── Activer / Désactiver ─────────────────
+  async _waitUntilNotSpeaking() {
+    if (!this.isSpeaking) return;
+    await new Promise((resolve) => {
+      const prev = this.onSpeakEnd;
+      this.onSpeakEnd = () => {
+        prev?.();
+        this.onSpeakEnd = prev;
+        resolve();
+      };
+      // Safety: never hang forever if onSpeakEnd was already fired.
+      setTimeout(resolve, 60000);
+    });
+    // Drain if still flagged.
+    let spins = 0;
+    while (this.isSpeaking && spins < 100) {
+      await sleep(50);
+      spins += 1;
+    }
+  }
+
   toggle() {
     this.isEnabled = !this.isEnabled;
     if (!this.isEnabled) this.stop();
     return this.isEnabled;
   }
 
-  // ── Contextual Helpers (Used by Screens) ─
-
   welcomeGreeting() {
-    return this.speak("Salut ! Moi c'est Navi, ton assistant personnel. Je suis là pour t'aider à naviguer sur le web. Appuie sur C'est parti pour commencer !");
+    return this.speak(
+      "Salut ! Moi c'est Navi, ton assistant personnel. " +
+        "Dis « Hey Navi » ou « C'est parti » pour commencer, " +
+        "ou « connexion » pour aller directement au compte."
+    );
   }
 
   authGreeting(mode) {
     if (mode === 'login') {
-      return this.speak("Content de te revoir ! Entre ton email et ton mot de passe pour te connecter.");
+      return this.speak(
+        "Content de te revoir ! Dis « Hey Navi » pour te connecter à la voix, " +
+          "ou tape ton email et ton mot de passe."
+      );
     }
-    return this.speak("Bienvenue ! Crée ton compte en remplissant les champs. Je te guide pas à pas.");
+    return this.speak(
+      "Bienvenue ! Dis « Hey Navi » et je te guide pour créer ton compte, " +
+        "ou remplis les champs à la main."
+    );
   }
 
   authFieldFocus(field) {
     const prompts = {
-      name: "Entre ton prénom.",
-      email: "Maintenant, tape ton adresse email.",
-      password: "Super ! Choisis un mot de passe sécurisé. Je ne regarde pas, promis !",
+      name: 'Entre ton prénom.',
+      email: 'Maintenant, tape ton adresse email.',
+      password: 'Super ! Choisis un mot de passe sécurisé. Je ne regarde pas, promis !',
     };
     return this.speak(prompts[field] || '');
   }
@@ -186,53 +211,68 @@ class NaviVoiceService {
     return this.speak("Parfait ! Bienvenue dans l'aventure Navi !");
   }
 
-  /**
-   * Read a chat reply aloud.
-   *
-   * The cleaning used to be `.replace(/[*_#`]/g, '')`, which left
-   * `[Dr Ben Ali](https://med.tn/x)` to be read as brackets, parentheses and a
-   * URL spelled out one character at a time. `markdownToSpeech` parses the reply
-   * properly and shapes it for prosody — see `calculations/markdown.js`.
-   */
   chatResponse(text) {
     const spoken = markdownToSpeech(text);
     if (!spoken) return Promise.resolve();
     return this.speak(spoken);
   }
 
+  /**
+   * Speak while a conversation loop may be listening — pause the mic first so
+   * Navi does not transcribe itself, then resume the loop.
+   */
+  async speakAside(text) {
+    const conv = this._conversation;
+    if (conv?.active) {
+      conv.paused = true;
+      conv.skipEmpty = true;
+      this.cancelDictation();
+      await sleep(120);
+    }
+    try {
+      await this.chatResponse(text);
+      await sleep(POST_TTS_GRACE_MS);
+    } finally {
+      if (conv?.active) conv.paused = false;
+    }
+  }
+
   readScreen(text) {
     return this.speak(text);
   }
 
-  // ── Recogniser plumbing ──────────────────
+  // ── Expo recogniser plumbing ──
 
   _clearSubscriptions() {
     for (const subscription of this._subscriptions.splice(0)) {
       try {
         subscription.remove();
       } catch {
-        // Already removed by a native teardown. Nothing to do.
+        // ignore
       }
     }
   }
 
-  /** Stop whatever session is running and forget its handlers. */
-  _teardown() {
+  _teardownExpo() {
     this._clearSubscriptions();
     if (this._dictation?.timer) clearTimeout(this._dictation.timer);
     if (this._dictation?.silence) clearTimeout(this._dictation.silence);
+    if (this._dictation?.noSpeech) clearTimeout(this._dictation.noSpeech);
     this._dictation = null;
     if (ExpoSpeechRecognitionModule && this._mode) {
       try {
         ExpoSpeechRecognitionModule.abort();
       } catch {
-        // Aborting a session that already ended is not an error worth surfacing.
+        // ignore
       }
     }
-    this._mode = null;
+    if (this._engine === 'expo') {
+      this._mode = null;
+      this._engine = null;
+    }
   }
 
-  async _ensurePermission() {
+  async _ensureExpoPermission() {
     if (!ExpoSpeechRecognitionModule) return false;
     try {
       const current = await ExpoSpeechRecognitionModule.getPermissionsAsync();
@@ -245,195 +285,256 @@ class NaviVoiceService {
     }
   }
 
-  // ── Wake Word Listener ───────────────────
-
-  /**
-   * Listen continuously for the assistant's name.
-   *
-   * `onDetected` is called with whatever the user said AFTER the wake phrase —
-   * empty when they only said the name. The old version passed the raw
-   * transcript, so "hey navi" itself was handed to the caller as a command.
-   */
-  async startWakeWordListener(onDetected) {
-    this._wakeCallback = onDetected || null;
-    this._wakeWanted = true;
-
-    if (!ExpoSpeechRecognitionModule) {
-      console.log('Expo Go mode: Wake-word recognition disabled (requires Development Build).');
-      return false;
-    }
-
-    // Dictation outranks the wake word: the user is already talking to Navi and
-    // interrupting that to listen for its name would lose the utterance.
-    if (this._mode === 'dictation') return false;
-
-    if (!(await this._ensurePermission())) return false;
-
-    this._teardown();
-
-    try {
-      this._subscriptions.push(
-        ExpoSpeechRecognitionModule.addListener('result', (event) => {
-          // Navi's own voice reaches this microphone, and Navi says "Navi".
-          // Without this the assistant wakes itself in a loop.
-          if (this.isSpeaking) return;
-
-          const transcript = event?.results?.[0]?.transcript || '';
-          const normalized = normalize(transcript);
-          if (!WAKE_PHRASES.some((phrase) => normalized.includes(phrase))) return;
-
-          const callback = this._wakeCallback;
-          this._teardown();
-          callback?.(stripWakePhrase(transcript), { transcript });
-        })
-      );
-
-      // A continuous session dies on its own for reasons the caller cannot see:
-      // an app backgrounded, a recogniser timeout, another app taking the mic.
-      // Restarting keeps "Hey Navi" working for the whole session rather than
-      // until the first hiccup.
-      this._subscriptions.push(
-        ExpoSpeechRecognitionModule.addListener('end', () => {
-          if (this._mode !== 'wake' || !this._wakeWanted) return;
-          this._mode = null;
-          setTimeout(() => {
-            if (this._wakeWanted && !this._mode) this.startWakeWordListener(this._wakeCallback);
-          }, 600);
-        })
-      );
-
-      this._subscriptions.push(
-        ExpoSpeechRecognitionModule.addListener('error', (event) => {
-          // 'no-speech' is the normal outcome of a quiet room, not a fault.
-          if (event?.error && event.error !== 'no-speech') {
-            console.warn('Wake-word recognition error:', event.error);
-          }
-        })
-      );
-
-      ExpoSpeechRecognitionModule.start({
-        lang: LANG,
-        interimResults: true,
-        continuous: true,
-        // Biases the recogniser toward the one word it exists to hear.
-        contextualStrings: ['Navi', 'Hey Navi'],
-      });
-      this._mode = 'wake';
-      return true;
-    } catch (err) {
-      console.warn('Speech recognition error:', err?.message || err);
-      this._teardown();
-      return false;
+  async _pauseWakeEngines() {
+    await whisperEngine.stopWake();
+    // Keep _wakeWanted; only stop the native sessions.
+    const wanted = this._wakeWanted;
+    const cb = this._wakeCallback;
+    await rnVoiceEngine.stopWake();
+    this._wakeWanted = wanted;
+    this._wakeCallback = cb;
+    if (this._mode === 'wake' && this._engine === 'expo') this._teardownExpo();
+    if (this._mode === 'wake') {
+      this._mode = null;
+      this._engine = null;
     }
   }
 
-  stopWakeWordListener() {
+  async _syncBackground() {
+    if (!this._bgEnabled || !this._wakeWanted || this._conversation?.active) {
+      if (!this._wakeWanted) await stopBackgroundListen();
+      return;
+    }
+    await startBackgroundListen({
+      onBecomeActive: () => {
+        if (this._wakeWanted && this._mode !== 'dictation' && !this._conversation?.active) {
+          this.startWakeWordListener(this._wakeCallback);
+        }
+      },
+    });
+  }
+
+  _scheduleWakeResume() {
+    if (this._suppressWakeResume || this._conversation?.active) return;
+    if (!this._wakeWanted) return;
+    setTimeout(() => {
+      if (this._wakeWanted && !this._mode && !this._conversation?.active) {
+        this.startWakeWordListener(this._wakeCallback);
+      }
+    }, 400);
+  }
+
+  // ── Wake Word Listener ───────────────────
+
+  async startWakeWordListener(onDetected, options = {}) {
+    this._wakeCallback = onDetected || null;
+    this._wakeWanted = true;
+    if (typeof options.acceptDirectAuth === 'boolean') {
+      this._wakeAcceptDirectAuth = options.acceptDirectAuth;
+    }
+    const wakeOpts = { acceptDirectAuth: !!this._wakeAcceptDirectAuth };
+
+    if (this._mode === 'dictation' || this._conversation?.active) return false;
+
+    const wrap = (cmd, meta) => {
+      this._mode = null;
+      this._engine = null;
+      onDetected?.(cmd, meta);
+    };
+
+    // 1) Expo continuous — fast, no model download
+    if (ExpoSpeechRecognitionModule && (await this._ensureExpoPermission())) {
+      this._teardownExpo();
+      try {
+        this._subscriptions.push(
+          ExpoSpeechRecognitionModule.addListener('result', (event) => {
+            if (this.isSpeaking || this._conversation?.active) return;
+            const transcript = event?.results?.[0]?.transcript || '';
+            if (!shouldTriggerWake(transcript, wakeOpts)) return;
+
+            const callback = this._wakeCallback;
+            this._teardownExpo();
+            callback?.(commandFromWakeTranscript(transcript, wakeOpts), {
+              transcript,
+              engine: 'expo',
+            });
+          })
+        );
+
+        this._subscriptions.push(
+          ExpoSpeechRecognitionModule.addListener('end', () => {
+            if (this._mode !== 'wake' || !this._wakeWanted || this._conversation?.active) return;
+            this._mode = null;
+            setTimeout(() => {
+              if (this._wakeWanted && !this._mode && !this._conversation?.active) {
+                this.startWakeWordListener(this._wakeCallback);
+              }
+            }, 600);
+          })
+        );
+
+        this._subscriptions.push(
+          ExpoSpeechRecognitionModule.addListener('error', (event) => {
+            if (event?.error && event.error !== 'no-speech') {
+              console.warn('Wake-word recognition error:', event.error);
+            }
+          })
+        );
+
+        ExpoSpeechRecognitionModule.start({
+          lang: LANG,
+          interimResults: true,
+          continuous: true,
+          contextualStrings: WAKE_CONTEXTUAL_STRINGS,
+        });
+        this._mode = 'wake';
+        this._engine = 'expo';
+        await this._syncBackground();
+        return true;
+      } catch (err) {
+        console.warn('Expo wake start failed:', err?.message || err);
+        this._teardownExpo();
+      }
+    }
+
+    // 2) @react-native-voice/voice
+    if (rnVoiceEngine.available) {
+      const ok = await rnVoiceEngine.startWake(wrap, wakeOpts);
+      if (ok) {
+        this._engine = 'rn-voice';
+        this._mode = 'wake';
+        await this._syncBackground();
+        return true;
+      }
+    }
+
+    // 3) Whisper only when models are already ready (avoid dead wake during download)
+    if (whisperEngine.isReady) {
+      const ok = await whisperEngine.startWake(wrap, wakeOpts);
+      if (ok) {
+        this._engine = 'whisper';
+        this._mode = 'wake';
+        await this._syncBackground();
+        return true;
+      }
+    }
+
+    console.log('Wake-word recognition disabled (no native STT module).');
+    return false;
+  }
+
+  async stopWakeWordListener() {
     this._wakeWanted = false;
     this._wakeCallback = null;
-    if (this._mode === 'wake') this._teardown();
+    await whisperEngine.stopWake();
+    await rnVoiceEngine.stopWake();
+    if (this._mode === 'wake' && this._engine === 'expo') this._teardownExpo();
+    this._mode = null;
+    this._engine = null;
+    await stopBackgroundListen();
   }
 
   // ── Dictation ────────────────────────────
 
-  /**
-   * Capture one spoken command and hand back the text.
-   *
-   * THIS IS THE FUNCTION THE APP WAS MISSING. Everything voice-driven —
-   * "va sur med.tn", answering an agent's question, filling the chat composer —
-   * is this call plus a callback.
-   *
-   * `onPartial` fires as the recogniser refines its guess, so the mic can show
-   * the user what it is hearing WHILE they speak. That feedback is not a nicety
-   * here: without it a failed transcription is indistinguishable from a failed
-   * microphone, and the user's only recourse is to say the whole thing again.
-   *
-   * `onFinal` fires exactly once, with the best transcript — including on the
-   * timeout and silence paths, where the recogniser never declared itself
-   * finished. It is called with an empty string when nothing was heard, so a
-   * caller can tell "said nothing" from "still going".
-   */
-  async startDictation({ onPartial, onFinal, onError } = {}) {
+  async isOnDeviceAvailable(lang = LANG) {
+    if (!ExpoSpeechRecognitionModule) return false;
+    try {
+      const supported = await ExpoSpeechRecognitionModule.getSupportedLocales({});
+      const locales = supported?.installedLocales || [];
+      return locales.some((locale) => String(locale).toLowerCase().startsWith(lang.slice(0, 2)));
+    } catch {
+      return false;
+    }
+  }
+
+  async _startExpoDictation({
+    onPartial,
+    onFinal,
+    onError,
+    onDevice = false,
+    secret = false,
+    silenceMs = SILENCE_MS,
+    noSpeechTimeoutMs = NO_SPEECH_TIMEOUT_MS,
+    dictationTimeoutMs = DICTATION_TIMEOUT_MS,
+  } = {}) {
     if (!ExpoSpeechRecognitionModule) {
       onError?.('unavailable');
       return false;
     }
-
-    if (this._mode === 'dictation') return false;
-
-    if (!(await this._ensurePermission())) {
+    if (!(await this._ensureExpoPermission())) {
       onError?.('permission_denied');
       return false;
     }
 
-    // Navi must not transcribe itself.
-    await this.stop();
+    this._teardownExpo();
 
-    const resumeWake = this._wakeWanted;
-    this._teardown();
+    const silence = Math.max(800, Number(silenceMs) || SILENCE_MS);
+    const noSpeech = Math.max(2000, Number(noSpeechTimeoutMs) || NO_SPEECH_TIMEOUT_MS);
+    const hardCap = Math.max(noSpeech, Number(dictationTimeoutMs) || DICTATION_TIMEOUT_MS);
 
     const session = {
       transcript: '',
       settled: false,
       timer: null,
       silence: null,
-      resumeWake,
+      noSpeech: null,
+      heardSpeech: false,
     };
     this._dictation = session;
 
-    // Stored on the session as well as closed over, so `stopDictation` can
-    // deliver the transcript itself when the native `stop()` throws and no
-    // `result` or `end` event is ever going to arrive.
     const settle = (text) => {
       if (session.settled) return;
       session.settled = true;
       if (session.timer) clearTimeout(session.timer);
       if (session.silence) clearTimeout(session.silence);
+      if (session.noSpeech) clearTimeout(session.noSpeech);
       this._clearSubscriptions();
       this._dictation = null;
       this._mode = null;
+      this._engine = null;
       onFinal?.(String(text || '').trim());
-      // Put the wake word back, so the next "Hey Navi" still works without the
-      // host screen having to re-register it after every command.
-      if (session.resumeWake && this._wakeWanted) {
-        setTimeout(() => this.startWakeWordListener(this._wakeCallback), 400);
-      }
     };
     session.settle = settle;
 
     const armSilence = () => {
+      if (!session.heardSpeech) return;
       if (session.silence) clearTimeout(session.silence);
       session.silence = setTimeout(() => {
-        // The user stopped talking but the recogniser has not said so. Ask it to
-        // finalise; if it answers, `result` settles us, and if it does not, the
-        // overall timeout will.
         try {
           ExpoSpeechRecognitionModule.stop();
         } catch {
           settle(session.transcript);
         }
-      }, SILENCE_MS);
+      }, silence);
     };
 
     try {
       this._subscriptions.push(
         ExpoSpeechRecognitionModule.addListener('result', (event) => {
           const transcript = event?.results?.[0]?.transcript || '';
-          if (transcript) session.transcript = transcript;
-
-          if (event?.isFinal) {
+          if (transcript) {
+            session.transcript = transcript;
+            if (!session.heardSpeech) {
+              session.heardSpeech = true;
+              if (session.noSpeech) {
+                clearTimeout(session.noSpeech);
+                session.noSpeech = null;
+              }
+            }
+          }
+          if (event?.isFinal && session.heardSpeech) {
             settle(session.transcript);
             return;
           }
-
-          onPartial?.(transcript);
-          armSilence();
+          if (transcript) {
+            onPartial?.(transcript);
+            armSilence();
+          }
         })
       );
 
       this._subscriptions.push(
         ExpoSpeechRecognitionModule.addListener('end', () => {
-          // Android in particular ends without ever flagging a final result.
-          // Whatever was heard is still the user's command.
           settle(session.transcript);
         })
       );
@@ -441,8 +542,6 @@ class NaviVoiceService {
       this._subscriptions.push(
         ExpoSpeechRecognitionModule.addListener('error', (event) => {
           const code = event?.error || 'unknown';
-          // Silence is an outcome, not a failure: settle with nothing and let
-          // the caller decide what to say about it.
           if (code === 'no-speech' || code === 'aborted') {
             settle(session.transcript);
             return;
@@ -452,20 +551,21 @@ class NaviVoiceService {
         })
       );
 
-      session.timer = setTimeout(() => settle(session.transcript), DICTATION_TIMEOUT_MS);
+      session.noSpeech = setTimeout(() => {
+        if (!session.heardSpeech) settle('');
+      }, noSpeech);
+      session.timer = setTimeout(() => settle(session.transcript), hardCap);
 
       ExpoSpeechRecognitionModule.start({
         lang: LANG,
-        // Required for `onPartial`, and on iOS 17 and below it is the only way
-        // to see anything at all before the session ends.
         interimResults: true,
-        // One utterance. `continuous` here would mean the mic never stops on its
-        // own and every command needs a second tap to end it.
         continuous: false,
-        addsPunctuation: true,
+        // Password / secrets: no punctuation so "1, 2, 3" does not break PINs.
+        addsPunctuation: !onDevice && !secret,
+        requiresOnDeviceRecognition: !!onDevice,
       });
       this._mode = 'dictation';
-      armSilence();
+      this._engine = 'expo';
       return true;
     } catch (err) {
       console.warn('Dictation error:', err?.message || err);
@@ -475,34 +575,374 @@ class NaviVoiceService {
     }
   }
 
-  /** Finish the current dictation and deliver what was heard. */
+  async startDictation({
+    onPartial,
+    onFinal,
+    onError,
+    onDevice = false,
+    secret = false,
+    preferVoxtral = false,
+    silenceMs,
+    noSpeechTimeoutMs,
+    dictationTimeoutMs,
+  } = {}) {
+    if (this._mode === 'dictation') return false;
+    await this.stop();
+    await this._pauseWakeEngines();
+
+    const finish = (text, engine) => {
+      this._mode = null;
+      this._engine = null;
+      onFinal?.(String(text || '').trim());
+      this._scheduleWakeResume();
+      void engine;
+    };
+
+    // Voxtral batch for non-secret turns only — never password audio.
+    if (preferVoxtral && !secret && !onDevice) {
+      try {
+        const {
+          isVoxtralRecordingAvailable,
+          voxtralDictate,
+        } = require('@/services/voice/voxtralTranscribe');
+        if (isVoxtralRecordingAvailable()) {
+          this._mode = 'dictation';
+          this._engine = 'voxtral';
+          const text = await voxtralDictate({
+            purpose: 'utterance',
+            maxMs: Math.min(Number(dictationTimeoutMs) || 18000, 15000),
+            silenceMs: Number(silenceMs) || 1800,
+            onPartial: onPartial || undefined,
+          });
+          if (text) {
+            finish(text, 'voxtral');
+            return true;
+          }
+          this._mode = null;
+          this._engine = null;
+        }
+      } catch (err) {
+        console.warn('[voice] voxtral dictation failed:', err?.message || err);
+        this._mode = null;
+        this._engine = null;
+      }
+    }
+
+    // Prefer Expo dictation (more reliable in this Expo app). RN Voice fallback.
+    if (ExpoSpeechRecognitionModule) {
+      const ok = await this._startExpoDictation({
+        onPartial,
+        onFinal: (text) => finish(text, 'expo'),
+        onError,
+        onDevice,
+        secret,
+        silenceMs,
+        noSpeechTimeoutMs,
+        dictationTimeoutMs,
+      });
+      if (ok) return true;
+    }
+
+    if (rnVoiceEngine.available && !onDevice) {
+      this._mode = 'dictation';
+      this._engine = 'rn-voice';
+      const ok = await rnVoiceEngine.startDictation({
+        onPartial,
+        onFinal: (text) => finish(text, 'rn-voice'),
+        onError: (code) => {
+          this._mode = null;
+          this._engine = null;
+          onError?.(code);
+        },
+        silenceMs,
+        noSpeechTimeoutMs,
+        dictationTimeoutMs,
+      });
+      if (ok) return true;
+      this._mode = null;
+      this._engine = null;
+    }
+
+    onError?.('unavailable');
+    return false;
+  }
+
   stopDictation() {
     if (this._mode !== 'dictation') return;
+    if (this._engine === 'rn-voice') {
+      rnVoiceEngine.stopDictation();
+      return;
+    }
     const session = this._dictation;
     try {
-      // `stop` asks for a final result; `abort` would throw the utterance away.
-      // The `result`/`end` listeners deliver it — this call does not.
       ExpoSpeechRecognitionModule?.stop();
     } catch {
-      // No event is coming. Deliver what was heard before tearing the listeners
-      // down, or the user's command is lost with no indication that it was.
       session?.settle?.(session.transcript || '');
-      this._teardown();
+      this._teardownExpo();
     }
   }
 
-  /** Throw away the current dictation without delivering anything. */
   cancelDictation() {
     if (this._mode !== 'dictation') return;
+    if (this._engine === 'rn-voice') {
+      rnVoiceEngine.cancelDictation();
+      this._mode = null;
+      this._engine = null;
+      this._scheduleWakeResume();
+      return;
+    }
     const session = this._dictation;
     if (session) session.settled = true;
-    const resumeWake = session?.resumeWake && this._wakeWanted;
-    this._teardown();
-    if (resumeWake) setTimeout(() => this.startWakeWordListener(this._wakeCallback), 400);
+    this._teardownExpo();
+    this._scheduleWakeResume();
+  }
+
+  async _listenOneTurn({
+    onPartial,
+    onDevice = false,
+    secret = false,
+    preferVoxtral = false,
+    silenceMs,
+    noSpeechTimeoutMs,
+    dictationTimeoutMs,
+  } = {}) {
+    return new Promise((resolve) => {
+      this.startDictation({
+        onDevice,
+        secret,
+        preferVoxtral,
+        silenceMs,
+        noSpeechTimeoutMs,
+        dictationTimeoutMs,
+        onPartial: onPartial || undefined,
+        onFinal: (text) => resolve(String(text || '').trim()),
+        onError: () => resolve(''),
+      }).then((started) => {
+        if (!started) resolve('');
+      });
+    });
+  }
+
+  /**
+   * Speak a prompt, then listen until the user answers.
+   * Quiet empty retry once before speaking emptyPrompt.
+   */
+  async speakThenListen({
+    say,
+    retries = 1,
+    onDevice = false,
+    secret = false,
+    preferVoxtral = false,
+    onPartial = null,
+    emptyPrompt = "Je n'ai rien entendu. Réessayez.",
+    quietEmptyRetries = 1,
+    silenceMs,
+    noSpeechTimeoutMs,
+    dictationTimeoutMs,
+  } = {}) {
+    // Pause conversation loop so we don't fight over the mic (auth / agent ask).
+    const conv = this._conversation;
+    if (conv?.active) {
+      conv.paused = true;
+      conv.skipEmpty = true;
+      this.cancelDictation();
+      await sleep(120);
+    }
+
+    try {
+      if (say) await this.speak(say);
+      await sleep(POST_TTS_GRACE_MS);
+
+      let attempts = 0;
+      const maxAttempts = Math.max(1, 1 + Number(retries) || 0);
+      let quietLeft = Math.max(0, Number(quietEmptyRetries) || 0);
+
+      while (attempts < maxAttempts) {
+        const heard = await this._listenOneTurn({
+          onPartial,
+          onDevice,
+          secret,
+          preferVoxtral,
+          silenceMs,
+          noSpeechTimeoutMs,
+          dictationTimeoutMs,
+        });
+        if (heard) return { text: heard, ok: true };
+
+        if (quietLeft > 0) {
+          quietLeft -= 1;
+          continue;
+        }
+
+        attempts += 1;
+        if (attempts < maxAttempts && emptyPrompt) {
+          await this.speak(emptyPrompt);
+          await sleep(POST_TTS_GRACE_MS);
+        }
+      }
+
+      return { text: '', ok: false, reason: 'empty' };
+    } finally {
+      if (conv?.active) {
+        conv.paused = false;
+      }
+    }
+  }
+
+  // ── Conversation mode (turn-based) ───────
+
+  /**
+   * Keep listening for successive utterances without another mic tap.
+   *
+   * @param {object} opts
+   * @param {(text: string) => void|Promise<void>} opts.onUtterance
+   * @param {(partial: string) => void} [opts.onPartial]
+   * @param {(listening: boolean) => void} [opts.onListeningChange]
+   * @param {() => void} [opts.onIdleExit]
+   * @param {string} [opts.seedUtterance] first command already heard (with wake)
+   * @param {boolean} [opts.announce] speak a short "Oui ?" when opening empty
+   */
+  async enterConversation({
+    onUtterance,
+    onPartial = null,
+    onListeningChange = null,
+    onIdleExit = null,
+    seedUtterance = '',
+    announce = false,
+  } = {}) {
+    if (!onUtterance) return false;
+
+    if (this._conversation?.active) {
+      // Already open — deliver seed into the same loop via utterance.
+      const seed = String(seedUtterance || '').trim();
+      if (seed) {
+        await onUtterance(seed);
+        await this._waitUntilNotSpeaking();
+        await sleep(POST_TTS_GRACE_MS);
+      }
+      return true;
+    }
+
+    this._conversation = {
+      active: true,
+      listening: false,
+      paused: false,
+      skipEmpty: false,
+      onUtterance,
+      onPartial,
+      onListeningChange,
+      onIdleExit,
+    };
+    this._suppressWakeResume = true;
+    await this._pauseWakeEngines();
+
+    const seed = String(seedUtterance || '').trim();
+    try {
+      if (seed) {
+        await onUtterance(seed);
+      } else if (announce) {
+        await this.speak('Oui ?');
+      } else {
+        // Bare wake / mic: let the host prompt (e.g. « Oui ? ») then we listen.
+        await onUtterance('');
+      }
+    } catch (err) {
+      console.warn('[voice] conversation open failed:', err?.message || err);
+    }
+    await this._waitUntilNotSpeaking();
+    await sleep(POST_TTS_GRACE_MS);
+
+    this._runConversationLoop();
+    return true;
+  }
+
+  /** Pause turn loop while chat/agent handles a spoken utterance. */
+  pauseConversationLoop() {
+    const conv = this._conversation;
+    if (conv?.active) conv.paused = true;
+  }
+
+  /** Resume listening after chat/agent finishes (does not exit conversation). */
+  resumeConversationLoop() {
+    const conv = this._conversation;
+    if (!conv?.active) return;
+    conv.paused = false;
+    conv.skipEmpty = false;
+  }
+
+  async exitConversation({ resumeWake = true } = {}) {
+    const conv = this._conversation;
+    if (!conv) return;
+    conv.active = false;
+    conv.listening = false;
+    conv.onListeningChange?.(false);
+    this._conversation = null;
+    this._suppressWakeResume = false;
+    this.cancelDictation();
+    if (resumeWake && this._wakeWanted) {
+      this._scheduleWakeResume();
+    }
+  }
+
+  async _runConversationLoop() {
+    let emptyStreak = 0;
+    while (this._conversation?.active) {
+      const conv = this._conversation;
+      while (conv.paused && this._conversation?.active) {
+        await sleep(150);
+      }
+      if (!this._conversation?.active) break;
+
+      conv.listening = true;
+      conv.onListeningChange?.(true);
+
+      const text = await this._listenOneTurn({
+        onPartial: conv.onPartial || undefined,
+        preferVoxtral: true,
+      });
+
+      if (!this._conversation?.active) break;
+
+      conv.listening = false;
+      conv.onListeningChange?.(false);
+
+      if (!text) {
+        if (conv.skipEmpty || conv.paused) {
+          conv.skipEmpty = false;
+          continue;
+        }
+        emptyStreak += 1;
+        if (emptyStreak >= CONVO_IDLE_EXITS) {
+          const onIdle = conv.onIdleExit;
+          await this.speak("Je repasse en veille. Dis « Hey Navi » quand tu as besoin.");
+          await this.exitConversation({ resumeWake: true });
+          onIdle?.();
+          break;
+        }
+        continue;
+      }
+
+      emptyStreak = 0;
+
+      if (isStopPhrase(text)) {
+        await this.speak(randomExitMessage());
+        await this.exitConversation({ resumeWake: true });
+        break;
+      }
+
+      try {
+        await conv.onUtterance(text);
+      } catch (err) {
+        console.warn('[voice] utterance handler failed:', err?.message || err);
+      }
+
+      if (!this._conversation?.active) break;
+      await this._waitUntilNotSpeaking();
+      await sleep(POST_TTS_GRACE_MS);
+    }
   }
 }
 
-// Default export singleton
 const naviVoice = new NaviVoiceService();
 export default naviVoice;
-export { stripWakePhrase, WAKE_PHRASES };
+export { stripWakePhrase, WAKE_PHRASES, isStopPhrase };

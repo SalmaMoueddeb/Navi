@@ -140,6 +140,19 @@ check('a lookalike domain is refused before anything loads', () => {
   });
   assert.strictEqual(looksLikeTyposquat('amazon.com'), false);
   assert.strictEqual(looksLikeTyposquat('sncf-connect.com'), false);
+  assert.strictEqual(looksLikeTyposquat('boulanger.com'), false);
+});
+
+check('boulanger.com is an admitted retail target site', () => {
+  const result = admitTask(
+    classification({
+      target_site: 'boulanger.com',
+      task_description: 'buy_product',
+      intent_type: 'specific_task',
+    })
+  );
+  assert.strictEqual(result.admitted, true, JSON.stringify(result));
+  assert.strictEqual(result.task.targetSite, 'boulanger.com');
 });
 
 check('blank parameter values are dropped rather than becoming typeable text', () => {
@@ -544,6 +557,74 @@ check('a user value cannot unlock a forbidden action', () => {
   );
   assert.strictEqual(verdict.verdict, 'block');
   assert.strictEqual(verdict.reason, 'forbidden_action');
+});
+
+// --- openAndPick: a new verb must not be a new hole ------------------------
+//
+// tunisiebooking's destination field is a text input plus a rendered listbox,
+// not a <select>. With only `select` available the planner reached for a `type`
+// with no text to open it, the guard refused it, and the session died at step 0.
+// `openAndPick` is that missing verb.
+//
+// It puts a value into the page, so it belongs to the same bound as `type` and
+// `select`. Grouping it with `click` — which takes no value — would have made it
+// the one verb that could place unauthorised text.
+
+check('openAndPick is bound by the authorised values, exactly like type', () => {
+  const task = admittedTask();
+  const elements = [element({ ref: '7', tag: 'input', label: 'Où allez-vous ?' })];
+
+  const allowed = checkAction(
+    { type: 'openAndPick', ref: '7', value: 'Paris' },
+    { elements, task }
+  );
+  assert.strictEqual(allowed.verdict, 'allow', allowed.reason);
+
+  const refused = checkAction(
+    { type: 'openAndPick', ref: '7', value: 'Marseille' },
+    { elements, task }
+  );
+  assert.strictEqual(refused.verdict, 'block');
+  assert.strictEqual(refused.reason, 'value_not_in_parameters');
+});
+
+check('openAndPick cannot fill a sensitive field', () => {
+  const task = admittedTask();
+  const verdict = checkAction(
+    { type: 'openAndPick', ref: '3', value: 'Paris' },
+    {
+      elements: [element({ ref: '3', tag: 'input', type: 'password', sensitive: true })],
+      task,
+    }
+  );
+  assert.strictEqual(verdict.reason, 'sensitive_field');
+});
+
+check('openAndPick still stops at a terminal control', () => {
+  // A listbox is not a pay button, but the guard order must not depend on that.
+  const task = admittedTask();
+  const verdict = checkAction(
+    { type: 'openAndPick', ref: '9', value: 'Paris' },
+    { elements: [element({ ref: '9', tag: 'button', label: 'Payer maintenant' })], task }
+  );
+  assert.notStrictEqual(verdict.verdict, 'allow');
+});
+
+check('openAndPick with no value is refused, not passed through', () => {
+  const task = admittedTask();
+  const verdict = checkAction(
+    { type: 'openAndPick', ref: '7', value: '' },
+    { elements: [element({ ref: '7', tag: 'input', label: 'Ville' })], task }
+  );
+  assert.strictEqual(verdict.verdict, 'block');
+  assert.strictEqual(verdict.reason, 'empty_value');
+});
+
+check('openAndPick is a known action type', () => {
+  // A verb the executor implements but the guard does not know is a verb that
+  // gets blocked as unknown_action on every use.
+  const { ACTION_TYPES } = require('../calculations/agentGuards');
+  assert.ok(ACTION_TYPES.has('openAndPick'));
 });
 
 console.log(`\n${checks} checks passed`);

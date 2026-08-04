@@ -25,14 +25,24 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Image, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { markdownToPlainText } from '@/services/calculations/markdown';
+import { isGroupedError } from '@/services/calculations/errorGrouping';
 import naviVoice from './NaviVoice';
 import NaviMarkdownText from './NaviMarkdownText';
 import { NaviMini } from './NaviMascot';
+import NaviGroupedErrorBubble from './NaviGroupedErrorBubble';
+import NaviResultSummary from './NaviResultSummary';
+import SearchResultsCard from './SearchResultsCard';
+import FilterPanel from './FilterPanel';
+import { getNaviContextManager } from '@/services/NaviContextManager';
+import {
+  applyProductFilters,
+} from '@/services/calculations/productFilters';
+import { submitUserTurn } from '@/services/NaviBrowserConversation';
 
 const BASE_BUBBLE_FONT = 15;
 const BASE_BUBBLE_LINE = 22;
@@ -47,6 +57,8 @@ export default function NaviMessageBubble({
   onOpenTask,
   /** When true, hide re-admit — an agent is already driving the WebView. */
   agentLive = false,
+  /** Callback when result summary actions are clicked */
+  onResultAction,
 }) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
@@ -55,6 +67,26 @@ export default function NaviMessageBubble({
   const isNavi = message.role === 'navi';
   // An empty Navi bubble is one that is still being written into.
   const awaitingFirstToken = isNavi && !message.text;
+
+  // Check if this is a grouped error
+  if (isNavi && isGroupedError(message)) {
+    return (
+      <View style={[s.msgRow, s.naviRow]}>
+        {!compact && <NaviMini size={30} style={s.miniWrap} />}
+        <NaviGroupedErrorBubble message={message} />
+      </View>
+    );
+  }
+
+  const searchResults = message.searchResults || [];
+  const hasSearchResults = searchResults.length > 0;
+  const hasResultSummary = message.resultSummary && message.resultSummary.length > 0;
+  const [showFilters, setShowFilters] = useState(false);
+  const [localResults, setLocalResults] = useState(searchResults);
+
+  useEffect(() => {
+    setLocalResults(searchResults);
+  }, [message.id, searchResults.length]);
 
   // Its own animation value. Sharing the screen's would tie the typing dots to
   // whatever else that value drives — in the chat tab, the mascot.
@@ -204,6 +236,55 @@ export default function NaviMessageBubble({
             Navi s’en occupe…
           </Text>
         )}
+
+        {isNavi && hasSearchResults && (
+          <>
+            <SearchResultsCard
+              results={localResults}
+              onFilter={() => setShowFilters(true)}
+              onProductSelect={(product) => {
+                const target = product.link || product.name;
+                if (target) submitUserTurn(`Ouvre ${target}`);
+              }}
+            />
+            <FilterPanel
+              visible={showFilters}
+              onClose={() => setShowFilters(false)}
+              availableFilters={getNaviContextManager().getAvailableFilters()}
+              resultCount={localResults.length}
+              onApply={(filters) => {
+                const command = {
+                  filters: {
+                    maxPrice: filters.maxPrice,
+                    minRating: filters.minRating,
+                    brands: filters.brands,
+                  },
+                  sort: filters.sort,
+                };
+                const filtered = applyProductFilters(
+                  getNaviContextManager().getLastResults().length
+                    ? getNaviContextManager().getLastResults()
+                    : searchResults,
+                  command
+                );
+                getNaviContextManager().updateAfterFilter(filters, filtered);
+                setLocalResults(filtered);
+                onResultAction?.('filter_applied', { filters, filtered });
+              }}
+            />
+          </>
+        )}
+
+        {isNavi && !hasSearchResults && hasResultSummary && (
+          <View style={s.resultSummaryWrap}>
+            <NaviResultSummary
+              results={message.resultSummary}
+              taskDescription={message.resultTask || ''}
+              site={message.resultSite || ''}
+              onAction={(actionId) => onResultAction?.(actionId)}
+            />
+          </View>
+        )}
       </View>
     </View>
   );
@@ -229,6 +310,10 @@ function makeStyles(t) {
       borderColor: c.cardBorder,
     },
     userBubble: { backgroundColor: c.primary, borderBottomRightRadius: 4 },
+    resultSummaryWrap: {
+      marginTop: 8,
+      marginHorizontal: -6,
+    },
     naviLabel: {
       fontSize: font(11),
       fontWeight: '700',

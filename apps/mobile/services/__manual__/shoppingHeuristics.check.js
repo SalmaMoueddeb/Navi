@@ -1,0 +1,105 @@
+/**
+ * Run: node services/__manual__/shoppingHeuristics.check.js
+ */
+
+const assert = require('assert');
+const {
+  detectCheapestIntent,
+  findSearchField,
+  findCheapestSortControl,
+  suggestShoppingAction,
+  normalizeShoppingFollowUp,
+  isFacetControl,
+} = require('../calculations/shoppingHeuristics');
+
+let checks = 0;
+function check(label, fn) {
+  fn();
+  checks += 1;
+  console.log(`  ok  ${label}`);
+}
+
+check('moins couteaux means cheapest (typo)', () => {
+  assert.strictEqual(detectCheapestIntent('Donner moi les moins couteaux'), true);
+  assert.strictEqual(detectCheapestIntent('les moins chers'), true);
+  assert.strictEqual(detectCheapestIntent('aspirateur robot'), false);
+});
+
+check('normalizeShoppingFollowUp fixes couteaux', () => {
+  assert.ok(normalizeShoppingFollowUp('moins couteaux').includes('coûteux'));
+});
+
+check('search field preferred over price filter', () => {
+  const elements = [
+    { ref: '1', tag: 'input', type: 'text', label: 'Filtrer par Prix décroissant', name: 'price' },
+    { ref: '2', tag: 'input', type: 'search', label: 'Rechercher un produit', name: 'q', role: 'searchbox' },
+  ];
+  const field = findSearchField(elements);
+  assert.ok(field);
+  assert.strictEqual(String(field.ref), '2');
+  assert.strictEqual(isFacetControl(elements[0]), true);
+});
+
+check('cheapest sort prefers croissant control over empty price input', () => {
+  const elements = [
+    { ref: '1', tag: 'input', type: 'text', label: 'Filtrer par Prix décroissant', name: 'min' },
+    { ref: '2', tag: 'button', label: 'Prix croissant', name: '' },
+  ];
+  const sort = findCheapestSortControl(elements);
+  assert.ok(sort);
+  assert.strictEqual(String(sort.ref), '2');
+});
+
+check('suggestShoppingAction types query without planner', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '9', tag: 'input', type: 'search', label: 'Recherche', role: 'searchbox' },
+    ],
+    parameters: { query: 'aspirateur' },
+    steps: 0,
+  });
+  assert.ok(action);
+  assert.strictEqual(action.type, 'type');
+  assert.strictEqual(action.text, 'aspirateur');
+  assert.strictEqual(action.source, 'shopping_heuristic');
+});
+
+check('after typing, suggest submits search', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      {
+        ref: '9',
+        tag: 'input',
+        type: 'search',
+        label: 'Recherche',
+        role: 'searchbox',
+        filled: true,
+      },
+      { ref: '10', tag: 'button', type: 'submit', label: 'Rechercher' },
+    ],
+    parameters: { query: 'aspirateur' },
+    queryTyped: true,
+    steps: 1,
+  });
+  assert.ok(action);
+  assert.strictEqual(action.type, 'click');
+  assert.strictEqual(String(action.ref), '10');
+});
+
+check('cheapest follow-up clicks sort control', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '3', tag: 'button', label: 'Prix croissant' },
+      { ref: '1', tag: 'input', type: 'text', label: 'Filtrer par Prix' },
+    ],
+    parameters: { query: 'aspirateur', tri: 'moins cher' },
+    userInput: 'les moins couteaux',
+    searchSubmitted: true,
+    steps: 3,
+  });
+  assert.ok(action);
+  assert.strictEqual(action.type, 'click');
+  assert.strictEqual(String(action.ref), '3');
+});
+
+console.log(`\n${checks} checks passed`);

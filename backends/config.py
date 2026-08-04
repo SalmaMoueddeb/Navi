@@ -21,6 +21,68 @@ AGENT3_MODEL = os.getenv("AGENT3_MODEL", "mistral-small-latest")
 AGENT5_MODEL = os.getenv("MISTRAL_MODEL", "mistral-large-latest")
 CHAT_MODEL = os.getenv("CHAT_MODEL", "mistral-large-latest")
 
+# AGENT 8 HAD NO MODEL OF ITS OWN.
+#
+# `browser_planner` read `AGENT5_MODEL`, so the most frequent call in the system —
+# one per step, six to fourteen per task — was silently pinned to Agent 5's large
+# model, and changing Agent 5's model changed the planner's too.
+#
+# It picks ONE action from a closed vocabulary against a structured prompt and
+# returns a single JSON object. `small` is the right size for that, and it is the
+# call that happens most, so it is where model cost and rate-limit pressure
+# actually live.
+#
+# Set AGENT8_MODEL back to a large model if plan quality drops — that is the
+# one-line revert, and it is worth measuring rather than assuming.
+AGENT8_MODEL = os.getenv("AGENT8_MODEL", "mistral-small-latest")
+
+# --- Agent 8's eyes -------------------------------------------------------
+#
+# When a screenshot reaches `/browser/plan` and this is configured, the planner
+# SEES the page instead of reading a flat list of refs. That is the difference
+# between `Agent8/last.py` (which runs browser_use with use_vision=True and does
+# actions well) and the text-only planner that could not work out how to open a
+# dropdown.
+#
+# Gemini rather than Mistral for two reasons, and the second is not about
+# quality: it reads screenshots well and cheaply, AND it is a different provider,
+# so the heaviest call in the system stops competing for the Mistral workspace's
+# rate limit. It is the one change here that raises the ceiling instead of
+# managing it.
+#
+# Absent key or absent SDK: the text planner runs exactly as before.
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+AGENT8_VISION_MODEL = os.getenv("AGENT8_VISION_MODEL", "gemini-2.0-flash")
+
+# --- Per-agent API keys ---------------------------------------------------
+#
+# All six agents read one `MISTRAL_API_KEY`. Splitting it buys per-agent
+# attribution in logs and billing, and the option to point one agent at a
+# different account or provider later.
+#
+# IT DOES NOT RAISE THE RATE-LIMIT CEILING. Mistral applies limits per WORKSPACE,
+# so N keys on one account share one budget. The thing that actually stopped the
+# 429s is the concurrency gate in `mistral_client` — see its docstring. This
+# split is for observability; do not expect it to buy throughput.
+#
+# Every slot falls back to `MISTRAL_API_KEY`, so a deployment that sets only the
+# one key behaves exactly as it does today.
+def get_agent_key(slot: str) -> str | None:
+    """
+    The API key for one agent, falling back to the shared `MISTRAL_API_KEY`.
+
+    Delegates to `mistral_client.agent_key` so there is one implementation. The
+    table lives there rather than here because Agents 3, 5 and 6 cannot import
+    this module unambiguously — Agent 6 ships its own `config` and
+    `agent6_runtime` swaps `sys.modules["config"]` while loading. They all import
+    `mistral_client` already.
+
+    NEVER LOG THE RETURN VALUE — log the slot name.
+    """
+    from mistral_client import agent_key
+
+    return agent_key(slot)
+
 # CE PROMPT DOIT DIRE AU MODÈLE CE QUE NAVI SAIT FAIRE.
 #
 # Il décrivait un assistant de discussion générique, sans un mot sur le

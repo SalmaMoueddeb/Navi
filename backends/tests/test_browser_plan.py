@@ -141,6 +141,44 @@ def test_null_parameter_values_are_stripped(client, monkeypatch):
     assert response.status_code == 200, response.text
 
 
+def test_long_bindings_and_null_confidence_do_not_422(client, monkeypatch):
+    """
+    med.tn / real pages: long aria labels and missing confidence used to 422
+    /browser/plan at step 0 (Pydantic max_length on FieldBinding).
+    """
+
+    def fake_plan(task, page, history=None, analysis=None, user_input=None, field_bindings=None, **_extra):
+        assert task["intent_type"] == "specific_task"
+        assert task["confidence"] == 0.0
+        assert field_bindings and len(field_bindings[0]["label"]) <= 200
+        assert len(field_bindings[0]["ref"]) <= 80
+        return {"type": "type", "ref": "1", "text": "x", "why": "ok"}
+
+    monkeypatch.setattr(browser_planner, "plan_next_action", fake_plan)
+    long_label = "Spécialité médicale ou nom du praticien " + ("x" * 180)
+    long_ref = "navi-el-" + ("9" * 40)
+    response = client.post(
+        "/api/v1/browser/plan",
+        json={
+            "task": {
+                "status": "feasible",
+                # intent_type omitted on purpose
+                "target_site": "https://www.med.tn/",
+                "task_description": "search_professional",
+                "parameters": {"query": "dentiste", "location": "Tunis"},
+                "confidence": None,
+            },
+            "page": page(url="https://www.med.tn/"),
+            "field_bindings": [
+                {"key": "query", "ref": long_ref, "label": long_label},
+            ],
+        },
+        headers=auth(),
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["refused"] is False
+
+
 # --- what must be refused --------------------------------------------------
 
 

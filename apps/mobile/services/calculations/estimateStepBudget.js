@@ -106,8 +106,37 @@ function estimateStepBudget(agent5Output) {
   return Math.min(MAX_STEP_BUDGET, Math.max(MIN_STEP_BUDGET, budget));
 }
 
+/** Free-text follow-ups that look like a search / browse goal. */
+const SEARCH_INSTRUCTION_RE =
+  /cherche|trouv|montre|voir|liste|affich|recherche|h[oô]tel|pc\b|ordinateur|dentiste|m[eé]decin/i;
+
+/** Free-text follow-ups that look like a booking / purchase goal. */
+const TRANSACT_INSTRUCTION_RE =
+  /ach[eè]te|commande|r[eé]serve|book|panier|billet|paiement/i;
+
+/**
+ * Budget for a resumed run: never inherit a bare `navigate` (3) ceiling when the
+ * user just asked for a real search or booking.
+ *
+ * @param {string} instruction
+ * @param {object|null|undefined} agent5Output
+ * @returns {number}
+ */
+function estimateStepBudgetFromInstruction(instruction, agent5Output) {
+  const floor = estimateStepBudget(agent5Output);
+  const text = String(instruction || '');
+  let shapeBudget = floor;
+  if (TRANSACT_INSTRUCTION_RE.test(text)) {
+    shapeBudget = BUDGET_BY_SHAPE.transact;
+  } else if (SEARCH_INSTRUCTION_RE.test(text)) {
+    shapeBudget = BUDGET_BY_SHAPE.search;
+  }
+  return Math.min(MAX_STEP_BUDGET, Math.max(floor, shapeBudget, MIN_STEP_BUDGET));
+}
+
 module.exports = {
   estimateStepBudget,
+  estimateStepBudgetFromInstruction,
   goalShape,
   BUDGET_BY_SHAPE,
   MAX_STEP_BUDGET,

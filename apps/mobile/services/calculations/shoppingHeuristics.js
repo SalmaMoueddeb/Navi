@@ -1,0 +1,280 @@
+/**
+ * NAVI — local shopping steps that must not wait on the planner.
+ *
+ * WHY THIS EXISTS. On Boulanger (and similar shops) the planner often:
+ *   - invents a stale ref → "Cette page a changé. Où cliquer ?"
+ *   - highlights a price *filter* input instead of sorting by cheapest
+ *   - fails entirely → "joindre son planificateur"
+ *
+ * When the user already said what to search (`parameters.query`) or asked for
+ * the cheapest results, those steps are rule-shaped: find the search box /
+ * "prix croissant" control and act. Skipping a round-trip is faster and more
+ * reliable than asking the user to repeat "aspirateur".
+ */
+
+const { normalizeIdentifier } = require('./textNormalize');
+
+/** Labels that mean "type a search here". */
+const SEARCH_FIELD_RE =
+  /\b(recherche|rechercher|search|chercher| mot.?cle|keyword|que recherchez)\b/;
+
+/** Buttons that launch a search. */
+const SEARCH_SUBMIT_RE =
+  /\b(rechercher|search|chercher|lancer|valider|trouver|voir les resultats)\b/;
+
+/** Sort / "cheapest first" controls — NOT min/max price filter boxes. */
+const CHEAPEST_SORT_RE =
+  /\b(prix\s*croissant|croissant|moins\s*cher|moins\s*couteux|lowest\s*price|price\s*asc|tri.*prix|sort.*price|croissant.*prix)\b/;
+
+/** Facet / filter boxes we must not treat as the main search field. */
+const FACET_RE = /filtr|facet|\btri\b|\bsort\b|\bmin\b|\bmax\b|slider|budget|fourchette/;
+
+/**
+ * User asked for cheapest / least expensive results (typos included).
+ * "couteaux" is a common autocorrect of "coûteux".
+ */
+function detectCheapestIntent(text) {
+  const n = normalizeIdentifier(text);
+  if (!n) return false;
+  return (
+    /\bmoins\s*(cher|couteux|couteaux|cheres|chers)\b/.test(n) ||
+    /\b(les\s*)?(moins\s*chers?|moins\s*couteux|moins\s*couteaux)\b/.test(n) ||
+    /\bprix\s*croissant\b/.test(n) ||
+    /\bcheapest\b|\blowest\s*price\b/.test(n) ||
+    /\btri(er)?\s*(par\s*)?prix\b/.test(n)
+  );
+}
+
+function elementText(element) {
+  return normalizeIdentifier(
+    [element?.label, element?.name, element?.placeholder, element?.ariaLabel]
+      .filter(Boolean)
+      .join(' ')
+  );
+}
+
+function isFacetControl(element) {
+  return FACET_RE.test(elementText(element));
+}
+
+function findSearchField(elements = []) {
+  const list = Array.isArray(elements) ? elements : [];
+  let best = null;
+  let bestScore = 0;
+
+  for (const el of list) {
+    if (!el || el.disabled || el.sensitive) continue;
+    const tag = String(el.tag || '').toLowerCase();
+    const type = String(el.type || '').toLowerCase();
+    const role = String(el.role || '').toLowerCase();
+    const text = elementText(el);
+
+    if (isFacetControl(el) && !SEARCH_FIELD_RE.test(text)) continue;
+
+    let score = 0;
+    if (role === 'searchbox') score += 5;
+    if (type === 'search') score += 4;
+    if (SEARCH_FIELD_RE.test(text)) score += 3;
+    if (tag === 'input' && (type === 'text' || type === '' || type === 'search')) {
+      score += 1;
+    }
+    if (role === 'combobox' && SEARCH_FIELD_RE.test(text)) score += 2;
+    // Prefer empty / not-yet-filled search boxes.
+    if (el.filled) score -= 2;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+
+  return bestScore >= 3 ? best : null;
+}
+
+function findSearchSubmit(elements = [], nearRef = null) {
+  const list = Array.isArray(elements) ? elements : [];
+  let best = null;
+  let bestScore = 0;
+
+  for (const el of list) {
+    if (!el || el.disabled) continue;
+    const tag = String(el.tag || '').toLowerCase();
+    const type = String(el.type || '').toLowerCase();
+    const text = elementText(el);
+    let score = 0;
+
+    if (type === 'submit') score += 3;
+    if (SEARCH_SUBMIT_RE.test(text)) score += 4;
+    if (tag === 'button' && SEARCH_SUBMIT_RE.test(text)) score += 2;
+    if (nearRef != null && String(el.ref) === String(nearRef)) score -= 5;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+
+  return bestScore >= 3 ? best : null;
+}
+
+function findCheapestSortControl(elements = []) {
+  const list = Array.isArray(elements) ? elements : [];
+  let best = null;
+  let bestScore = 0;
+
+  for (const el of list) {
+    if (!el || el.disabled) continue;
+    const text = elementText(el);
+    if (!text) continue;
+
+    // Prefer clickable sort options over number inputs labelled "prix".
+    const tag = String(el.tag || '').toLowerCase();
+    const type = String(el.type || '').toLowerCase();
+    if (tag === 'input' && (type === 'number' || type === 'range' || type === 'text')) {
+      // Empty price filter boxes are the Boulanger failure mode — skip them.
+      if (!CHEAPEST_SORT_RE.test(text)) continue;
+    }
+
+    let score = 0;
+    if (CHEAPEST_SORT_RE.test(text)) score += 5;
+    if (/\bprix\b/.test(text) && /\bcroissant\b/.test(text)) score += 4;
+    if (/\bmoins\s*cher\b/.test(text)) score += 4;
+    if (tag === 'a' || tag === 'button' || el.role === 'option' || el.role === 'menuitem') {
+      score += 1;
+    }
+    // Penalize filter/facet chrome that is not clearly a sort option.
+    if (isFacetControl(el) && score < 5) score -= 2;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+
+  return bestScore >= 4 ? best : null;
+}
+
+function historyHasTypeQuery(history, query) {
+  // History never stores the characters (privacy) — only length + ok.
+  const len = String(query || '').length;
+  if (!len) return false;
+  return (history || []).some(
+    (step) =>
+      step &&
+      step.type === 'type' &&
+      step.ok !== false &&
+      step.blocked == null &&
+      step.textLength === len
+  );
+}
+
+function historyHasSearchSubmit(history) {
+  return (history || []).some(
+    (step) =>
+      step &&
+      (step.type === 'submit' || step.type === 'click') &&
+      step.ok !== false &&
+      step.blocked == null &&
+      step.source === 'shopping_heuristic'
+  );
+}
+
+/**
+ * One shopping action the device can take without calling the planner, or null.
+ *
+ * @returns {object|null} action shaped like a planner action
+ */
+function suggestShoppingAction({
+  elements = [],
+  parameters = {},
+  userInput = null,
+  history = [],
+  steps = 0,
+  queryTyped = false,
+  searchSubmitted = false,
+} = {}) {
+  const query =
+    (typeof parameters.query === 'string' && parameters.query.trim()) ||
+    (typeof parameters.produit === 'string' && parameters.produit.trim()) ||
+    '';
+
+  const wantCheapest =
+    detectCheapestIntent(userInput || '') ||
+    detectCheapestIntent(parameters.tri || '') ||
+    detectCheapestIntent(parameters.sort || '');
+
+  // 1) Cheapest / sort — after a search is underway or when the user just asked.
+  if (wantCheapest) {
+    const sortControl = findCheapestSortControl(elements);
+    if (sortControl) {
+      return {
+        type: 'click',
+        ref: String(sortControl.ref),
+        why: 'Trier du moins cher au plus cher',
+        confidence: 0.85,
+        source: 'shopping_heuristic',
+      };
+    }
+  }
+
+  // 2) Search bootstrap — type the authorised query, then submit.
+  if (query && steps < 6 && !searchSubmitted) {
+    const field = findSearchField(elements);
+    const alreadyTyped =
+      queryTyped || historyHasTypeQuery(history, query) || !!(field && field.filled);
+
+    if (field && !alreadyTyped) {
+      return {
+        type: 'type',
+        ref: String(field.ref),
+        text: query,
+        why: `Rechercher « ${query} »`,
+        confidence: 0.9,
+        source: 'shopping_heuristic',
+      };
+    }
+
+    if (field && alreadyTyped) {
+      const submit = findSearchSubmit(elements, field.ref);
+      if (submit) {
+        return {
+          type: 'click',
+          ref: String(submit.ref),
+          why: 'Lancer la recherche',
+          confidence: 0.88,
+          source: 'shopping_heuristic',
+        };
+      }
+      return {
+        type: 'submit',
+        ref: String(field.ref),
+        why: 'Lancer la recherche',
+        confidence: 0.8,
+        source: 'shopping_heuristic',
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Soften follow-up typos so "moins couteaux" still means cheapest.
+ */
+function normalizeShoppingFollowUp(text) {
+  let out = String(text || '').trim();
+  if (!out) return out;
+  out = out.replace(/\bcouteaux\b/gi, 'coûteux');
+  out = out.replace(/\bcouteux\b/gi, 'coûteux');
+  return out;
+}
+
+module.exports = {
+  detectCheapestIntent,
+  findSearchField,
+  findSearchSubmit,
+  findCheapestSortControl,
+  suggestShoppingAction,
+  normalizeShoppingFollowUp,
+  isFacetControl,
+};

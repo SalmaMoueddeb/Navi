@@ -92,12 +92,27 @@ def test_the_failure_carries_a_real_message_not_just_a_class_name(with_key, monk
     prompt were both just "SDKError" — indistinguishable in the one place anyone
     was looking.
     """
-    _raise_on_plan(monkeypatch, FakeSDKError("429 rate limit exceeded"))
+    _raise_on_plan(monkeypatch, FakeSDKError("connection reset by peer"))
 
     action = browser_planner.plan_next_action(task(), page())
 
+    assert action["type"] == "error"
+    assert action["reason"] == "planner_unavailable"
     assert "FakeSDKError" in action["why"]
-    assert "429 rate limit exceeded" in action["why"]
+    assert "connection reset" in action["why"]
+
+
+def test_a_rate_limit_is_a_distinct_reason(with_key, monkeypatch):
+    """429 must not become an ask, and must not look like a generic outage."""
+    _raise_on_plan(monkeypatch, FakeSDKError("Status 429. Body: rate limit exceeded"))
+
+    action = browser_planner.plan_next_action(task(), page())
+
+    assert action["type"] == "error"
+    assert action["reason"] == "planner_rate_limited"
+    assert action["retryable"] is True
+    assert action.get("retry_after") == 2
+    assert "429" in action["why"]
 
 
 def test_an_unreadable_model_reply_is_also_an_error(with_key, monkeypatch):

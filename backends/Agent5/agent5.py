@@ -613,6 +613,139 @@ def _extract_query(text: str) -> Optional[str]:
     return query
 
 
+_FRENCH_MONTHS = {
+    "janvier": 1, "fevrier": 2, "mars": 3, "avril": 4, "mai": 5, "juin": 6,
+    "juillet": 7, "aout": 8, "septembre": 9, "octobre": 10, "novembre": 11,
+    "decembre": 12,
+}
+
+# « du 3 au 4 août », « le 12 mars », « 3 et 4 août ». Accent-stripped before
+# matching, so the month names above carry no accents.
+_DAY_MONTH_RE = re.compile(r"\b(\d{1,2})\s+(" + "|".join(_FRENCH_MONTHS) + r")\b")
+# A bare day that borrows the month from a later one: the 3 in « du 3 au 4 août ».
+_BARE_DAY_RE = re.compile(r"\b(?:du|le|des)\s+(\d{1,2})\s+(?:au|et|a)\s+(\d{1,2})\s+(" + "|".join(_FRENCH_MONTHS) + r")\b")
+_NUMERIC_DATE_RE = re.compile(r"\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})\b")
+_TRAVELLERS_RE = re.compile(r"\b(\d{1,2})\s*(?:personnes?|adultes?|voyageurs?|pax)\b")
+
+
+def _extract_stay_parameters(user_text: str, today=None) -> dict:
+    """
+    Dates and traveller counts the user already gave, as typeable parameters.
+
+    WHY THIS EXISTS. « cherche un hôtel à Tunis du 3 au 4 août » contains every
+    value the booking form needs. If Agent 5 does not turn them into
+    `parameters`, `agentGuards` forbids the agent from typing them — so it stops
+    and asks for information the user supplied in their first sentence. Each one
+    missed here is a question that should never have been asked.
+
+    WHY BOTH SPELLINGS. A date input wants `03/08/2026`; the user said « 3 août ».
+    The typing bound compares against the authorised values literally, so
+    extracting only what was spoken would let the agent say the date and not type
+    it. Both forms are derived from the same sentence — same provenance, same
+    rule — so both are authorised and the planner can use whichever the field
+    accepts.
+
+    PROVENANCE IS THE WHOLE RULE. Every value returned here is read out of the
+    user's own message. Nothing is inferred from the page, and nothing is
+    invented — an absent year becomes the current one, which is the only
+    assumption made and the one a person means.
+    """
+    import datetime
+
+    text = _normalize(user_text or "")
+    if not text:
+        return {}
+
+    today = today or datetime.date.today()
+    found: list[datetime.date] = []
+
+    def add(day: int, month: int, year: int | None = None) -> None:
+        for candidate_year in ([year] if year else [today.year, today.year + 1]):
+            try:
+                made = datetime.date(candidate_year, month, day)
+            except ValueError:
+                return
+            # An explicit year is taken as given; an implied one resolves to the
+            # next occurrence, because "le 3 août" said in December means next
+            # August, not one eight months gone.
+            if year or made >= today:
+                if made not in found:
+                    found.append(made)
+                return
+
+    # « du 3 au 4 août » — the first day has no month of its own.
+    for day_a, day_b, month_name in _BARE_DAY_RE.findall(text):
+        month = _FRENCH_MONTHS[month_name]
+        add(int(day_a), month)
+        add(int(day_b), month)
+
+    for day, month_name in _DAY_MONTH_RE.findall(text):
+        add(int(day), _FRENCH_MONTHS[month_name])
+
+    for day, month, year in _NUMERIC_DATE_RE.findall(text):
+        full_year = int(year) if len(year) == 4 else 2000 + int(year)
+        add(int(day), int(month), full_year)
+
+    found.sort()
+
+    params: dict = {}
+    labels = ("date_debut", "date_fin")
+    for index, date in enumerate(found[:2]):
+        key = labels[index] if index < len(labels) else f"date_{index + 1}"
+        params[key] = date.strftime("%d/%m/%Y")
+        # The user's own spelling, so a field that wants words still matches.
+        params[f"{key}_texte"] = f"{date.day} {_month_name(date.month)}"
+
+    travellers = _TRAVELLERS_RE.search(text)
+    if travellers:
+        params["voyageurs"] = travellers.group(1)
+
+    return params
+
+
+def _month_name(month: int) -> str:
+    for name, number in _FRENCH_MONTHS.items():
+        if number == month:
+            return name
+    return str(month)
+
+
+def _merge_stay_parameters(result: dict, user_text: str) -> dict:
+    """
+    Fold extracted dates and counts into a feasible result, without overwriting.
+
+    The model's own extraction wins wherever it produced something: it reads the
+    sentence with context a regex does not have. This only fills gaps — which is
+    where the unnecessary questions were coming from.
+    """
+    if not isinstance(result, dict) or result.get("status") != "feasible":
+        return result
+
+    extracted = _extract_stay_parameters(user_text)
+    if not extracted:
+        return result
+
+    parameters = result.get("parameters")
+    if not isinstance(parameters, dict):
+        parameters = {}
+
+    added = []
+    for key, value in extracted.items():
+        existing = parameters.get(key)
+        if isinstance(existing, str) and existing.strip():
+            continue
+        parameters[key] = value
+        added.append(key)
+
+    if added:
+        result["parameters"] = parameters
+        logger.info(
+            "[navi-agent] stay_params task=%s added=%s",
+            result.get("task_description"), ",".join(added),
+        )
+    return result
+
+
 def _ensure_query(result: dict, user_text: str) -> dict:
     """
     Une recherche sans terme devient une question, jamais une session muette.
@@ -631,8 +764,13 @@ def _ensure_query(result: dict, user_text: str) -> dict:
     if not isinstance(result, dict) or result.get("status") != "feasible":
         return result
 
-    # Seules les tâches de recherche portent un terme.
-    if result.get("task_description") not in task_risk.SEARCH_TASKS:
+    # Search tasks always need a term. Shopping "buy_*" tasks that still look
+    # like a product lookup also need one — otherwise the agent opens the shop
+    # and has nothing it is allowed to type into the search box (Boulanger:
+    # user said « aspirateur », then had to say it again after "où cliquer ?").
+    task_name = result.get("task_description")
+    shopping_lookup = task_name in {"buy_product", "buy_backpack"}
+    if task_name not in task_risk.SEARCH_TASKS and not shopping_lookup:
         return result
 
     parameters = result.get("parameters")
@@ -695,7 +833,11 @@ def _ensure_query(result: dict, user_text: str) -> dict:
 
     # Aucun terme nulle part. Ne demander que si la tâche en exige un : « va sur
     # med.tn » est une navigation, et lui demander quoi chercher serait répondre
-    # à côté.
+    # à côté. Shopping buy_* without a recoverable term stays feasible — the
+    # user may browse — but we already tried to recover above.
+    if shopping_lookup:
+        result["parameters"] = parameters
+        return result
     if not task_risk.needs_query(result.get("task_description"), result.get("intent_type")):
         return result
 
@@ -1044,7 +1186,18 @@ class Agent5:
             else:
                 self.provider = "stub"
 
-        self.mistral_api_key = os.environ.get("MISTRAL_API_KEY")
+        # AGENT5_API_KEY when set, else the shared key. Resolved through
+        # `mistral_client` so all six agents share one implementation of the
+        # fallback — see its `agent_key`.
+        try:
+            from mistral_client import agent_key
+
+            self.mistral_api_key = agent_key("agent5")
+        except ImportError:
+            # Agent 5 is runnable standalone (see cli.py / test_agent5.py), where
+            # `mistral_client` may not be on the path. The shared key is the
+            # correct answer there.
+            self.mistral_api_key = os.environ.get("MISTRAL_API_KEY")
         self.mistral_model = os.environ.get("MISTRAL_MODEL", "mistral-large-latest")
         self.anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY")
         self.anthropic_model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5")
@@ -1105,6 +1258,10 @@ class Agent5:
         # Avant la porte de confirmation : sans terme, la bonne question à poser
         # est « quoi chercher ? », pas « je continue ? ».
         result = _ensure_query(result, user_text)
+        # Dates and counts the user already gave. Added only where the model
+        # left a gap — an extraction the model got right is better than a
+        # regex's, and overwriting it would lose that.
+        result = _merge_stay_parameters(result, user_text)
         result = self._ensure_site_and_confirmation(result, user_text)
 
         # validate through the schema either way, so a bad LLM response fails
@@ -1279,16 +1436,43 @@ class Agent5:
         # Three reasons to still ask:
         reasons = []
 
-        # (a) The task buys, books or orders something.
-        if task_risk.needs_confirmation(
+        # (a) The task buys, books or orders something — AND Navi chose where.
+        #
+        # THE RULE THIS ENCODES: if the user named the site and named the action,
+        # the agent acts. It asks only when a required field is genuinely
+        # missing. Asking « je réserve sur booking.com ? » about a site the user
+        # just named is repeating their own sentence back at them, and the mytek
+        # log shows what it costs: three `needs_clarification` turns before one
+        # `feasible`, for a request that was complete on the first turn.
+        #
+        # WHY DROPPING THIS IS SAFE, precisely. It changes when the agent STARTS,
+        # never what it may finish. `agentGuards.TERMINAL_PATTERNS` stops the
+        # agent before pay / commander / valider la commande on every step, on
+        # the device, and that is untouched. The worst case here is that a
+        # booking form gets filled in and handed back at the pay button — which
+        # is the product working.
+        #
+        # A guessed site is different and still asks: the user cannot redirect a
+        # choice they were never told about.
+        if site_was_guessed and task_risk.needs_confirmation(
             result.get("task_description"), result.get("intent_type")
         ):
-            reasons.append("engaging_task")
+            reasons.append("engaging_task_on_guessed_site")
 
         # (b) Navi guessed the site. "Je vais chercher ça sur X" with no way to
         #     say "non, plutôt Y" is worse than asking, however read-only.
-        if site_was_guessed:
-            reasons.append("site_guessed")
+        #
+        # NARROWED: only when there is something to lose. For a read-only search
+        # on a site Navi picked, announcing the choice and getting on with it
+        # beats a confirmation turn — the user sees the site open, the results
+        # arrive, and « non, plutôt sur X » still redirects. A question here was
+        # buying nothing and costing a round trip on the commonest request in
+        # the app.
+        if site_was_guessed and task_risk.needs_confirmation(
+            result.get("task_description"), result.get("intent_type")
+        ):
+            if "engaging_task_on_guessed_site" not in reasons:
+                reasons.append("site_guessed")
 
         # (c) Below MIN_CONFIDENCE both guards refuse outright, so proposing is
         #     the only outcome that leads anywhere. The old blanket downgrade

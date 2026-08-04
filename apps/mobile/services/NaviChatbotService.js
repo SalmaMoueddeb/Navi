@@ -80,7 +80,13 @@ export class NaviChatbotService {
    */
   async sendMessage(
     text,
-    { image = null, pageContext = null, interactionMode = 'text', onToken } = {}
+    {
+      image = null,
+      pageContext = null,
+      sessionContext = null,
+      interactionMode = 'text',
+      onToken,
+    } = {}
   ) {
     const trimmed = (text || '').trim();
     if (!trimmed && !image) return ChatbotResponse.error('Message vide');
@@ -112,6 +118,7 @@ export class NaviChatbotService {
           interaction_mode: interactionMode,
           ...(image && { image_base64: image }),
           ...(pageContext && { page_context: pageContext }),
+          ...(sessionContext && { session_context: sessionContext }),
         },
         onEvent: ({ event, data }) => {
           if (event === 'token') {

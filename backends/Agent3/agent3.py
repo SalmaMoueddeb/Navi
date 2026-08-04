@@ -60,7 +60,13 @@ class Agent3:
         Initialise l’Agent 3 et le client Mistral.
         """
 
-        api_key = os.getenv("MISTRAL_API_KEY")
+        # AGENT3_API_KEY when set, otherwise the shared MISTRAL_API_KEY. The
+        # split is for per-agent attribution in logs and billing — it does not
+        # raise the rate-limit ceiling, which is per workspace. See
+        # `mistral_client.agent_key`.
+        from mistral_client import agent_key
+
+        api_key = agent_key("agent3")
 
         if not api_key:
             raise ValueError(
