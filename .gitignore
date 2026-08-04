@@ -18,3 +18,11 @@ dist/
 .env*.local
 .env
 
+# Expo
+.expo/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
