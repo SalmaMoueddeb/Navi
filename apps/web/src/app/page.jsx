@@ -1,4 +1,4 @@
-import NaviLanding from '@/components/navi-landing';
+import {NaviLanding} from '@/components/navi-landing';
 
 export const metadata = {
   title: 'Navi — Adaptive AI Assistant',
