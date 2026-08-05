@@ -25,15 +25,17 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Image, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { NaviFonts } from '@/constants/naviFonts';
+import { NaviRadii } from '@/app/naviDesignSystem';
 import { markdownToPlainText } from '@/services/calculations/markdown';
 import { isGroupedError } from '@/services/calculations/errorGrouping';
 import naviVoice from './NaviVoice';
 import NaviMarkdownText from './NaviMarkdownText';
-import { NaviMini } from './NaviMascot';
 import NaviGroupedErrorBubble from './NaviGroupedErrorBubble';
 import NaviResultSummary from './NaviResultSummary';
 import SearchResultsCard from './SearchResultsCard';
@@ -62,7 +64,7 @@ export default function NaviMessageBubble({
 }) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
-  const { colors } = tokens;
+  const { colors, gradients } = tokens;
 
   const isNavi = message.role === 'navi';
   // An empty Navi bubble is one that is still being written into.
@@ -72,7 +74,6 @@ export default function NaviMessageBubble({
   if (isNavi && isGroupedError(message)) {
     return (
       <View style={[s.msgRow, s.naviRow]}>
-        {!compact && <NaviMini size={30} style={s.miniWrap} />}
         <NaviGroupedErrorBubble message={message} />
       </View>
     );
@@ -111,12 +112,24 @@ export default function NaviMessageBubble({
   // yes to. Without a site, "Oui, vas-y" would confirm nothing.
   const showConfirm = status === 'needs_clarification' && !!task?.target_site;
 
+  // Who is speaking is carried by two channels the design gives for free —
+  // which side the bubble sits on, and whether it is frosted glass or the brand
+  // gradient — so there is no avatar or "Navi" caption to read past on every
+  // single turn.
+  const Bubble = isNavi ? View : LinearGradient;
+  const bubbleProps = isNavi
+    ? { style: [s.bubble, s.naviBubble, compact && s.bubbleCompact] }
+    : {
+        colors: gradients.action,
+        locations: gradients.actionLocations,
+        start: { x: 0, y: 0 },
+        end: { x: 1, y: 1 },
+        style: [s.bubble, s.userBubble, compact && s.bubbleCompact],
+      };
+
   return (
     <View style={[s.msgRow, isNavi ? s.naviRow : s.userRow]}>
-      {isNavi && !compact && <NaviMini size={30} style={s.miniWrap} />}
-      <View style={[s.bubble, isNavi ? s.naviBubble : s.userBubble]}>
-        {isNavi && !compact && <Text style={s.naviLabel}>Navi</Text>}
-
+      <Bubble {...bubbleProps}>
         {message.image && (
           <Image source={{ uri: message.image }} style={s.msgImage} resizeMode="cover" />
         )}
@@ -150,7 +163,7 @@ export default function NaviMessageBubble({
             fontSize={BASE_BUBBLE_FONT * zoom}
             lineHeight={BASE_BUBBLE_LINE * zoom}
             color={isNavi ? colors.textPrimary : colors.textOnPrimary}
-            accentColor={isNavi ? colors.primary : colors.textOnPrimary}
+            accentColor={isNavi ? colors.accent : colors.textOnPrimary}
             mutedColor={isNavi ? colors.textMuted : colors.textOnPrimary}
             codeBackground={isNavi ? colors.surfaceAlt : colors.overlay}
             // The whole bubble as one announcement, so a screen reader does not
@@ -168,7 +181,8 @@ export default function NaviMessageBubble({
             accessibilityRole="button"
             accessibilityLabel="Lire la réponse à voix haute"
           >
-            <Ionicons name="volume-medium-outline" size={16} color={colors.primary} />
+            <Ionicons name="volume-medium" size={15} color={colors.accent} />
+            <Text style={s.speakBtnText}>Lis-le moi</Text>
           </TouchableOpacity>
         )}
 
@@ -183,7 +197,7 @@ export default function NaviMessageBubble({
               accessibilityLabel="Oui, vas-y"
               accessibilityHint={`Confirme que Navi peut continuer sur ${task.target_site}`}
             >
-              <Ionicons name="checkmark" size={18} color="#FFFFFF" />
+              <Ionicons name="checkmark" size={18} color={colors.textOnPrimary} />
               <Text style={s.confirmYesText}>Oui, vas-y</Text>
             </TouchableOpacity>
 
@@ -194,7 +208,9 @@ export default function NaviMessageBubble({
               accessibilityLabel="Non, autre chose"
               accessibilityHint="Demande à Navi de proposer autre chose"
             >
-              <Ionicons name="close" size={18} color={colors.text} />
+              {/* Was `colors.text`, a key that does not exist on the palette —
+                  the icon rendered with no colour at all. */}
+              <Ionicons name="close" size={18} color={colors.textPrimary} />
               <Text style={s.confirmNoText}>Non, autre chose</Text>
             </TouchableOpacity>
           </View>
@@ -227,7 +243,7 @@ export default function NaviMessageBubble({
             accessibilityLabel="Ouvrir et essayer pour toi"
             accessibilityHint={`Ouvre ${task.target_site} et laisse Navi essayer d’avancer pour vous`}
           >
-            <Ionicons name="compass-outline" size={18} color="#FFFFFF" />
+            <Ionicons name="compass-outline" size={18} color={colors.textOnPrimary} />
             <Text style={s.webTaskBtnText}>Ouvrir et essayer pour toi</Text>
           </TouchableOpacity>
         )}
@@ -285,90 +301,120 @@ export default function NaviMessageBubble({
             />
           </View>
         )}
-      </View>
+      </Bubble>
     </View>
   );
 }
 
+/**
+ * The design's bubble geometry, exactly: 26pt on three corners and 8pt on the
+ * one nearest its speaker, so the tail points without needing a drawn tail.
+ * Navi's side is frosted glass over the ambient ground; the user's is the brand
+ * gradient. Those two fills — plus which edge the bubble hugs — are what say who
+ * is talking, which is why the avatar and the "Navi" caption are gone.
+ */
 function makeStyles(t) {
-  const { colors: c, font } = t;
+  const { colors: c, surfaces: sf, font } = t;
   return StyleSheet.create({
-    msgRow: { flexDirection: 'row', marginBottom: 12, alignItems: 'flex-end' },
+    msgRow: { flexDirection: 'row', marginBottom: 12 },
     naviRow: { justifyContent: 'flex-start' },
     userRow: { justifyContent: 'flex-end' },
-    miniWrap: { marginRight: 6, marginBottom: 2 },
     bubble: {
-      maxWidth: '80%',
-      paddingHorizontal: 14,
-      paddingVertical: 10,
-      borderRadius: 18,
+      paddingHorizontal: 17,
+      paddingVertical: 15,
+      borderRadius: 26,
     },
+    bubbleCompact: { paddingHorizontal: 14, paddingVertical: 12, borderRadius: 20 },
     naviBubble: {
-      backgroundColor: c.surface,
-      borderBottomLeftRadius: 4,
-      borderWidth: 1,
-      borderColor: c.cardBorder,
+      maxWidth: '88%',
+      borderBottomLeftRadius: 8,
+      backgroundColor: sf.glass,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassBorder,
+      shadowColor: sf.shadow,
+      shadowOpacity: 0.16,
+      shadowRadius: 19,
+      shadowOffset: { width: 0, height: 10 },
+      elevation: 2,
     },
-    userBubble: { backgroundColor: c.primary, borderBottomRightRadius: 4 },
-    resultSummaryWrap: {
-      marginTop: 8,
-      marginHorizontal: -6,
+    userBubble: {
+      maxWidth: '82%',
+      borderBottomRightRadius: 8,
+      shadowColor: sf.shadow,
+      shadowOpacity: 0.4,
+      shadowRadius: 17,
+      shadowOffset: { width: 0, height: 10 },
+      elevation: 4,
     },
-    naviLabel: {
-      fontSize: font(11),
-      fontWeight: '700',
-      color: c.primary,
-      marginBottom: 3,
-    },
+    resultSummaryWrap: { marginTop: 10, marginHorizontal: -8 },
+
     // `bubbleText` / `naviText` / `userText` are gone with the plain <Text>:
     // NaviMarkdownText is handed the composed size and the resolved colour
     // directly, because it needs both per block rather than once per bubble.
-    msgImage: { width: 180, height: 130, borderRadius: 12, marginBottom: 8 },
-    dots: { flexDirection: 'row', gap: 4, paddingVertical: 6 },
-    dot: { width: 7, height: 7, borderRadius: 4, backgroundColor: c.primary },
-    speakBtn: { alignSelf: 'flex-start', marginTop: 6, justifyContent: 'center' },
+    msgImage: { width: 180, height: 130, borderRadius: NaviRadii.md, marginBottom: 10 },
+    dots: { flexDirection: 'row', gap: 5, paddingVertical: 5 },
+    dot: { width: 7, height: 7, borderRadius: 4, backgroundColor: c.accent },
 
-    confirmRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
+    speakBtn: {
+      alignSelf: 'flex-start',
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      marginTop: 10,
+      paddingHorizontal: 13,
+      paddingVertical: 7,
+      borderRadius: NaviRadii.pill,
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
+    },
+    speakBtnText: { fontFamily: NaviFonts.bold, fontSize: font(12), color: c.accent },
+
+    confirmRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
     confirmBtn: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
       gap: 6,
-      paddingHorizontal: 14,
-      borderRadius: 12,
+      paddingHorizontal: 16,
+      borderRadius: NaviRadii.pill,
     },
     confirmYes: { backgroundColor: c.primary },
-    confirmYesText: { color: c.textOnPrimary, fontWeight: '700', fontSize: font(15) },
-    confirmNo: { backgroundColor: c.surfaceAlt, borderWidth: 1, borderColor: c.cardBorder },
-    confirmNoText: { color: c.textPrimary, fontWeight: '600', fontSize: font(15) },
+    confirmYesText: { fontFamily: NaviFonts.bold, color: c.textOnPrimary, fontSize: font(14) },
+    confirmNo: {
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
+    },
+    confirmNoText: { fontFamily: NaviFonts.semibold, color: c.textPrimary, fontSize: font(14) },
 
-    optionsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 },
+    optionsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
     optionChip: {
       justifyContent: 'center',
-      paddingHorizontal: 12,
-      borderRadius: 999,
-      backgroundColor: c.surfaceAlt,
-      borderWidth: 1,
-      borderColor: c.cardBorder,
+      paddingHorizontal: 15,
+      borderRadius: NaviRadii.pill,
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
     },
-    optionChipText: { color: c.textPrimary, fontSize: font(14) },
+    optionChipText: { fontFamily: NaviFonts.semibold, color: c.textPrimary, fontSize: font(13.5) },
 
     webTaskBtn: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
       gap: 8,
-      marginTop: 10,
-      paddingHorizontal: 14,
-      borderRadius: 12,
+      marginTop: 12,
+      paddingHorizontal: 16,
+      borderRadius: NaviRadii.pill,
       backgroundColor: c.primary,
     },
-    webTaskBtnText: { color: c.textOnPrimary, fontWeight: '700', fontSize: font(15) },
+    webTaskBtnText: { fontFamily: NaviFonts.bold, color: c.textOnPrimary, fontSize: font(14) },
     webTaskStartedHint: {
-      marginTop: 8,
+      marginTop: 10,
+      fontFamily: NaviFonts.bold,
       fontSize: font(13),
-      fontWeight: '600',
-      color: c.primary,
+      color: c.accent,
     },
   });
 }

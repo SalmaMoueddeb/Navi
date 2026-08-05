@@ -17,7 +17,10 @@ import {
   PanResponder,
   Dimensions,
 } from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { NaviFonts } from '@/constants/naviFonts';
+import NaviListeningOverlay from './ui/NaviListeningOverlay';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import {
   isComposerOpen,
@@ -288,59 +291,82 @@ export default function NaviFloatingMic({
   if (composerOpen && !active) return null;
 
   return (
-    <Animated.View
-      style={[
-        s.container,
-        style,
-        { transform: [{ translateX: pan.x }, { translateY: pan.y }] },
-      ]}
-      {...panResponder.panHandlers}
-    >
-      {bubble ? (
-        <View style={[s.hint, s.transcriptBubble]} accessibilityLiveRegion="polite">
-          <Text style={s.transcriptText} numberOfLines={3}>
-            {bubble}
-          </Text>
-          <View style={s.hintArrow} />
-        </View>
-      ) : showHint || inConversation ? (
-        <Animated.View style={[s.hint, { opacity: inConversation ? 1 : hintAnim }]}>
-          <Text style={s.hintText}>
-            {isListening
-              ? 'Je t’écoute…'
-              : inConversation
-                ? 'Dis la suite, ou « stop »'
-                : 'Dis « Hey Navi » ou appuie'}
-          </Text>
-          <View style={s.hintArrow} />
-        </Animated.View>
-      ) : null}
+    <>
+      {/* The design's full-screen listening state. It renders the session the
+          mic already owns — starting and stopping still happen here, through
+          `handlePress`, which is also what a tap on the overlay calls. */}
+      <NaviListeningOverlay
+        visible={isListening}
+        transcript={heard}
+        hint={notice || 'Je t’écoute…'}
+        onCancel={() => pressRef.current()}
+      />
 
-      {isListening && <Animated.View style={[s.pulse, { transform: [{ scale: pulseAnim }] }]} />}
-      <View
-        style={[s.btn, active && s.btnActive]}
-        accessibilityRole="button"
-        accessibilityLabel={
-          isListening
-            ? 'Navi écoute — appuyez pour terminer'
-            : inConversation
-              ? 'Arrêter la conversation vocale'
-              : 'Parler à Navi'
-        }
-        accessibilityState={{ busy: isListening }}
+      <Animated.View
+        style={[
+          s.container,
+          style,
+          { transform: [{ translateX: pan.x }, { translateY: pan.y }] },
+        ]}
+        {...panResponder.panHandlers}
       >
-        <Ionicons
-          name={isListening ? 'radio-outline' : 'mic'}
-          size={24}
-          color={tokens.colors.textOnPrimary}
-        />
-      </View>
-    </Animated.View>
+        {/* While the overlay is up it carries the transcript, so the little
+            bubble would be saying the same thing twice, in a smaller font. */}
+        {!isListening && bubble ? (
+          <View style={[s.hint, s.transcriptBubble]} accessibilityLiveRegion="polite">
+            <Text style={s.transcriptText} numberOfLines={3}>
+              {bubble}
+            </Text>
+            <View style={s.hintArrow} />
+          </View>
+        ) : !isListening && (showHint || inConversation) ? (
+          <Animated.View style={[s.hint, { opacity: inConversation ? 1 : hintAnim }]}>
+            <Text style={s.hintText}>
+              {inConversation ? 'Dis la suite, ou « stop »' : 'Dis « Hey Navi » ou appuie'}
+            </Text>
+            <View style={s.hintArrow} />
+          </Animated.View>
+        ) : null}
+
+        {isListening && <Animated.View style={[s.pulse, { transform: [{ scale: pulseAnim }] }]} />}
+        <View
+          style={s.btn}
+          accessibilityRole="button"
+          accessibilityLabel={
+            isListening
+              ? 'Navi écoute — appuyez pour terminer'
+              : inConversation
+                ? 'Arrêter la conversation vocale'
+                : 'Parler à Navi'
+          }
+          accessibilityState={{ busy: isListening }}
+        >
+          {/* Idle it is the brand gradient; live it goes solid `error`, because
+              "stop" has to be unmistakable and the gradient reads as inviting.
+              The icon changes with it, so the state is never colour alone. */}
+          {active ? (
+            <View style={[s.btnFill, { backgroundColor: tokens.colors.error }]}>
+              <Ionicons name="stop" size={22} color={tokens.colors.textOnPrimary} />
+            </View>
+          ) : (
+            <LinearGradient
+              colors={tokens.gradients.action}
+              locations={tokens.gradients.actionLocations}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 1 }}
+              style={s.btnFill}
+            >
+              <Ionicons name="mic" size={24} color={tokens.colors.textOnPrimary} />
+            </LinearGradient>
+          )}
+        </View>
+      </Animated.View>
+    </>
   );
 }
 
 function makeStyles(t) {
-  const { colors: c, font, minTouchTarget } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget } = t;
   const size = Math.max(56, minTouchTarget);
 
   return StyleSheet.create({
@@ -358,13 +384,13 @@ function makeStyles(t) {
       position: 'absolute',
       top: -45,
       backgroundColor: c.textPrimary,
-      paddingHorizontal: 12,
-      paddingVertical: 6,
-      borderRadius: 12,
+      paddingHorizontal: 14,
+      paddingVertical: 8,
+      borderRadius: 999,
       minWidth: 170,
       alignItems: 'center',
     },
-    hintText: { color: c.background, fontSize: font(12), fontWeight: '500' },
+    hintText: { color: c.background, fontSize: font(12), fontFamily: NaviFonts.semibold },
     transcriptBubble: {
       top: undefined,
       bottom: size + 10,
@@ -374,6 +400,7 @@ function makeStyles(t) {
     transcriptText: {
       color: c.background,
       fontSize: font(13),
+      fontFamily: NaviFonts.medium,
       lineHeight: font(18),
       textAlign: 'center',
     },
@@ -401,17 +428,20 @@ function makeStyles(t) {
       width: size,
       height: size,
       borderRadius: size / 2,
-      backgroundColor: c.primary,
-      justifyContent: 'center',
-      alignItems: 'center',
-      shadowColor: c.primary,
-      shadowOpacity: 0.4,
-      shadowRadius: 12,
-      shadowOffset: { width: 0, height: 4 },
+      // The shadow sits on the wrapper because the fill below clips to its own
+      // radius, and a clipped layer casts no iOS shadow.
+      shadowColor: sf.shadow,
+      shadowOpacity: 0.5,
+      shadowRadius: 14,
+      shadowOffset: { width: 0, height: 8 },
       elevation: 8,
     },
-    btnActive: {
-      backgroundColor: c.error,
+    btnFill: {
+      width: size,
+      height: size,
+      borderRadius: size / 2,
+      justifyContent: 'center',
+      alignItems: 'center',
     },
   });
 }
