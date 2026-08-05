@@ -72,18 +72,34 @@ const LIGHT = {
   // `secondary`/`focusRing`, which the check only holds to the 3:1 UI bar —
   // and `accent` gets the exact landing purple outright, since #702DED
   // already clears 4.5:1 on its own (6.4:1).
+  //
+  // The Claude Design mobile spec states these same three hues in OKLCH —
+  // oklch(.6 .2 259), oklch(.48 .28 289) and oklch(.75 .13 315) round-trip to
+  // #1877F2 / #702DED / #CC94E7 — so the design's brand layer and this
+  // palette's are the same colours, not two systems to reconcile.
   primary: '#0B5FCC',      // 5.96:1 with white text — landing blue, contrast-calibrated
   secondary: '#1877F2',    // the exact landing blue
   accent: '#702DED',       // the exact landing purple
 
-  background: '#FFFFFF',   // landing's page background
-  surface: '#FFFFFF',
-  surfaceAlt: '#F7F9FF',
-  cardBorder: '#8B8B8B',   // 3.4:1 on surface — neutral grey, not the old blue-slate tint
+  // The design replaces the flat white page with a lavender ambient ground
+  // (see SURFACES.light.ambient). `background` is that ground's DARKEST stop,
+  // not its average: every ratio asserted against it is then the worst pixel a
+  // user can actually meet, and text drawn on the lighter stops or on glass
+  // only ever does better.
+  background: '#F3E8FE',   // ambient ground, worst-case stop
+  surface: '#FFFFFF',      // the opaque white content cards
+  surfaceAlt: '#F3F4FC',   // input fill
+  cardBorder: '#7C87A7',   // 3.02:1 on the ground — lavender-grey, matching the design's tint
 
-  textPrimary: '#000000',  // landing's heading black — 21:1
-  textSecondary: '#575757', // 7.2:1 — neutral grey, landing's rgba(0,0,0,.55) look at an AA-safe depth
-  textMuted: '#6D6D6D',    // 5.2:1 — neutral grey, landing's rgba(0,0,0,.4-.5) look at an AA-safe depth
+  // The design's ink and greys. `textMuted` is the one value that could not be
+  // taken literally: the spec's oklch(.55 .05 270) is 4.11:1 on the lavender
+  // ground, under the 4.5:1 floor. It is darkened to oklch(.528 .05 270), a
+  // step small enough to be invisible side by side and enough to clear the
+  // bar. The design's still-lighter greys (its .58 and .60 tiers, used for tab
+  // labels and metadata) collapse into this same token for the same reason.
+  textPrimary: '#121932',  // design ink — 14.7:1
+  textSecondary: '#586280', // 5.12:1
+  textMuted: '#606A89',    // 4.54:1 — the design's muted grey, AA-corrected
   textOnPrimary: '#FFFFFF',
 
   // Deliberately dark enough to be read as text, not just seen as a tint.
@@ -151,12 +167,140 @@ const GRADIENTS = {
   light: {
     ethereal: ['#CC94E7', '#702DED', '#1877F2'],
     etherealLocations: [0.0, 0.45, 1.0],
+
+    // The design's action gradient, quoted exactly:
+    //   linear-gradient(135deg,#1877f2 0%,#702ded 55%,#cc94e7 100%)
+    // It runs blue→purple→pink, i.e. the reverse of `ethereal`, and the 55%
+    // midpoint matters: it keeps the pale pink in the trailing corner so
+    // centred white label text sits over the #702DED band (6.4:1) rather than
+    // over the pink (which alone would be ~2:1 and unreadable).
+    action: ['#1877F2', '#702DED', '#CC94E7'],
+    actionLocations: [0.0, 0.55, 1.0],
   },
   dark: {
     // Desaturated: the light gradient at full chroma vibrates against a dark
     // surface and is genuinely uncomfortable to look at.
     ethereal: ['#8B6BA8', '#5B4494', '#2F5A96'],
     etherealLocations: [0.0, 0.45, 1.0],
+
+    action: ['#2F5A96', '#5B4494', '#8B6BA8'],
+    actionLocations: [0.0, 0.55, 1.0],
+  },
+};
+
+/**
+ * THE AMBIENT GROUND AND THE GLASS ON TOP OF IT.
+ *
+ * The design is one continuous surface system rather than a set of screens: a
+ * lavender gradient ground, three slow-drifting colour blobs above it, and
+ * frosted white panels floating over both. Screens compose from these tokens
+ * instead of restating the gradient — the ground is drawn once, and every card
+ * is the same glass at one of three depths.
+ *
+ * WHY THESE ARE rgba AND NOT PALETTE ROLES. Glass is a translucency, not a
+ * colour: what the user actually reads it against is whichever ambient stop
+ * and blob happen to sit behind it. That is why `background` above is pinned to
+ * the ground's darkest stop — the contrast assertions then hold for glass too,
+ * because glass only ever lightens what is behind it.
+ *
+ * NOTHING HERE CARRIES MEANING. These are all decorative depth cues; the
+ * information is always in the text and icons drawn on top.
+ */
+const SURFACES = {
+  light: {
+    // linear-gradient(160deg,#e8f0fe 0%,#f3e8fe 50%,#fce8f5 100%)
+    ambient: ['#E8F0FE', '#F3E8FE', '#FCE8F5'],
+    ambientLocations: [0.0, 0.5, 1.0],
+
+    // The three drifting blobs, in the order the design layers them.
+    // `radial` blobs fade from white at 30%/28%; `linear` blobs are a flat
+    // 135° sweep. Opacity is carried here so a screen cannot quietly brighten
+    // one past the point where text over it stops clearing contrast.
+    blobs: [
+      { kind: 'radial', colors: ['#FFFFFF', '#CC94E7', '#702DED'], locations: [0, 0.32, 0.72], opacity: 0.5 },
+      { kind: 'linear', colors: ['#73B2E9', '#1877F2'], locations: [0, 1], opacity: 0.4 },
+      { kind: 'linear', colors: ['#CC94E7', '#702DED'], locations: [0, 1], opacity: 0.34 },
+    ],
+
+    // Frosted panels, at the three depths the design actually uses.
+    glass: 'rgba(255, 255, 255, 0.66)',
+    glassBorder: 'rgba(255, 255, 255, 0.76)',
+    glassSoft: 'rgba(255, 255, 255, 0.58)',
+    glassSoftBorder: 'rgba(255, 255, 255, 0.70)',
+    glassStrong: 'rgba(255, 255, 255, 0.82)',
+    glassStrongBorder: 'rgba(255, 255, 255, 0.90)',
+    blurTint: 'light',
+
+    // Structure drawn on glass.
+    hairline: 'rgba(220, 220, 235, 0.5)',
+    inputFill: '#F3F4FC',
+    inputBorder: '#DBDDEB',
+    trackIdle: '#E3E3F2',   // progress / trait bars
+    switchOff: '#D6D6E5',
+    barIdle: '#CECFE4',     // agent-ribbon step bars, not yet reached
+
+    // Full-screen scrims: the pale one behind the listening overlay, the navy
+    // one behind the insight sheet.
+    scrimLight: 'rgba(251, 251, 255, 0.72)',
+    scrimDark: 'rgba(32, 38, 70, 0.28)',
+
+    // Tab bar. `tabActive` is the design's oklch(.4 .16 285); `tabInactive` is
+    // its oklch(.58 .04 272) darkened to clear 4.5:1 on the ground, since a tab
+    // label is body-size text and has to be readable, not merely visible.
+    tabActive: '#443198',
+    tabInactive: '#636A83',
+    tabDotIdle: '#999DB2',
+
+    // Depth. The design shadows everything in the same purple-navy rather than
+    // black — black shadow over a lavender ground reads as dirt.
+    shadow: '#282095',
+
+    // The orb's four sphere stops, centre-out.
+    orb: ['#FFFFFF', '#CC94E7', '#702DED', '#1877F2'],
+    orbLocations: [0.0, 0.22, 0.55, 1.0],
+  },
+
+  dark: {
+    // The design ships light only. Dark keeps its structure — ground, blobs,
+    // glass at three depths — but inverts the material: glass becomes a light
+    // film over a deep indigo rather than a white one, and blob opacity drops,
+    // because the same blobs at light-mode strength glare against a dark
+    // ground and destroy the contrast of anything laid over them.
+    ambient: ['#12131A', '#181A27', '#1E1826'],
+    ambientLocations: [0.0, 0.5, 1.0],
+
+    blobs: [
+      { kind: 'radial', colors: ['#C4B5FD', '#8B6BA8', '#5B4494'], locations: [0, 0.32, 0.72], opacity: 0.18 },
+      { kind: 'linear', colors: ['#2F5A96', '#93C5FD'], locations: [0, 1], opacity: 0.14 },
+      { kind: 'linear', colors: ['#8B6BA8', '#5B4494'], locations: [0, 1], opacity: 0.14 },
+    ],
+
+    glass: 'rgba(255, 255, 255, 0.07)',
+    glassBorder: 'rgba(255, 255, 255, 0.13)',
+    glassSoft: 'rgba(255, 255, 255, 0.05)',
+    glassSoftBorder: 'rgba(255, 255, 255, 0.10)',
+    glassStrong: 'rgba(255, 255, 255, 0.12)',
+    glassStrongBorder: 'rgba(255, 255, 255, 0.18)',
+    blurTint: 'dark',
+
+    hairline: 'rgba(255, 255, 255, 0.10)',
+    inputFill: '#252834',
+    inputBorder: '#3A3F52',
+    trackIdle: '#2B2F3E',
+    switchOff: '#3A3F52',
+    barIdle: '#333849',
+
+    scrimLight: 'rgba(18, 19, 26, 0.82)',
+    scrimDark: 'rgba(8, 9, 14, 0.62)',
+
+    tabActive: '#C4B5FD',
+    tabInactive: '#98A0B0',
+    tabDotIdle: '#4A5064',
+
+    shadow: '#000000',
+
+    orb: ['#FFFFFF', '#C4B5FD', '#8B6BA8', '#5B4494'],
+    orbLocations: [0.0, 0.22, 0.55, 1.0],
   },
 };
 
@@ -256,6 +400,7 @@ function deriveAdaptiveTokens({
     scheme,
     colors,
     gradients: GRADIENTS[scheme],
+    surfaces: SURFACES[scheme],
     fontScale,
     minTouchTarget,
     spacing: Math.round(BASE_SPACING * clamp(fontScale, 1, 1.35)),
@@ -271,6 +416,7 @@ module.exports = {
   LIGHT,
   DARK,
   GRADIENTS,
+  SURFACES,
   STATUS_TONES,
   TEXT_SIZE_SCALE,
   BASE_TOUCH_TARGET,
