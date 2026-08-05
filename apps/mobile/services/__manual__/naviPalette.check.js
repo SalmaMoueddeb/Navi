@@ -214,4 +214,82 @@ Object.entries(STATUS_TONES).forEach(([name, tone]) => {
   assert.strictEqual(t.font(15), 18);
 }
 
+// --- the orb ------------------------------------------------------------------
+//
+// The Navi Orb specification says of its gradients: "never substitute these."
+// The orb is drawn eight times on some screens, so a colour that drifts here
+// drifts everywhere at once — and unlike the text pairs above, nothing about a
+// wrong orb hue fails a contrast check. These assertions are the only thing
+// standing between the spec and a plausible-looking near-miss.
+{
+  const { SURFACES } = require('../../constants/naviPalette');
+
+  const light = SURFACES.light.orb;
+
+  assert.deepStrictEqual(
+    light.stops,
+    ['#FFFFFF', '#CC94E7', '#702DED', '#1877F2'],
+    'orb sphere/glow gradient — radial-gradient(circle at 30% 28%, …)'
+  );
+  assert.deepStrictEqual(light.locations, [0.0, 0.22, 0.55, 1.0], 'orb gradient stop positions');
+  assert.deepStrictEqual(
+    light.center,
+    { x: 0.3, y: 0.28 },
+    'the 30%/28% light origin is shared with every glass panel in the app'
+  );
+
+  assert.deepStrictEqual(
+    light.rings.map((r) => [r.color, r.opacity]),
+    [
+      ['#1877F2', 0.42],
+      ['#702DED', 0.34],
+      ['#CC94E7', 0.3],
+    ],
+    'listening rings — hues 259/289/315 at alpha .42/.34/.30'
+  );
+
+  assert.deepStrictEqual(
+    light.waves.map((w) => [w.color, w.opacity]),
+    [
+      ['#1877F2', 0.2],
+      ['#CC94E7', 0.18],
+    ],
+    'speaking waves — 259 @ .20, 315 @ .18'
+  );
+
+  assert.deepStrictEqual(
+    light.aurora.map((a) => [a.deg, a.color]),
+    [
+      [0, '#1877F2'],
+      [110, '#702DED'],
+      [200, '#CC94E7'],
+      [290, '#73B2E9'],
+      [360, '#1877F2'],
+    ],
+    'thinking aurora — conic-gradient(from 180deg at 50% 50%, …)'
+  );
+  assert.strictEqual(light.auroraFrom, 180, 'the aurora starts at 6 o’clock');
+
+  // Both schemes have to carry the whole layer set, or the orb loses a layer in
+  // dark mode and the state it encodes goes with it.
+  ['light', 'dark'].forEach((scheme) => {
+    const orb = SURFACES[scheme].orb;
+    ['stops', 'locations', 'center', 'rings', 'waves', 'aurora'].forEach((key) => {
+      assert.ok(orb[key], `${scheme}: orb.${key} is missing`);
+    });
+    assert.strictEqual(orb.stops.length, 4, `${scheme}: the sphere gradient has four stops`);
+    assert.strictEqual(orb.rings.length, 3, `${scheme}: listening draws three rings`);
+    assert.strictEqual(orb.waves.length, 2, `${scheme}: speaking draws two waves`);
+    assert.strictEqual(orb.aurora.length, 5, `${scheme}: the aurora has five angular stops`);
+    ['rimLight', 'coreShade', 'castShadow', 'specular'].forEach((key) => {
+      assert.ok(orb[key] && orb[key].color, `${scheme}: orb.${key} needs a colour`);
+    });
+    // The specular is a fraction of the sphere, never an absolute box.
+    ['x', 'y', 'w', 'h'].forEach((key) => {
+      const v = orb.specular[key];
+      assert.ok(v > 0 && v < 1, `${scheme}: specular.${key} must be a 0..1 fraction, got ${v}`);
+    });
+  });
+}
+
 console.log('naviPalette.check.js — all assertions passed');

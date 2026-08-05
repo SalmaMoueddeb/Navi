@@ -255,9 +255,67 @@ const SURFACES = {
     // black — black shadow over a lavender ground reads as dirt.
     shadow: '#282095',
 
-    // The orb's four sphere stops, centre-out.
-    orb: ['#FFFFFF', '#CC94E7', '#702DED', '#1877F2'],
-    orbLocations: [0.0, 0.22, 0.55, 1.0],
+    /**
+     * THE ORB, in full. Transcribed from the `Navi Orb` component
+     * specification — every value below is quoted from it, and none of them is
+     * a judgement call. See components/ui/NaviOrb.js for how the six layers
+     * stack.
+     *
+     * The spec's own rule: "Gradients — never substitute these." Nothing here
+     * may be swapped for a near-enough colour, because the orb is the single
+     * most repeated element in the product and any drift shows up eight times
+     * on one screen.
+     */
+    orb: {
+      // Sphere + ambient glow, both:
+      //   radial-gradient(circle at 30% 28%,#fff 0%,#cc94e7 22%,#702ded 55%,#1877f2 100%)
+      // The 30%/28% light origin is fixed — it establishes the single light
+      // source shared with every glass panel in the app.
+      stops: ['#FFFFFF', '#CC94E7', '#702DED', '#1877F2'],
+      locations: [0.0, 0.22, 0.55, 1.0],
+      center: { x: 0.3, y: 0.28 },
+
+      // Listening: three 1px rings, hues 259 → 289 → 315, alpha .42/.34/.30.
+      rings: [
+        { color: '#1877F2', opacity: 0.42 },
+        { color: '#702DED', opacity: 0.34 },
+        { color: '#CC94E7', opacity: 0.3 },
+      ],
+
+      // Speaking: two radial blooms, 259 @ .20 and 315 @ .18. Softer than the
+      // rings on purpose — output is gentler than input.
+      waves: [
+        { color: '#1877F2', opacity: 0.2 },
+        { color: '#CC94E7', opacity: 0.18 },
+      ],
+
+      // Thinking: conic-gradient(from 180deg at 50% 50%, …). Stored as
+      // angle/colour pairs because RN has no conic gradient and the renderer
+      // has to interpolate between them itself.
+      aurora: [
+        { deg: 0, color: '#1877F2' },
+        { deg: 110, color: '#702DED' },
+        { deg: 200, color: '#CC94E7' },
+        { deg: 290, color: '#73B2E9' },
+        { deg: 360, color: '#1877F2' },
+      ],
+      auroraFrom: 180,
+
+      // The two opposed inset shadows that sculpt the sphere. `rimLight` is
+      // `inset -14px -20px 46px oklch(1 0 0/.55)` — offset up-left, so the
+      // light lands on the bottom-right inner edge. `coreShade` is
+      // `inset 16px 22px 50px oklch(.45 .22 262/.55)` — offset down-right, so
+      // the shading lands top-left. Never replace the pair with a flat shadow.
+      rimLight: { color: '#FFFFFF', opacity: 0.55 },
+      coreShade: { color: '#0042CC', opacity: 0.55 },
+
+      // 0 26px 70px -26px oklch(.48 .28 289/.55), grounding the sphere.
+      castShadow: { color: '#702DED', opacity: 0.55 },
+
+      // left 20% / top 14%, 32% × 21% — the wet-glass cue. Without it the orb
+      // reads as a flat gradient circle.
+      specular: { color: '#FFFFFF', opacity: 0.82, x: 0.2, y: 0.14, w: 0.32, h: 0.21 },
+    },
   },
 
   dark: {
@@ -299,8 +357,44 @@ const SURFACES = {
 
     shadow: '#000000',
 
-    orb: ['#FFFFFF', '#C4B5FD', '#8B6BA8', '#5B4494'],
-    orbLocations: [0.0, 0.22, 0.55, 1.0],
+    /**
+     * The same six-layer orb, desaturated. Structure, proportions, motion and
+     * the light origin are identical — only the hues move, because the light
+     * palette's chroma vibrates against a dark ground and the rim light at
+     * white/.55 blows out to a hard white edge.
+     */
+    orb: {
+      stops: ['#FFFFFF', '#C4B5FD', '#8B6BA8', '#5B4494'],
+      locations: [0.0, 0.22, 0.55, 1.0],
+      center: { x: 0.3, y: 0.28 },
+
+      rings: [
+        { color: '#93C5FD', opacity: 0.34 },
+        { color: '#C4B5FD', opacity: 0.28 },
+        { color: '#E9D5FF', opacity: 0.24 },
+      ],
+
+      waves: [
+        { color: '#93C5FD', opacity: 0.16 },
+        { color: '#E9D5FF', opacity: 0.14 },
+      ],
+
+      aurora: [
+        { deg: 0, color: '#2F5A96' },
+        { deg: 110, color: '#5B4494' },
+        { deg: 200, color: '#8B6BA8' },
+        { deg: 290, color: '#4A7FB5' },
+        { deg: 360, color: '#2F5A96' },
+      ],
+      auroraFrom: 180,
+
+      rimLight: { color: '#FFFFFF', opacity: 0.3 },
+      coreShade: { color: '#0F1830', opacity: 0.6 },
+
+      castShadow: { color: '#000000', opacity: 0.5 },
+
+      specular: { color: '#FFFFFF', opacity: 0.6, x: 0.2, y: 0.14, w: 0.32, h: 0.21 },
+    },
   },
 };
 
