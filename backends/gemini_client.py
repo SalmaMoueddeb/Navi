@@ -76,9 +76,16 @@ def gemini_configured() -> bool:
     return gemini_configured_for("agent8")
 
 
+def _gemini_key() -> str | None:
+    getter = getattr(config, "get_gemini_api_key", None)
+    if callable(getter):
+        return getter()
+    return config.GEMINI_API_KEY
+
+
 def gemini_configured_for(agent: str) -> bool:
     """True when key + flag allow Gemini and we are not in a 429 cooldown."""
-    if not config.GEMINI_API_KEY:
+    if not _gemini_key():
         return False
     if gemini_cooling_down():
         return False
@@ -93,12 +100,52 @@ def _use_gemini_flag() -> bool:
     return _flag_enabled(config.AGENT8_USE_GEMINI, default_on=True)
 
 
+_WARNED_MODELS: set[str] = set()
+
+
+def _normalise_model_id(raw: str) -> str:
+    """
+    A model id the API will accept, from whatever was put in the .env.
+
+    THE CONFIGURATION THAT COST A WEEK. The console and the docs display these
+    models as "Gemini 2.5 Flash"; the API wants `gemini-2.5-flash`. Pasting the
+    display name is the obvious mistake, and it fails as:
+
+        400 INVALID_ARGUMENT
+        * GenerateContentRequest.model: unexpected model name format
+
+    which is a PERMANENT error that looked transient. Agents 5, 6 and 8 all had
+    display names configured, so every Gemini call failed on every request and
+    the whole system quietly ran on its last fallback tier — visible only as
+    slowness (75s to a first action) and analysis timeouts.
+
+    Normalised rather than rejected, because refusing to start over a cosmetic
+    difference helps nobody — but the warning is printed once per bad value so
+    the .env still gets fixed.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return text
+    # Already an api id: lowercase, no spaces.
+    if " " not in text and text == text.lower():
+        return text
+
+    fixed = text.lower().replace(" ", "-")
+    if fixed not in _WARNED_MODELS:
+        _WARNED_MODELS.add(fixed)
+        print(
+            f"[gemini_client] model id {text!r} is a display name; using {fixed!r}. "
+            f"Set the api id in .env to silence this."
+        )
+    return fixed
+
+
 def gemini_model(agent: str = "agent8") -> str:
     override = None
     getter = _AGENT_MODEL_OVERRIDES.get(agent.lower())
     if getter:
         override = getter()
-    return (
+    return _normalise_model_id(
         override
         or config.AGENT8_MODEL_GEMINI
         or config.AGENT8_VISION_MODEL
@@ -190,7 +237,7 @@ def _run_generate(
     agent: str,
     json_mode: bool,
 ) -> str:
-    if not config.GEMINI_API_KEY:
+    if not _gemini_key():
         raise RuntimeError("GEMINI_API_KEY missing")
 
     try:
@@ -199,7 +246,7 @@ def _run_generate(
     except ImportError as exc:
         raise RuntimeError("google-genai SDK not installed") from exc
 
-    client = genai.Client(api_key=config.GEMINI_API_KEY)
+    client = genai.Client(api_key=_gemini_key())
     cfg_kwargs: dict[str, Any] = {
         "system_instruction": system,
         "temperature": temperature,
@@ -207,6 +254,28 @@ def _run_generate(
     }
     if json_mode:
         cfg_kwargs["response_mime_type"] = "application/json"
+
+    # GEMINI 2.5 THINKS BY DEFAULT, AND THE THINKING EATS max_output_tokens.
+    #
+    #   [browser_planner] gemini failed, falling back to mistral:
+    #     RuntimeError: gemini response not JSON
+    #
+    # on every single planner call. The response was not malformed — it was
+    # EMPTY: 2.5 models spend the output budget on internal reasoning first, and
+    # with a few hundred tokens allowed there was nothing left to emit. The 2.0
+    # models this code was written against have no thinking phase, so the
+    # problem appeared only when the model ids were corrected to 2.5.
+    #
+    # These calls want a small JSON object, not deliberation, so thinking is
+    # turned off rather than paid for. Guarded because `ThinkingConfig` does not
+    # exist in older SDKs and is rejected outright by 2.0 models.
+    if str(gemini_model(agent)).startswith("gemini-2.5"):
+        try:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        except (AttributeError, TypeError):
+            # Older SDK, or a model that does not accept it: fall back to simply
+            # allowing more room, so the answer still fits after the thinking.
+            cfg_kwargs["max_output_tokens"] = max(max_tokens, 2048)
 
     with _gemini_slot():
         try:

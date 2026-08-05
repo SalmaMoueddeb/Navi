@@ -395,26 +395,19 @@ export default function NaviIntakeScreen() {
         {messages.length === 0 && (
           <Animated.View style={[s.hero, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
             <NaviMascot size={160} mood={mood} style={{}} />
-            <Text style={s.heroTitle}>Discute avec Navi</Text>
-            <Text style={s.heroSub}>Pose-moi n'importe quelle question{'\n'}ou envoie-moi une photo !</Text>
-            <View style={s.chips}>
-              {[
-                { e: '💡', t: 'Explique-moi la relativité' },
-                { e: '✍️', t: 'Écris-moi un poème' },
-                { e: '💻', t: 'Aide-moi avec du code' },
-                { e: '🌍', t: 'Traduis en anglais' },
-                { e: '📸', t: 'Analyse une photo', action: 'photo' },
-                { e: '🧮', t: 'Résous un problème de maths' },
-              ].map((c, i) => (
-                <TouchableOpacity key={i} style={s.chip} onPress={() => {
-                  if (c.action === 'photo') { pickImage(); }
-                  else { setInputText(c.t); }
-                }} activeOpacity={0.7}>
-                  <Text style={s.chipE}>{c.e}</Text>
-                  <Text style={s.chipT}>{c.t}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
+            <Text style={s.heroTitle}>Que voulez-vous faire ?</Text>
+            <Text style={s.heroSub}>
+              {"Dites-moi un site à ouvrir ou ce que vous cherchez,\net je m'en occupe."}
+            </Text>
+            {/* THE EXAMPLES ARE GONE, and were worse than clutter.
+                They advertised a general-purpose chatbot — « Écris-moi un
+                poème », « Aide-moi avec du code », « Explique-moi la
+                relativité » — none of which is what this app does. A first-time
+                user tapped one, got a chat reply, and learned that Navi answers
+                questions; the browsing agent, which is the entire product, was
+                never mentioned on the one screen that introduces it.
+                The prompt above says what Navi is for, in the user's own terms,
+                without pretending to be a menu. */}
           </Animated.View>
         )}
 
@@ -534,17 +527,6 @@ function makeStyles(t) {
       fontSize: font(15), color: c.textSecondary, textAlign: 'center',
       lineHeight: font(22), marginTop: 6,
     },
-    chips: {
-      flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 28,
-      justifyContent: 'center', paddingHorizontal: 8,
-    },
-    chip: {
-      flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: c.surface,
-      paddingHorizontal: 12, minHeight: tap, borderRadius: 20,
-      borderWidth: 1, borderColor: c.cardBorder,
-    },
-    chipE: { fontSize: font(15) },
-    chipT: { fontSize: font(12), color: c.textSecondary, fontWeight: '500' },
     msgRow: { flexDirection: 'row', marginBottom: 12, alignItems: 'flex-end' },
     naviRow: { justifyContent: 'flex-start' },
     userRow: { justifyContent: 'flex-end' },

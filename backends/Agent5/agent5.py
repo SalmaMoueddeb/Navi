@@ -45,7 +45,12 @@ import re
 from dotenv import load_dotenv
 load_dotenv()  # reads a .env file in the project root, if present -- no terminal command needed
 
-from schemas import Agent5Output, VALID_INTENT, VALID_STATUS
+from schemas import (
+    Agent5Output,
+    VALID_INTENT,
+    VALID_STATUS,
+    VALID_SUB_GOAL_ACTIONS,
+)
 from capability_registry import (
     check_feasibility,
     looks_like_domain,
@@ -503,6 +508,150 @@ def _ensure_task_description(result: dict) -> dict:
     return result
 
 
+# ---------------------------------------------------------------------------
+# Multi-step requests
+# ---------------------------------------------------------------------------
+#
+# THE RUN THIS BLOCK EXISTS FOR. « Ouvre Wikipedia et cherche "Rome wars", puis
+# ouvre le premier lien » was classified `search_general` with
+# `query = "Rome wars"`. The third step vanished, so the browser agent's whole
+# instruction was "search for Rome wars" — and on the results page the only
+# thing it could think of was to search again. It did that until it ran out of
+# steps, and told the user it had hit its limit.
+#
+# The prompt now asks for `sub_goals`. This is the second line of defence, for
+# when it does not deliver: same two-layer philosophy as
+# `_clamp_transactional_to_search`, because a classification is a model output
+# and will be wrong again.
+
+# Verb -> the kind of step it starts. Ordered: the first match on a segment
+# wins, so the more specific patterns come first ("ouvre le premier" is an
+# open_result, plain "ouvre" is a navigate).
+_SUB_GOAL_VERBS = [
+    (
+        r"ouvre?\s+(?:le|la|les)\s+(?:premier|premiere|première|1er|deuxieme|deuxième)"
+        r"|clique|clic\s|selectionne|sélectionne|choisis|ouvre\s+ce\s+lien",
+        "open_result",
+    ),
+    (r"\btri(?:e|er)?\b|classe(?:r|s)?\s+par|moins\s+cher|prix\s+croissant", "sort"),
+    (r"\bfiltre(?:r|s)?\b|affine|restreins|limite\s+a|limite\s+à", "filter"),
+    (r"cherche|chercher|recherche|rechercher|trouve|trouver|search|look\s+for|find", "search"),
+    (r"remplis|remplir|saisis|saisir|entre|tape|fill", "fill"),
+    (r"lis|lire|resume|résume|explique|read|summar", "read"),
+    (r"ouvre|ouvrir|ouvrez|va\s+sur|vas\s+sur|aller\s+sur|allez\s+sur|go\s+to|open", "navigate"),
+]
+
+# Connectives that genuinely separate two instructions.
+#
+# WHY « et » IS NOT IN THE FIRST GROUP. « un hôtel et un vol » is one request
+# with two nouns; « ouvre Wikipedia ET CHERCHE Rome wars » is two. The
+# difference is whether an action verb follows, so `et` only splits when it does
+# — which is exactly what a plain split on `puis|ensuite|then` misses, and why
+# the trigger utterance came out as two segments instead of three.
+_SEQUENCE_MARKERS = r"(?:,\s*)?(?:puis|ensuite|et\s+apres|et\s+après|apres\s+ca|après\s+ça|then|and\s+then|et\s+enfin|enfin)\s+"
+_AND_THEN_VERB = r"\s+et\s+(?=(?:%s))" % "|".join(pattern for pattern, _ in _SUB_GOAL_VERBS)
+
+MIN_SEGMENT_CHARS = 3
+
+# Split marker. A visible token rather than a control character: this string is
+# only ever internal to `_split_request_segments`, and a stray NUL in a source
+# file is a debugging session nobody needs.
+_CUT = "|@NAVI_STEP@|"
+
+
+def _sub_goal_action(segment: str) -> Optional[str]:
+    """Which kind of step this segment is, by its leading verb."""
+    normalized = _normalize(segment)
+    for pattern, action in _SUB_GOAL_VERBS:
+        if re.search(pattern, normalized):
+            return action
+    return None
+
+
+def _split_request_segments(text: str) -> list[str]:
+    """The instruction cut at every point where a new action begins."""
+    working = re.sub(_SEQUENCE_MARKERS, _CUT, text, flags=re.IGNORECASE)
+    working = re.sub(_AND_THEN_VERB, _CUT, working, flags=re.IGNORECASE)
+    return [
+        segment.strip(" ,.;:!?")
+        for segment in working.split(_CUT)
+        if len(segment.strip(" ,.;:!?")) >= MIN_SEGMENT_CHARS
+    ]
+
+
+def _derive_sub_goals(user_text: str) -> list[dict]:
+    """
+    Steps read straight off the sentence, for when the model named none.
+
+    Returns [] rather than a one-entry list when the request is single-step:
+    the whole point of the field is to say "this is more than one thing", and a
+    lone entry would only add noise for every ordinary request.
+    """
+    segments = _split_request_segments(str(user_text or ""))
+    if len(segments) < 2:
+        return []
+
+    goals: list[dict] = []
+    for segment in segments:
+        action = _sub_goal_action(segment)
+        if not action:
+            # A fragment with no verb is a continuation of the step before it
+            # (« ouvre Wikipedia, la version anglaise »), not a step of its own.
+            continue
+        goals.append({"order": len(goals) + 1, "action": action, "what": segment, "done": False})
+
+    return goals if len(goals) >= 2 else []
+
+
+def _ensure_goal_fields(result: dict, user_text: str) -> dict:
+    """
+    Carry the user's own words, and the steps in them, onto the classification.
+
+    `user_goal` is filled unconditionally — the planner needs the sentence even
+    for a single-step request, because "search_general + query" does not say
+    what done looks like. `sub_goals` is only ever ADDED, never replaced: a
+    model that named its own steps understands the request better than a regex
+    over it does.
+
+    THE CONFIRMATION TRAP. When a proposal is accepted, `handle` is called with
+    the ANSWER — « oui » — not with the request that produced the proposal. So
+    this used to record `user_goal: "oui"` and derive no steps at all from it,
+    which is why a confirmed « ouvre boulanger et cherche un aspirateur » still
+    reached the planner as `sub_goals: 0`. The original sentence is stashed on
+    the candidate when it is proposed, and preferred here.
+    """
+    if not isinstance(result, dict):
+        return result
+
+    # `_user_text` survives the pending-confirmation round trip; `user_text` is
+    # whatever the user just said, which on that turn is only "oui".
+    original = str(result.pop("_user_text", "") or "").strip()
+    text = original or str(user_text or "").strip()
+    if text and not result.get("user_goal"):
+        result["user_goal"] = text[:500]
+
+    if not result.get("sub_goals"):
+        derived = _derive_sub_goals(text)
+        if derived:
+            result["sub_goals"] = derived
+
+    return result
+
+
+def _remember_user_text(candidate: dict, user_text: str) -> dict:
+    """
+    Stash the request on a candidate before it is parked for confirmation.
+
+    Under `_`, like `_alternates`, so `_finalize_pending` strips it the same way
+    and it never reaches the schema.
+    """
+    if isinstance(candidate, dict):
+        text = str(user_text or "").strip()
+        if text:
+            candidate["_user_text"] = text[:500]
+    return candidate
+
+
 # Mots qui introduisent un terme de recherche. On retient l'amorce qui se termine
 # le plus loin, pour que « je veux chercher X » parte après « chercher ».
 _QUERY_LEAD_INS = [
@@ -874,6 +1023,41 @@ anglais, tu peux le comprendre, mais tu lui réponds en français.
 Tutoie l'utilisateur ou vouvoie-le de façon cohérente avec la façon dont il
 t'écrit ; dans le doute, vouvoie.
 
+## L'OBJECTIF ET SES ÉTAPES — la partie qu'on oubliait
+
+`task_description` et `parameters` décrivent UNE action. Beaucoup de demandes en
+contiennent plusieurs, et l'agent qui navigue ne voit QUE ce que tu lui
+transmets : ce que tu ne notes pas ici n'existe pas pour lui.
+
+**Remplis toujours `user_goal`** avec la phrase de l'utilisateur, mot pour mot.
+Pas de reformulation, pas de traduction, pas de résumé. Même pour une demande
+d'une seule étape : « search_general + query=X » ne dit pas à quoi ressemble
+une réussite, et l'agent doit pouvoir s'arrêter au bon moment.
+
+**Remplis `success_criteria`** avec ce qui doit être vrai à l'écran quand c'est
+fini. Une phrase, concrète, vérifiable en regardant la page.
+
+**Remplis `sub_goals` dès qu'il y a plus d'une étape.** Une phrase qui contient
+« puis », « ensuite », « et après », « et enfin », ou « et » suivi d'un second
+verbe d'action, décrit PLUSIEURS étapes. Ne les fusionne jamais.
+
+  « Ouvre Wikipedia et cherche « Rome wars », puis ouvre le premier lien »
+    → 1. navigate    « Ouvre Wikipedia »
+      2. search      « cherche Rome wars »
+      3. open_result « ouvre le premier lien »
+
+  « Va sur boulanger.com et cherche un aspirateur, puis trie par prix »
+    → 1. navigate  2. search  3. sort
+
+Attention à ne PAS découper ce qui n'est qu'une seule étape :
+
+  « Réserve-moi un hôtel et un vol »   → une seule étape (deux objets, un acte)
+  « Cherche un hôtel à Tunis »          → une seule étape, `sub_goals` vide
+
+Laisse `sub_goals` vide quand la demande ne comporte qu'une étape : la liste
+sert à dire « il y a plusieurs choses à faire », et une entrée unique n'apporte
+rien.
+
 ## Classification
 
 Choisis un intent_type — toujours la chaîne exacte, n'en invente jamais une
@@ -1147,6 +1331,59 @@ RESULT_PARAMETERS_SCHEMA = {
         "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
         "message_for_user": {"type": ["string", "null"]},
         "proposed_options": {"type": "array", "items": {"type": "string"}},
+        # CE QUE L'UTILISATEUR A DEMANDÉ, ET COMMENT SAVOIR QUE C'EST FINI.
+        #
+        # `task_description` + `parameters` décrivent UNE action. « Ouvre
+        # Wikipedia et cherche "Rome wars", puis ouvre le premier lien » est
+        # arrivé au planificateur sous la forme « search_general, query =
+        # Rome wars » : la troisième étape avait disparu. Sur la page de
+        # résultats, la seule chose que le planificateur savait encore faire
+        # était de relancer la recherche — ce qu'il a fait jusqu'à épuiser son
+        # budget.
+        "user_goal": {
+            "type": ["string", "null"],
+            "description": (
+                "La demande de l'utilisateur, MOT POUR MOT, sans reformulation "
+                "ni traduction. Le planificateur en a besoin même pour une "
+                "demande simple : « search_general + query » ne dit pas à quoi "
+                "ressemble une réussite."
+            ),
+        },
+        "success_criteria": {
+            "type": ["string", "null"],
+            "description": (
+                "En une phrase, ce qui doit être vrai à l'écran pour que la "
+                "demande soit satisfaite. Ex. « un article Wikipédia sur les "
+                "guerres de Rome est ouvert ». Sert à s'arrêter au bon moment."
+            ),
+        },
+        "sub_goals": {
+            "type": "array",
+            "description": (
+                "UNE ENTRÉE PAR ÉTAPE DEMANDÉE, dans l'ordre. Une phrase qui "
+                "contient « puis », « ensuite », « et après », « then », ou "
+                "« et » suivi d'un second verbe d'action, décrit PLUSIEURS "
+                "étapes : ne les fusionne jamais en une seule. "
+                "« Ouvre Wikipedia et cherche X, puis ouvre le premier lien » "
+                "= 3 entrées : navigate, search, open_result. "
+                "Laisse vide si la demande ne comporte qu'une seule étape."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "order": {"type": "integer", "minimum": 1},
+                    "action": {
+                        "type": "string",
+                        "enum": sorted(VALID_SUB_GOAL_ACTIONS),
+                    },
+                    "what": {
+                        "type": "string",
+                        "description": "L'étape en quelques mots, dans les termes de l'utilisateur.",
+                    },
+                },
+                "required": ["order", "action", "what"],
+            },
+        },
     },
     "required": ["status", "intent_type", "confidence"],
 }
@@ -1284,6 +1521,11 @@ class Agent5:
         # left a gap — an extraction the model got right is better than a
         # regex's, and overwriting it would lose that.
         result = _merge_stay_parameters(result, user_text)
+        # LAST OF THE NORMALISERS, and after `_ensure_query` on purpose: the
+        # deterministic split reads the raw sentence, so it must not run before
+        # the extractors that may still rewrite `parameters` from it. Only ever
+        # adds — a model that named its own steps keeps them.
+        result = _ensure_goal_fields(result, user_text)
         result = self._ensure_site_and_confirmation(result, user_text)
 
         # validate through the schema either way, so a bad LLM response fails
@@ -1387,6 +1629,9 @@ class Agent5:
     def _finalize_pending(self) -> dict:
         finalized = dict(self.pending_confirmation)
         finalized.pop("_alternates", None)
+        # `_user_text` is deliberately NOT popped here: `_ensure_goal_fields`
+        # consumes it a few lines later in `handle`, and it is the only record
+        # of what the user actually asked for — this turn's text is "oui".
         finalized["status"] = "feasible"
         finalized["message_for_user"] = None
         finalized["proposed_options"] = []
@@ -1507,6 +1752,10 @@ class Agent5:
 
         candidate = dict(result)
         candidate["_alternates"] = alternates
+        # Keep the sentence that produced this proposal. The next turn is "oui",
+        # and without this the confirmed task reaches the planner with no goal
+        # and no steps — see `_ensure_goal_fields`.
+        _remember_user_text(candidate, user_text)
         return self._propose_for_confirmation(candidate)
 
     def _handle_with_llm_resilient(self, user_text: str, profile: dict, output_modality: str,
@@ -1574,7 +1823,13 @@ class Agent5:
             try:
                 import gemini_client
 
-                if gemini_client.gemini_configured_for("agent5"):
+                # While Gemini is in a 429 cooldown, skip it entirely so we
+                # do not burn another failed call before Groq.
+                if gemini_client.gemini_cooling_down():
+                    print(
+                        "[agent5] gemini skipped (cooling down after rate limit)"
+                    )
+                elif gemini_client.gemini_configured_for("agent5"):
                     parsed = self._handle_with_gemini(
                         user_text, profile, output_modality, page_context
                     )
@@ -1582,14 +1837,39 @@ class Agent5:
                     print("[agent5] provider", {"provider": "gemini"})
             except Exception as gemini_exc:  # noqa: BLE001
                 logger.warning(
-                    "Agent 5 Gemini failed, falling back to Mistral: %s",
+                    "Agent 5 Gemini failed, trying Groq then Mistral: %s",
                     gemini_exc,
+                )
+                parsed = None
+
+        if parsed is None and not force_mistral:
+            try:
+                import groq_client
+
+                if groq_client.groq_configured_for("agent5"):
+                    parsed = self._handle_with_groq(
+                        user_text, profile, output_modality, page_context
+                    )
+                    provider_used = "groq"
+                    print("[agent5] provider", {"provider": "groq"})
+                else:
+                    print("[agent5] groq skipped (not configured)")
+            except Exception as groq_exc:  # noqa: BLE001
+                logger.warning(
+                    "Agent 5 Groq failed, falling back to Mistral: %s",
+                    groq_exc,
+                )
+                print(
+                    f"[agent5] groq failed: "
+                    f"{type(groq_exc).__name__}: {groq_exc}"
                 )
                 parsed = None
 
         if parsed is None:
             if not self.mistral_api_key:
-                raise RuntimeError("Gemini failed and Mistral unavailable")
+                raise RuntimeError(
+                    "Gemini/Groq failed and Mistral unavailable"
+                )
             parsed = self._handle_with_mistral(
                 user_text, profile, output_modality, page_context
             )
@@ -1601,11 +1881,13 @@ class Agent5:
             result["_provider"] = provider_used
         return result
 
-    def _handle_with_gemini(self, user_text: str, profile: dict, output_modality: str,
-                            page_context: Optional[dict] = None) -> dict:
-        """Gemini JSON completion with the same system prompt as Mistral/Anthropic."""
-        import gemini_client
-
+    def _context_user_prompt(
+        self,
+        user_text: str,
+        profile: dict,
+        output_modality: str,
+        page_context: Optional[dict] = None,
+    ) -> str:
         context_messages = self._build_context_messages(
             user_text, profile, output_modality, page_context
         )
@@ -1614,10 +1896,32 @@ class Agent5:
             role = msg.get("role") or "user"
             content = msg.get("content") or ""
             user_parts.append(f"[{role}]\n{content}")
-        user_prompt = "\n\n".join(user_parts)
+        return "\n\n".join(user_parts)
+
+    def _handle_with_gemini(self, user_text: str, profile: dict, output_modality: str,
+                            page_context: Optional[dict] = None) -> dict:
+        """Gemini JSON completion with the same system prompt as Mistral/Anthropic."""
+        import gemini_client
+
         return gemini_client.complete_json(
             SYSTEM_PROMPT,
-            user_prompt,
+            self._context_user_prompt(
+                user_text, profile, output_modality, page_context
+            ),
+            max_tokens=800,
+            agent="agent5",
+        )
+
+    def _handle_with_groq(self, user_text: str, profile: dict, output_modality: str,
+                          page_context: Optional[dict] = None) -> dict:
+        """Groq JSON completion (Llama 3.3 70B) — same prompt as Gemini."""
+        import groq_client
+
+        return groq_client.complete_json(
+            SYSTEM_PROMPT,
+            self._context_user_prompt(
+                user_text, profile, output_modality, page_context
+            ),
             max_tokens=800,
             agent="agent5",
         )

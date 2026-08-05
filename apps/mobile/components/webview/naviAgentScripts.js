@@ -381,16 +381,41 @@ const NAVI_AGENT_BODY = `
     // the top window's — using the wrong prototype throws Illegal invocation.
     var view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
     var isTextarea = el instanceof view.HTMLTextAreaElement;
+    var isInput = el instanceof view.HTMLInputElement;
+
+    // THE SETTER IS BRANDED, so it may only be called on the exact kind of
+    // element it came from. This used to fall back to the HTMLInputElement
+    // prototype for ANYTHING that was not a textarea, and then call it — so the
+    // moment the planner aimed a type action at an element that was not a field
+    // at all, the page threw:
+    //
+    //   act {"type":"type","ref":"15","ok":false,"error":"Illegal invocation"}
+    //
+    // On boulanger.com ref 15 was an anchor ("lien vers une page produit", by
+    // the planner's own account). A mis-aimed action should fail as "this is
+    // not something you can type into", not as an opaque DOM error the recovery
+    // logic has no strategy for.
+    //
+    // NOTE — no backticks anywhere in this file: it is one big template
+    // literal, and a backtick in a comment ends the script.
     var proto = isTextarea
       ? view.HTMLTextAreaElement.prototype
-      : view.HTMLInputElement.prototype;
-    var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+      : isInput
+        ? view.HTMLInputElement.prototype
+        : null;
+    var setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+
     if (el.isContentEditable) {
       el.textContent = text;
     } else if (setter && setter.set) {
       setter.set.call(el, text);
-    } else {
+    } else if (isInput || isTextarea || typeof el.value === 'string') {
       el.value = text;
+    } else {
+      // Not a field, and not editable. Say so plainly: the agent turns this
+      // into a failed step the planner can re-plan around, and
+      // evaluateActionResult bills it to recovery rather than to the goal.
+      throw new Error('not_editable');
     }
     var Ev = view.Event || Event;
     el.dispatchEvent(new Ev('input', { bubbles: true }));

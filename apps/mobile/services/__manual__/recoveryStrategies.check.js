@@ -148,4 +148,34 @@ check('garbage input never throws and never invents a strategy', () => {
   }
 });
 
+// --- the cpxwwp run: two failures that had no strategy at all ---------------
+
+check('a covered element asks for a picture, not another blind retry', () => {
+  // boulanger.com, three times against the sort control:
+  //   act      {"type":"click","ref":"33","ok":false,"error":"covered"}
+  //   recovery {"reason":"covered","strategy":null}
+  // null means 'go round again', so the planner re-proposed the same covered
+  // element and got the same refusal. Whatever is on top of it is visible and
+  // is not in the element list.
+  const out = suggestRecovery(
+    { type: 'click', ref: '33' },
+    { ok: false, error: 'covered' },
+    { elements: [{ ref: '33' }] },
+    { history: [], attemptCount: 1 }
+  );
+  assert.strictEqual(out && out.strategy, 'use_vision');
+});
+
+check('typing into something that is not a field re-plans, never asks', () => {
+  // The planner aimed 'type' at a product link. The user already said what to
+  // search for; this is the planner's mistake to correct, not a question.
+  const out = suggestRecovery(
+    { type: 'type', ref: '15', text: 'aspirateur' },
+    { ok: false, error: 'not_editable' },
+    { elements: [{ ref: '15' }] },
+    { history: [], attemptCount: 1 }
+  );
+  assert.strictEqual(out && out.strategy, 'stale_ref');
+});
+
 console.log(`\n${checks} checks passed`);

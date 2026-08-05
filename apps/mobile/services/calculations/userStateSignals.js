@@ -86,14 +86,16 @@ function countType(events, type) {
  */
 function computeMotorSignals(events, activeMs) {
   const taps = ofType(events, 'tap');
+  const misTaps = countType(events, 'tapMiss');
   return {
-    misTapRate: ratePerMinute(countType(events, 'tapMiss'), activeMs),
+    misTapRate: ratePerMinute(misTaps, activeMs),
     rapidRetapRate: ratePerMinute(countType(events, 'rapidRetap'), activeMs),
     tapJitterP90Px: round(percentile(taps.map((t) => t.jitterPx), 0.9), 2),
     tapDurationP50Ms: round(percentile(taps.map((t) => t.durationMs), 0.5), 0),
     hitOffsetP90Norm: round(percentile(taps.map((t) => t.hitOffsetNorm), 0.9), 3),
     targetSizePxP10: round(percentile(taps.map((t) => t.targetSizePx), 0.1), 0),
     tapCount: taps.length,
+    misTapCount: misTaps,
   };
 }
 

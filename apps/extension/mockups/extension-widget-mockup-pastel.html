@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<title>Nova — Extension Widget (Pastel Glass)</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
+
+  :root{
+    --c1:#cfe8ff;
+    --c2:#8b9cf0;
+    --c3:#b98fe8;
+    --c4:#f3a6cf;
+    --bg:#d9c9ee;
+    --ink:#2b2540;
+    --ink-soft:#59517a;
+    --glass:rgba(255,255,255,0.55);
+    --glass-strong:rgba(255,255,255,0.78);
+    --glass-border:rgba(255,255,255,0.65);
+    --teal:#6fe3c9;
+    --font-display:'Space Grotesk', sans-serif;
+    --font-body:'Inter', sans-serif;
+    --font-mono:'JetBrains Mono', monospace;
+  }
+
+  *{box-sizing:border-box; margin:0; padding:0;}
+  html,body{height:100%;}
+  body{
+    font-family:var(--font-body);
+    background: radial-gradient(circle at 30% 20%, #e7dcf7, var(--bg) 70%);
+    color:var(--ink);
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    min-height:100vh;
+    padding:40px 20px;
+  }
+
+  .stage-wrap{
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    gap:22px;
+    width:100%;
+    max-width:1160px;
+  }
+  .stage-header{ text-align:center; max-width:640px; }
+  .stage-header .eyebrow{
+    font-family:var(--font-mono);
+    font-size:12px;
+    letter-spacing:.12em;
+    text-transform:uppercase;
+    color:var(--c3);
+    display:flex; align-items:center; justify-content:center; gap:8px;
+    margin-bottom:10px;
+  }
+  .stage-header .eyebrow::before, .stage-header .eyebrow::after{
+    content:""; width:20px; height:1px; background:var(--c3); opacity:.5;
+  }
+  .stage-header h1{
+    font-family:var(--font-display); font-weight:600; font-size:30px;
+    letter-spacing:-.01em; color:var(--ink); margin-bottom:8px;
+  }
+  .stage-header p{ font-size:14.5px; color:var(--ink-soft); line-height:1.55; }
+
+  /* ===== Fake browser chrome ===== */
+  .browser{
+    width:100%; max-width:1080px; border-radius:20px; overflow:hidden;
+    box-shadow:0 30px 80px -20px rgba(90,70,160,.35), 0 2px 8px rgba(90,70,160,.1);
+    background:#fff; border:1px solid rgba(255,255,255,.8);
+  }
+  .browser-bar{
+    height:46px; background:linear-gradient(180deg,#f7f2fc,#f1e9fa);
+    border-bottom:1px solid rgba(185,143,232,.18);
+    display:flex; align-items:center; gap:14px; padding:0 16px;
+  }
+  .dots{display:flex; gap:7px;}
+  .dot{width:11px; height:11px; border-radius:50%;}
+  .dot.r{background:#F3766A;} .dot.y{background:#F5C36B;} .dot.g{background:#67C08A;}
+  .addr{
+    flex:1; height:28px; background:#fff; border:1px solid rgba(185,143,232,.22);
+    border-radius:8px; display:flex; align-items:center; padding:0 12px;
+    font-family:var(--font-mono); font-size:12px; color:#9a90b8; gap:8px;
+  }
+  .addr svg{opacity:.5;}
+  .ext-icon{
+    width:26px; height:26px; border-radius:8px;
+    background:linear-gradient(135deg,var(--c2),var(--c3));
+    display:flex; align-items:center; justify-content:center;
+    box-shadow:0 3px 8px rgba(139,156,240,.45);
+  }
+
+  /* ===== Fake page content ===== */
+  .page{
+    position:relative; height:600px;
+    background: radial-gradient(circle at 15% 0%, #f7f1fc 0%, transparent 60%), #fdfbff;
+    overflow:hidden;
+  }
+  .page-inner{ max-width:640px; margin:0 auto; padding:48px 40px; }
+  .kicker{
+    font-family:var(--font-mono); font-size:11px; letter-spacing:.1em; text-transform:uppercase;
+    color:var(--c3); margin-bottom:12px;
+  }
+  .page h2{
+    font-family:var(--font-display); font-size:26px; font-weight:600; color:var(--ink);
+    margin-bottom:14px; letter-spacing:-.01em;
+  }
+  .page p{ font-size:14px; line-height:1.75; color:#867d9e; margin-bottom:14px; max-width:520px; }
+  .skel{ height:11px; border-radius:6px; background:#f0e8f9; margin-bottom:10px; }
+  .skel.w1{width:96%;} .skel.w2{width:88%;} .skel.w3{width:70%;}
+  .chips{display:flex; gap:8px; margin-top:22px; flex-wrap:wrap;}
+  .chip{
+    font-family:var(--font-mono); font-size:11px; padding:6px 12px; border-radius:999px;
+    background:#f6effc; color:#9481b8; border:1px solid rgba(185,143,232,.25);
+  }
+
+  /* ===================================================== */
+  /* WIDGET — pastel / glass restyle                        */
+  /* ===================================================== */
+  .widget-anchor{
+    position:absolute; right:26px; bottom:26px;
+    display:flex; flex-direction:column; align-items:flex-end;
+    z-index:20; font-family:var(--font-body);
+  }
+
+  /* --- Bubble (collapsed) --- */
+  .bubble{
+    width:60px; height:60px; border-radius:50%;
+    background:
+      radial-gradient(circle at 32% 28%, rgba(255,255,255,0.9), rgba(255,255,255,0) 40%),
+      linear-gradient(150deg, var(--c2), var(--c3) 55%, var(--c4));
+    display:flex; align-items:center; justify-content:center; cursor:pointer;
+    box-shadow:
+      inset -3px -4px 8px rgba(60,30,90,.18),
+      inset 2px 3px 6px rgba(255,255,255,.5),
+      0 12px 26px -6px rgba(139,156,240,.55);
+    position:relative;
+    transition:transform .25s cubic-bezier(.34,1.56,.64,1), box-shadow .25s ease;
+  }
+  .bubble:hover{ transform:translateY(-3px) scale(1.04); }
+  .bubble .ring{
+    position:absolute; inset:-6px; border-radius:50%;
+    border:1.5px solid rgba(185,143,232,.45);
+    animation:pulse-ring 2.6s ease-out infinite;
+  }
+  @keyframes pulse-ring{
+    0%{ transform:scale(.85); opacity:.7;}
+    70%{ transform:scale(1.25); opacity:0;}
+    100%{ opacity:0;}
+  }
+  .bubble .status-dot{
+    position:absolute; bottom:2px; right:2px; width:13px; height:13px; border-radius:50%;
+    background:var(--teal); border:2.5px solid #fdfbff;
+  }
+
+  /* --- Panel (expanded) --- */
+  .panel{
+    width:340px; max-height:0; opacity:0; transform-origin:bottom right;
+    background:var(--glass);
+    backdrop-filter:blur(18px) saturate(140%);
+    -webkit-backdrop-filter:blur(18px) saturate(140%);
+    border-radius:26px;
+    border:1px solid var(--glass-border);
+    box-shadow:0 24px 60px -12px rgba(90,70,160,.35);
+    overflow:hidden; pointer-events:none;
+    transition:max-height .38s cubic-bezier(.4,0,.2,1), opacity .28s ease,
+               transform .38s cubic-bezier(.4,0,.2,1), margin-bottom .38s cubic-bezier(.4,0,.2,1);
+    margin-bottom:0;
+  }
+  .widget-anchor.open .panel{
+    max-height:490px; opacity:1; transform:scale(1); pointer-events:auto; margin-bottom:14px;
+  }
+  .widget-anchor:not(.open) .panel{ transform:scale(.92) translateY(10px); }
+  .widget-anchor.open .bubble{ transform:scale(0); width:0; height:0; opacity:0; margin:0;}
+
+  .panel-head{
+    display:flex; align-items:center; gap:10px;
+    padding:14px 14px 12px 16px;
+    border-bottom:1px solid rgba(185,143,232,.2);
+    background:var(--glass-strong);
+  }
+  .avatar-orb{
+    width:32px; height:32px; border-radius:50%;
+    background:
+      radial-gradient(circle at 32% 28%, rgba(255,255,255,.95), rgba(255,255,255,0) 40%),
+      conic-gradient(from 180deg, var(--c2), var(--c4), var(--c3), var(--c2));
+    box-shadow:0 0 0 3px var(--glass-strong), inset -2px -2px 5px rgba(60,30,90,.15);
+    flex-shrink:0;
+  }
+  .panel-head .titles{flex:1; min-width:0;}
+  .panel-head .titles .name{
+    font-family:var(--font-display); font-size:14.5px; font-weight:600; color:var(--ink);
+  }
+  .panel-head .titles .sub{
+    font-family:var(--font-mono); font-size:10.5px; color:#4bb89e;
+    display:flex; align-items:center; gap:5px; margin-top:1px;
+  }
+  .panel-head .titles .sub .d{width:5px; height:5px; border-radius:50%; background:var(--teal);}
+  .head-btn{
+    width:28px; height:28px; border-radius:10px; display:flex; align-items:center; justify-content:center;
+    color:var(--ink-soft); background:transparent; border:none; cursor:pointer;
+    transition:background .18s ease, color .18s ease;
+  }
+  .head-btn:hover{ background:rgba(185,143,232,.18); color:var(--ink);}
+
+  /* Messages */
+  .thread{
+    padding:16px 14px; display:flex; flex-direction:column; gap:12px;
+    max-height:300px; overflow-y:auto;
+  }
+  .thread::-webkit-scrollbar{width:5px;}
+  .thread::-webkit-scrollbar-thumb{background:rgba(185,143,232,.35); border-radius:6px;}
+  .msg{
+    max-width:82%; font-size:13px; line-height:1.5; padding:10px 13px; border-radius:16px;
+    animation:rise .35s cubic-bezier(.2,.8,.2,1) both;
+  }
+  @keyframes rise{ from{opacity:0; transform:translateY(8px);} to{opacity:1; transform:none;} }
+  .msg.bot{
+    background:var(--glass-strong); color:var(--ink);
+    border:1px solid rgba(185,143,232,.18);
+    border-bottom-left-radius:5px; align-self:flex-start;
+  }
+  .msg.user{
+    background:linear-gradient(135deg,var(--c2),var(--c3));
+    color:#fff; border-bottom-right-radius:5px; align-self:flex-end;
+    box-shadow:0 6px 16px -4px rgba(139,156,240,.5);
+  }
+  .typing{
+    display:flex; gap:4px; align-self:flex-start;
+    background:var(--glass-strong); border:1px solid rgba(185,143,232,.18);
+    padding:11px 14px; border-radius:16px; border-bottom-left-radius:5px;
+  }
+  .typing span{
+    width:6px; height:6px; border-radius:50%; background:var(--c3);
+    animation:bounce 1.2s infinite ease-in-out;
+  }
+  .typing span:nth-child(2){animation-delay:.15s;}
+  .typing span:nth-child(3){animation-delay:.3s;}
+  @keyframes bounce{ 0%,60%,100%{transform:translateY(0); opacity:.5;} 30%{transform:translateY(-4px); opacity:1;} }
+
+  /* Suggestion chips */
+  .suggestions{ display:flex; gap:7px; flex-wrap:wrap; padding:0 14px 12px; }
+  .sugg{
+    font-family:var(--font-mono); font-size:10.5px; color:#6a5aa8;
+    background:rgba(185,143,232,.14); border:1px solid rgba(185,143,232,.35);
+    padding:6px 10px; border-radius:999px; cursor:pointer;
+    transition:background .18s ease, transform .18s ease;
+  }
+  .sugg:hover{ background:rgba(185,143,232,.26); transform:translateY(-1px);}
+
+  /* Composer */
+  .composer{
+    display:flex; align-items:center; gap:8px; padding:10px 12px;
+    border-top:1px solid rgba(185,143,232,.2);
+    background:var(--glass-strong);
+  }
+  .composer input{
+    flex:1; background:#fff; border:1px solid rgba(185,143,232,.3);
+    border-radius:13px; padding:10px 12px; font-size:13px; color:var(--ink);
+    font-family:var(--font-body); outline:none; transition:border-color .18s ease;
+  }
+  .composer input::placeholder{color:#b3a7cf;}
+  .composer input:focus{border-color:var(--c3);}
+  .icon-btn{
+    width:36px; height:36px; border-radius:12px; border:none;
+    display:flex; align-items:center; justify-content:center; cursor:pointer; flex-shrink:0;
+    transition:transform .18s cubic-bezier(.34,1.56,.64,1), background .18s ease, box-shadow .2s ease;
+  }
+  .icon-btn.mic{ background:#fff; border:1px solid rgba(185,143,232,.3); color:#8478a8; }
+  .icon-btn.mic:hover{ color:var(--c4); border-color:var(--c4); transform:scale(1.06);}
+  .icon-btn.send{
+    background:linear-gradient(135deg,var(--c2),var(--c3)); color:#fff;
+    box-shadow:0 6px 16px -4px rgba(139,156,240,.6);
+  }
+  .icon-btn.send:hover{ transform:scale(1.06) translateX(1px); }
+
+  /* --- Voice mode overlay --- */
+  .voice-mode{ display:none; flex-direction:column; align-items:center; padding:32px 20px 26px; position:relative; }
+  .widget-anchor.voice .voice-mode{display:flex;}
+  .widget-anchor.voice .thread,
+  .widget-anchor.voice .suggestions,
+  .widget-anchor.voice .composer{display:none;}
+
+  .orb-wrap{ position:relative; width:120px; height:120px; display:flex; align-items:center; justify-content:center; margin-bottom:20px; }
+  .orb-wave{ position:absolute; inset:0; border-radius:50%; border:1.5px solid rgba(243,166,207,.5); animation:orb-expand 2.2s ease-out infinite; }
+  .orb-wave.w2{animation-delay:.7s;}
+  .orb-wave.w3{animation-delay:1.4s;}
+  @keyframes orb-expand{ 0%{ transform:scale(.6); opacity:.8;} 100%{ transform:scale(1.5); opacity:0;} }
+  .orb-core{
+    width:76px; height:76px; border-radius:50%;
+    background:
+      radial-gradient(circle at 32% 28%, rgba(255,255,255,.95), rgba(255,255,255,0) 40%),
+      linear-gradient(150deg, var(--c2), var(--c3) 55%, var(--c4));
+    box-shadow:
+      inset -3px -4px 8px rgba(60,30,90,.18),
+      inset 2px 3px 6px rgba(255,255,255,.5),
+      0 0 40px -4px rgba(243,166,207,.6);
+    animation:orb-breathe 2.4s ease-in-out infinite;
+    position:relative; z-index:2;
+  }
+  @keyframes orb-breathe{ 0%,100%{ transform:scale(1);} 50%{ transform:scale(1.08);} }
+  .voice-status{ font-family:var(--font-mono); font-size:12px; color:#a4589a; letter-spacing:.04em; margin-bottom:4px; }
+  .voice-transcript{
+    font-size:13.5px; color:var(--ink-soft); text-align:center; max-width:250px;
+    line-height:1.5; margin-bottom:22px; min-height:38px;
+  }
+  .voice-bars{ display:flex; align-items:flex-end; gap:3px; height:22px; margin-bottom:20px; }
+  .voice-bars span{ width:3px; border-radius:2px; background:var(--c4); animation:bars 1s ease-in-out infinite; }
+  .voice-bars span:nth-child(1){height:8px; animation-delay:0s;}
+  .voice-bars span:nth-child(2){height:16px; animation-delay:.1s;}
+  .voice-bars span:nth-child(3){height:22px; animation-delay:.2s;}
+  .voice-bars span:nth-child(4){height:12px; animation-delay:.3s;}
+  .voice-bars span:nth-child(5){height:18px; animation-delay:.4s;}
+  .voice-bars span:nth-child(6){height:9px; animation-delay:.5s;}
+  @keyframes bars{ 0%,100%{transform:scaleY(.4);} 50%{transform:scaleY(1);} }
+
+  .voice-controls{ display:flex; gap:12px; }
+  .vbtn{
+    width:44px; height:44px; border-radius:50%; border:none; cursor:pointer;
+    display:flex; align-items:center; justify-content:center;
+    transition:transform .18s cubic-bezier(.34,1.56,.64,1);
+  }
+  .vbtn:hover{ transform:scale(1.08); }
+  .vbtn.keyboard{ background:#fff; border:1px solid rgba(185,143,232,.3); color:#8478a8; }
+  .vbtn.stop{ background:linear-gradient(135deg,var(--c3),var(--c4)); color:#fff; box-shadow:0 8px 18px -4px rgba(243,166,207,.55); }
+
+  /* Demo controls */
+  .demo-controls{ display:flex; gap:8px; margin-top:6px; font-family:var(--font-mono); font-size:11px; }
+  .demo-controls button{
+    padding:8px 16px; border-radius:999px; border:1px solid rgba(185,143,232,.35);
+    background:#fff; color:var(--ink-soft); cursor:pointer; transition:all .18s ease;
+    font-weight:700;
+  }
+  .demo-controls button:hover{ border-color:var(--c3); color:var(--c3); }
+  .demo-controls button.active{
+    background:linear-gradient(135deg,var(--c2),var(--c3)); border-color:transparent; color:#fff;
+    box-shadow:0 8px 18px -4px rgba(139,156,240,.5);
+  }
+
+  @media (max-width:720px){
+    .browser{max-width:100%;}
+    .page-inner{padding:34px 22px;}
+    .panel{width:88vw; max-width:340px;}
+  }
+</style>
+</head>
+<body>
+
+<div class="stage-wrap">
+  <div class="stage-header">
+    <div class="eyebrow">Nova — pastel glass</div>
+    <h1>Même widget, palette douce et lumineuse</h1>
+    <p>Repris du style "Follow the path" : dégradé lilas-bleu-rose, verre clair, bouton pilule, orbe avec reflet spéculaire. Clique les états pour explorer.</p>
+  </div>
+
+  <div class="browser">
+    <div class="browser-bar">
+      <div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+      <div class="addr">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a10 10 0 100 20 10 10 0 000-20zM2 12h20M12 2a15 15 0 010 20 15 15 0 010-20z"/></svg>
+        exemple.com/article/design-systems
+      </div>
+      <div class="ext-icon">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="3" fill="#fff"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3" stroke="#fff" stroke-width="2" stroke-linecap="round"/></svg>
+      </div>
+    </div>
+
+    <div class="page">
+      <div class="page-inner">
+        <div class="kicker">Design Systems — Chapitre 04</div>
+        <h2>Penser la cohérence à travers les composants</h2>
+        <p>Un système de design solide repose sur des décisions de contraste, de rythme typographique et de hiérarchie constantes à travers chaque écran.</p>
+        <div class="skel w1"></div>
+        <div class="skel w2"></div>
+        <div class="skel w3"></div>
+        <div class="chips">
+          <span class="chip">#accessibilité</span>
+          <span class="chip">#tokens</span>
+          <span class="chip">#composants</span>
+        </div>
+      </div>
+
+      <!-- ===== WIDGET ===== -->
+      <div class="widget-anchor" id="widgetAnchor">
+
+        <div class="panel" id="panel">
+          <div class="panel-head">
+            <div class="avatar-orb"></div>
+            <div class="titles">
+              <div class="name">Nova</div>
+              <div class="sub"><span class="d"></span> en ligne</div>
+            </div>
+            <button class="head-btn" id="collapseBtn" title="Réduire">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+          </div>
+
+          <div class="thread" id="thread">
+            <div class="msg bot">Salut ! J'ai analysé cette page. Tu veux un résumé du chapitre ou je réponds à une question précise ?</div>
+            <div class="msg user">Résume-moi les 3 points clés.</div>
+            <div class="typing" id="typingIndicator"><span></span><span></span><span></span></div>
+          </div>
+
+          <div class="suggestions">
+            <span class="sugg">✦ Résumer la page</span>
+            <span class="sugg">✦ Traduire</span>
+            <span class="sugg">✦ Points clés</span>
+          </div>
+
+          <!-- Voice overlay -->
+          <div class="voice-mode">
+            <div class="orb-wrap">
+              <div class="orb-wave"></div>
+              <div class="orb-wave w2"></div>
+              <div class="orb-wave w3"></div>
+              <div class="orb-core"></div>
+            </div>
+            <div class="voice-status">Écoute en cours…</div>
+            <div class="voice-transcript">« Explique-moi la différence entre tokens sémantiques et… »</div>
+            <div class="voice-bars">
+              <span></span><span></span><span></span><span></span><span></span><span></span>
+            </div>
+            <div class="voice-controls">
+              <button class="vbtn keyboard" id="toKeyboard" title="Repasser au clavier">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h12"/></svg>
+              </button>
+              <button class="vbtn stop" id="stopVoice" title="Arrêter">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="composer">
+            <input type="text" placeholder="Demande quelque chose à Nova…" />
+            <button class="icon-btn mic" id="micBtn" title="Interaction vocale">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path d="M19 10v2a7 7 0 01-14 0v-2M12 19v4M8 23h8"/></svg>
+            </button>
+            <button class="icon-btn send" title="Envoyer">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="bubble" id="bubble">
+          <div class="ring"></div>
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z"/>
+          </svg>
+          <div class="status-dot"></div>
+        </div>
+      </div>
+      <!-- ===== /WIDGET ===== -->
+
+    </div>
+  </div>
+
+  <div class="demo-controls">
+    <button id="btnCollapsed" class="active">● Replié</button>
+    <button id="btnOpen">● Ouvert — Chat</button>
+    <button id="btnVoice">● Ouvert — Vocal</button>
+  </div>
+</div>
+
+<script>
+  const anchor = document.getElementById('widgetAnchor');
+  const bubble = document.getElementById('bubble');
+  const collapseBtn = document.getElementById('collapseBtn');
+  const micBtn = document.getElementById('micBtn');
+  const toKeyboard = document.getElementById('toKeyboard');
+  const stopVoice = document.getElementById('stopVoice');
+  const btnCollapsed = document.getElementById('btnCollapsed');
+  const btnOpen = document.getElementById('btnOpen');
+  const btnVoice = document.getElementById('btnVoice');
+
+  function setState(state){
+    anchor.classList.remove('open','voice');
+    [btnCollapsed,btnOpen,btnVoice].forEach(b=>b.classList.remove('active'));
+    if(state==='collapsed'){ btnCollapsed.classList.add('active'); }
+    if(state==='open'){ anchor.classList.add('open'); btnOpen.classList.add('active'); }
+    if(state==='voice'){ anchor.classList.add('open','voice'); btnVoice.classList.add('active'); }
+  }
+
+  bubble.addEventListener('click', ()=> setState('open'));
+  collapseBtn.addEventListener('click', ()=> setState('collapsed'));
+  micBtn.addEventListener('click', ()=> setState('voice'));
+  toKeyboard.addEventListener('click', ()=> setState('open'));
+  stopVoice.addEventListener('click', ()=> setState('open'));
+
+  btnCollapsed.addEventListener('click', ()=> setState('collapsed'));
+  btnOpen.addEventListener('click', ()=> setState('open'));
+  btnVoice.addEventListener('click', ()=> setState('voice'));
+
+  setTimeout(()=>{
+    const typing = document.getElementById('typingIndicator');
+    const thread = document.getElementById('thread');
+    if(typing){
+      typing.outerHTML = '<div class="msg bot">Bien sûr — 1) hiérarchiser les tokens sémantiques avant les valeurs brutes, 2) documenter chaque composant avec ses états, 3) tester le contraste à chaque itération.</div>';
+      thread.scrollTop = thread.scrollHeight;
+    }
+  }, 1600);
+</script>
+
+</body>
+</html>

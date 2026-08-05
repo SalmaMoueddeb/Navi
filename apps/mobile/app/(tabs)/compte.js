@@ -6,7 +6,16 @@ import { NaviShadows, NaviShadowsDark } from '@/app/naviDesignSystem';
 import { NaviFonts, naviFontFamily } from '@/constants/naviFonts';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useEffect, useMemo, useState } from 'react';
+import { enqueueSync } from '@/services/naviSyncClient';
+import {
+  CAP_LABELS,
+  DEFAULT_VALUES,
+  PRESETS,
+  previewAdaptation,
+  syncPayloadFromValues,
+} from '@/services/capabilityLab';
+import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -170,10 +179,80 @@ function SectionLabel({ children, tokens }) {
 export default function CompteScreen() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
-  const { tokens, preferences, setPreference } = useNaviTheme();
+  const [labValues, setLabValues] = useState(() => ({ ...DEFAULT_VALUES }));
+  const [labPreview, setLabPreview] = useState(null);
+  const { tokens, preferences, setPreference, applyLocalAdaptation, proposal, respondToProposal } =
+    useNaviTheme();
   const { colors, minTouchTarget, font, scheme } = tokens;
   const cardShadow = scheme === 'dark' ? NaviShadowsDark.cardGlass : NaviShadows.cardGlass;
   const orbShadow = scheme === 'dark' ? NaviShadowsDark.etherealOrb : NaviShadows.etherealOrb;
+
+  const showLab = typeof __DEV__ !== 'undefined' && __DEV__;
+
+  const bumpLab = useCallback((name, delta) => {
+    setLabValues((prev) => {
+      const next = { ...prev };
+      if (name === 'reaction_time_ms') {
+        next[name] = Math.max(0, Math.min(3000, Math.round((prev[name] || 0) + delta)));
+      } else {
+        next[name] = Math.round(Math.max(0, Math.min(1, (prev[name] || 0) + delta)) * 100) / 100;
+      }
+      return next;
+    });
+  }, []);
+
+  const runLabPreview = useCallback(() => {
+    const preview = previewAdaptation(labValues);
+    setLabPreview(preview);
+    return preview;
+  }, [labValues]);
+
+  const applyLabLocal = useCallback(async () => {
+    const preview = previewAdaptation(labValues);
+    setLabPreview(preview);
+    if (!preview.proposed) {
+      Alert.alert('Lab', 'Aucune adaptation dérivée de ces valeurs.');
+      return;
+    }
+    await applyLocalAdaptation(preview.capabilities);
+    Alert.alert(
+      'Adaptation locale',
+      (preview.suggestions || []).map((s) => s.label).join('\n') || preview.proposed.reason
+    );
+  }, [labValues, applyLocalAdaptation]);
+
+  const syncLab = useCallback(() => {
+    const payload = syncPayloadFromValues(labValues, 'capability_lab');
+    enqueueSync({
+      path: '/api/v1/capabilities/sync',
+      method: 'POST',
+      body: payload,
+      dedupeKey: 'capability_lab:sync',
+    });
+    const preview = previewAdaptation(labValues);
+    setLabPreview(preview);
+    Alert.alert(
+      'Sync envoyée',
+      `${payload.capabilities.length} capacités en file. Suggestions : ${
+        (preview.suggestions || []).map((s) => s.label).join(', ') || 'aucune'
+      }`
+    );
+  }, [labValues]);
+
+  const measureTremor = useCallback(async () => {
+    try {
+      await getSharedNaviUserStateAgent().measureTremorNow();
+      const stats = getSharedNaviUserStateAgent().getStats?.();
+      Alert.alert(
+        'Tremblement',
+        stats?.lastTremorDebug
+          ? JSON.stringify(stats.lastTremorDebug)
+          : 'Mesure lancée — regarde les logs.'
+      );
+    } catch (e) {
+      Alert.alert('Tremblement', e?.message || String(e));
+    }
+  }, []);
 
   useEffect(() => {
     async function loadUserData() {
@@ -383,6 +462,143 @@ export default function CompteScreen() {
           </View>
         </View>
 
+        {!!proposal && (
+          <View style={s.section}>
+            <SectionLabel tokens={tokens}>Proposition d’adaptation</SectionLabel>
+            <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.cardBorder }, cardShadow]}>
+              <View style={s.row}>
+                <Text style={[s.rowHint, { color: colors.textPrimary, fontSize: font(13) }]}>
+                  {proposal.reason ||
+                    (proposal.suggestions || []).map((x) => x.label).join(' · ') ||
+                    'Adaptation proposée'}
+                </Text>
+                <View style={s.choices}>
+                  <Pressable
+                    onPress={() => respondToProposal('accepted')}
+                    style={[s.choice, { backgroundColor: colors.primary, minHeight: minTouchTarget, paddingHorizontal: 16 }]}
+                  >
+                    <Text style={{ color: '#fff', fontFamily: NaviFonts.semibold }}>Accepter</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => respondToProposal('refused')}
+                    style={[s.choice, { borderColor: colors.cardBorder, minHeight: minTouchTarget, paddingHorizontal: 16 }]}
+                  >
+                    <Text style={{ color: colors.textPrimary, fontFamily: NaviFonts.regular }}>Refuser</Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          </View>
+        )}
+
+        {showLab && (
+          <View style={s.section}>
+            <SectionLabel tokens={tokens}>Lab capacités (dev)</SectionLabel>
+            <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.cardBorder }, cardShadow]}>
+              <View style={[s.row, { borderBottomWidth: 1, borderBottomColor: colors.cardBorder }]}>
+                <Text style={[s.rowHint, { color: colors.textMuted, fontSize: font(12) }]}>
+                  Préréglages
+                </Text>
+                <View style={s.choices}>
+                  {Object.entries(PRESETS).map(([key, preset]) => (
+                    <Pressable
+                      key={key}
+                      onPress={() => {
+                        setLabValues({ ...preset.values });
+                        setLabPreview(null);
+                      }}
+                      style={[
+                        s.choice,
+                        {
+                          borderColor: colors.cardBorder,
+                          minHeight: 36,
+                          paddingVertical: 6,
+                        },
+                      ]}
+                    >
+                      <Text style={{ color: colors.textPrimary, fontSize: font(12) }}>
+                        {preset.label}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </View>
+              {Object.keys(CAP_LABELS).map((name, i, arr) => (
+                <View
+                  key={name}
+                  style={[
+                    s.row,
+                    i < arr.length - 1 && {
+                      borderBottomWidth: 1,
+                      borderBottomColor: colors.cardBorder,
+                    },
+                  ]}
+                >
+                  <Text style={[s.rowLabel, { color: colors.textPrimary, fontSize: font(13) }]}>
+                    {CAP_LABELS[name]}
+                  </Text>
+                  <View style={s.labStepper}>
+                    <Pressable
+                      onPress={() =>
+                        bumpLab(name, name === 'reaction_time_ms' ? -100 : -0.05)
+                      }
+                      style={[s.labBtn, { borderColor: colors.cardBorder }]}
+                    >
+                      <Text style={{ color: colors.textPrimary }}>−</Text>
+                    </Pressable>
+                    <Text style={[s.labValue, { color: colors.textPrimary, fontSize: font(13) }]}>
+                      {labValues[name]}
+                    </Text>
+                    <Pressable
+                      onPress={() =>
+                        bumpLab(name, name === 'reaction_time_ms' ? 100 : 0.05)
+                      }
+                      style={[s.labBtn, { borderColor: colors.cardBorder }]}
+                    >
+                      <Text style={{ color: colors.textPrimary }}>+</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ))}
+              <View style={[s.row, { gap: 8 }]}>
+                <Pressable
+                  onPress={runLabPreview}
+                  style={[s.choice, { backgroundColor: colors.primary, minHeight: minTouchTarget, flex: 1 }]}
+                >
+                  <Text style={{ color: '#fff', fontFamily: NaviFonts.semibold }}>Aperçu</Text>
+                </Pressable>
+                <Pressable
+                  onPress={applyLabLocal}
+                  style={[s.choice, { borderColor: colors.cardBorder, minHeight: minTouchTarget, flex: 1 }]}
+                >
+                  <Text style={{ color: colors.textPrimary }}>Appliquer local</Text>
+                </Pressable>
+              </View>
+              <View style={[s.row, { gap: 8, paddingTop: 0 }]}>
+                <Pressable
+                  onPress={syncLab}
+                  style={[s.choice, { borderColor: colors.cardBorder, minHeight: minTouchTarget, flex: 1 }]}
+                >
+                  <Text style={{ color: colors.textPrimary }}>Sync API</Text>
+                </Pressable>
+                <Pressable
+                  onPress={measureTremor}
+                  style={[s.choice, { borderColor: colors.cardBorder, minHeight: minTouchTarget, flex: 1 }]}
+                >
+                  <Text style={{ color: colors.textPrimary }}>Mesurer tremor</Text>
+                </Pressable>
+              </View>
+              {!!labPreview?.suggestions?.length && (
+                <View style={s.row}>
+                  <Text style={[s.rowHint, { color: colors.textMuted, fontSize: font(12) }]}>
+                    Suggestions : {labPreview.suggestions.map((x) => x.label).join(' · ')}
+                  </Text>
+                </View>
+              )}
+            </View>
+          </View>
+        )}
+
         <Pressable
           style={[s.logoutBtn, { minHeight: minTouchTarget, borderColor: colors.error }]}
           accessibilityRole="button"
@@ -478,4 +694,14 @@ const s = StyleSheet.create({
   logoutText: { fontFamily: NaviFonts.semibold },
   versionRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: 20 },
   version: { textAlign: 'center', fontFamily: NaviFonts.regular },
+  labStepper: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 6 },
+  labBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  labValue: { minWidth: 56, textAlign: 'center', fontFamily: NaviFonts.semibold },
 });

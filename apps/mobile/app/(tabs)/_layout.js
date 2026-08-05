@@ -1,36 +1,70 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Tabs } from 'expo-router';
+import { useCallback } from 'react';
 
-import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import NaviTabBar from '@/components/NaviTabBar';
+import naviVoice from '@/components/NaviVoice';
+import { submitUserTurn } from '@/services/NaviBrowserConversation';
 
 /**
- * The tab bar is on screen on every tab, so it is the one piece of chrome that
- * must never be left on the old palette — an unthemed bar under a dark app is
- * the most visible way for dark mode to look half-finished.
+ * The bottom bar from navi-redesign.html: four tabs with the microphone docked
+ * in the middle of them.
  *
- * Its height follows `minTouchTarget`: these are the four controls the user
- * hits most often, so they are the ones an adaptation for imprecise motor
- * control most needs to grow.
+ * WHY A CUSTOM BAR RATHER THAN `tabBarStyle`. The default bar can be themed and
+ * resized, but it cannot hold a control of its own — and the mic is the point
+ * of the redesign. It used to float over every screen, covering the composer
+ * and the send button beneath it; docking it means it has somewhere to be.
+ * `NaviTabBar` owns the layout, the safe-area inset and the voice state.
+ *
+ * The mic is HERE and not in `BrowserScreen` because the mockup shows the same
+ * bar on Home, Chat and Compte. A mic that exists only while browsing is a mic
+ * the user cannot find from anywhere else, and voice is the primary way this
+ * app is meant to be driven.
  */
 export default function TabLayout() {
-  const { tokens } = useNaviTheme();
-  const { colors, minTouchTarget, font } = tokens;
+  /**
+   * One entry point for a spoken turn, shared with the chat composer.
+   *
+   * `submitUserTurn` is what the composer calls, so a spoken « cherche un
+   * aspirateur » and a typed one reach the agent identically — the mic cannot
+   * drift into being a second, subtly different way of asking for the same
+   * thing.
+   */
+  const handleMicPress = useCallback(async () => {
+    // Pressing while it listens means stop; pressing while Navi talks means
+    // interrupt. Both are what the button appears to offer, so both must work.
+    if (naviVoice.isListening || naviVoice.inConversation) {
+      // End the whole conversation (not just the current utterance) so the
+      // indicator returns to « Micro en veille » instead of staying on J'écoute.
+      if (naviVoice.inConversation) {
+        await naviVoice.exitConversation({ resumeWake: true });
+      } else {
+        naviVoice.cancelDictation?.();
+      }
+      return;
+    }
+    if (naviVoice.isSpeaking) {
+      await naviVoice.stop();
+      return;
+    }
+
+    try {
+      await naviVoice.startDictation({
+        onFinal: async (text) => {
+          const spoken = String(text || '').trim();
+          if (spoken) await submitUserTurn(spoken, { interactionMode: 'voice' });
+        },
+      });
+    } catch {
+      // A refused microphone is reported by the voice service itself; failing
+      // silently here is better than a second, duplicate alert.
+    }
+  }, []);
 
   return (
     <Tabs
-      screenOptions={{
-        headerShown: false,
-        tabBarActiveTintColor: colors.primary,
-        tabBarInactiveTintColor: colors.textMuted,
-        tabBarStyle: {
-          backgroundColor: colors.surface,
-          borderTopColor: colors.cardBorder,
-          height: minTouchTarget + 30,
-          paddingTop: 6,
-          paddingBottom: 6,
-        },
-        tabBarLabelStyle: { fontSize: font(11), fontWeight: '600' },
-      }}
+      tabBar={(props) => <NaviTabBar {...props} onMicPress={handleMicPress} />}
+      screenOptions={{ headerShown: false }}
     >
       <Tabs.Screen
         name="index"

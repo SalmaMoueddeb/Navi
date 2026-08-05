@@ -119,6 +119,22 @@ export default function BrowserScreen() {
   const { colors } = tokens;
 
   const webViewRef = useRef(null);
+  // WHAT THE SCREENSHOT IS TAKEN OF, and why it is not `webViewRef`.
+  //
+  // `react-native-webview` exposes an IMPERATIVE HANDLE on its ref —
+  // `goForward`, `goBack`, `injectJavaScript`, … — not the native view behind
+  // it. `captureRef` unwraps the ref, finds that object, cannot resolve a
+  // native tag, and throws:
+  //
+  //   vision_capture_failed "Argument appears to not be a ReactComponent.
+  //     Keys: goForward,goBack,reload,stopLoading,postMessage,injectJavaScript"
+  //
+  // Which meant `use_vision` — the recovery chosen every time a click lands on
+  // an overlay — could never actually run. The agent kept deciding to look at
+  // the page and kept failing to, silently, for the whole session.
+  //
+  // A plain View around the WebView IS a native view, so this captures cleanly.
+  const webViewShotRef = useRef(null);
   const [currentUrl, setCurrentUrl] = useState(null);
   const [inputValue, setInputValue] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -130,6 +146,7 @@ export default function BrowserScreen() {
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [filteredSuggestions, setFilteredSuggestions] = useState(SEARCH_SUGGESTIONS);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+
   const [pageSummary, setPageSummary] = useState(null);
   const [agentState, setAgentState] = useState(null);
   // Resolver for the snapshot currently being awaited, or null. A ref rather
@@ -396,6 +413,7 @@ export default function BrowserScreen() {
 
   // ── Agent 8 session, started from a chat handoff ─
 
+
   const startAgentForTask = useCallback(async (agent5Output) => {
     if (!agent5Output) return;
     // One session at a time. A second handoff while one is running would mean
@@ -468,8 +486,9 @@ export default function BrowserScreen() {
       // render of a logged-out copy. Downscaled hard: the planner needs layout,
       // not a poster.
       captureScreenshot: async () => {
-        if (!webViewRef.current) return null;
-        return captureRef(webViewRef, {
+        // The wrapping View, never `webViewRef` — see `webViewShotRef`.
+        if (!webViewShotRef.current) return null;
+        return captureRef(webViewShotRef, {
           format: 'jpg',
           quality: 0.5,
           width: 720,
@@ -668,14 +687,11 @@ export default function BrowserScreen() {
 
   return (
     <View style={s.container}>
-      {/* Progress bar */}
-      {loadProgress > 0 && loadProgress < 1 && (
-        <View style={s.progressBar}>
-          <View style={[s.progressFill, { width: `${loadProgress * 100}%` }]} />
-        </View>
-      )}
-
-      {/* Mini address bar when browsing */}
+      {/* ONE TOP BAR. The loading progress used to be a separate absolutely
+          positioned strip above this — a whole chrome layer for three pixels of
+          information. It is now a hairline on this bar's bottom edge, so the
+          page starts where the bar ends and there is one less thing between the
+          user and the site they asked for. */}
       <View style={s.miniAddressBar}>
         <TouchableOpacity onPress={handleHome} style={s.homeBtn}>
           <Ionicons name="search-outline" size={20} color={colors.primary} />
@@ -693,6 +709,13 @@ export default function BrowserScreen() {
         {isLoading && (
           <ActivityIndicator size="small" color={colors.primary} />
         )}
+
+        {/* The former progress bar, as this bar's own bottom edge. */}
+        {loadProgress > 0 && loadProgress < 1 ? (
+          <View style={s.progressHairline}>
+            <View style={[s.progressFill, { width: `${loadProgress * 100}%` }]} />
+          </View>
+        ) : null}
       </View>
 
       {hasError && errorInfo ? (
@@ -704,7 +727,10 @@ export default function BrowserScreen() {
         />
       ) : null}
 
-      {/* WebView — kept mounted on HTTP errors so cookies / challenge UI survive */}
+      {/* WebView — kept mounted on HTTP errors so cookies / challenge UI survive.
+          Wrapped in a plain View because that is what `captureRef` can
+          photograph; the WebView's own ref is an imperative handle. */}
+      <View ref={webViewShotRef} collapsable={false} style={s.webview}>
       <WebView
         ref={webViewRef}
         source={{ uri: currentUrl }}
@@ -741,6 +767,7 @@ export default function BrowserScreen() {
         scalesPageToFit
         // Platform-default WebView UA — no NaviAssistant token (fingerprints as a bot).
       />
+      </View>
 
       {/* Bottom navigation bar */}
       <View style={s.navBar}>
@@ -768,6 +795,9 @@ export default function BrowserScreen() {
           />
         </TouchableOpacity>
 
+        {/* The mic is NOT here. It lives in the tab bar (`NaviTabBar`), where
+            the mockup puts it and where it is reachable from every screen —
+            a browsing-only mic is one the user cannot find from the chat. */}
         <TouchableOpacity onPress={handleHome} style={s.navBtn}>
           <Ionicons name="home-outline" size={22} color={colors.primary} />
         </TouchableOpacity>
@@ -978,19 +1008,23 @@ function makeStyles(t) {
     },
 
     // Progress bar
-    progressBar: {
-      height: 3,
-      width: '100%',
-      backgroundColor: c.surfaceAlt,
+    // The former `progressBar`, which was an absolutely positioned strip with a
+    // hand-tuned `top` per platform — a whole layer, and one that drifted
+    // whenever the bar above it changed height. It is the address bar's own
+    // bottom edge now, so it cannot be misaligned.
+    progressHairline: {
       position: 'absolute',
-      top: Platform.OS === 'ios' ? 95 : 75,
-      zIndex: 10,
+      left: 0,
+      right: 0,
+      bottom: 0,
+      height: 3,
+      backgroundColor: c.surfaceAlt,
     },
     progressFill: {
       height: '100%',
       backgroundColor: c.primary,
-      borderRadius: 2,
     },
+
 
     // Mini address bar (when browsing)
     miniAddressBar: {

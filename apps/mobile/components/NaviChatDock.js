@@ -26,6 +26,7 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
+  Dimensions,
   Keyboard,
   Platform,
   ScrollView,
@@ -113,6 +114,11 @@ export default function NaviChatDock({
   const [busy, setBusy] = useState(isSending);
   const [input, setInput] = useState('');
   const [keyboardHeight, setKeyboardHeight] = useState(0);
+  // The screen/window gap with NO keyboard up — status and navigation bars.
+  // Captured once at mount so the measurement above compares like with like.
+  const baseChromeRef = useRef(
+    Math.max(0, Dimensions.get('screen').height - Dimensions.get('window').height)
+  );
   const [listening, setListening] = useState(false);
   const [micNotice, setMicNotice] = useState(null);
   const scrollRef = useRef(null);
@@ -121,16 +127,35 @@ export default function NaviChatDock({
   const agentActive = agentIsActive(agentState);
   const live = agentIsLive(agentState);
 
-  // The sheet is absolutely positioned at bottom:0, which a KeyboardAvoidingView
-  // cannot lift — and BrowserScreen's browsing branch has no KAV to inherit, so
-  // adding one here would also mean adding one to a tree built without it.
-  // Tracking the keyboard and offsetting `bottom` keeps the fix inside the dock.
+  // THE KEYBOARD, MEASURED BY OVERLAP (not height − chrome guess).
+  //
+  // The sheet is absolutely positioned, so KeyboardAvoidingView cannot lift it.
+  // `endCoordinates.screenY` is where the keyboard meets the screen; anything
+  // of our window below that line is covered. That stays correct with
+  // edge-to-edge, adjustResize, and the in-between Android 15 behaviour —
+  // the old (screen − window − baseChrome) subtraction often under-counted and
+  // left the composer under the keyboard.
   useEffect(() => {
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
     const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const onShow = Keyboard.addListener(showEvent, (e) =>
-      setKeyboardHeight(e.endCoordinates?.height || 0)
-    );
+
+    const onShow = Keyboard.addListener(showEvent, (e) => {
+      const { height: windowH } = Dimensions.get('window');
+      const keyboardTop = e.endCoordinates?.screenY;
+      let overlap = 0;
+      if (typeof keyboardTop === 'number' && Number.isFinite(keyboardTop)) {
+        overlap = Math.max(0, Math.round(windowH - keyboardTop));
+      } else {
+        // Fallback when screenY is missing (rare): compensate only what resize
+        // did not already absorb.
+        const keyboard = e.endCoordinates?.height || 0;
+        const { height: screenH } = Dimensions.get('screen');
+        const alreadyHandled = Math.max(0, screenH - windowH - baseChromeRef.current);
+        overlap = Math.max(0, keyboard - alreadyHandled);
+      }
+      setKeyboardHeight(overlap);
+    });
+
     const onHide = Keyboard.addListener(hideEvent, () => setKeyboardHeight(0));
     return () => {
       onShow.remove();
@@ -363,9 +388,13 @@ export default function NaviChatDock({
     </View>
   );
 
+  // Above the tab bar when the keyboard is down; flush above the keyboard when up.
+  const floatingBottom =
+    keyboardHeight > 0 ? keyboardHeight : Platform.OS === 'ios' ? 88 : 68;
+
   const renderVoiceChrome = (floating) => (
     <View
-      style={floating ? [s.voiceBar, { bottom: keyboardHeight || (Platform.OS === 'ios' ? 88 : 68) }] : s.voiceChrome}
+      style={floating ? [s.voiceBar, { bottom: floatingBottom }] : s.voiceChrome}
     >
       {!floating ? <View style={s.dragHandle} accessibilityElementsHidden /> : null}
       <TouchableOpacity
@@ -547,7 +576,16 @@ export default function NaviChatDock({
   }
 
   return (
-    <View style={[s.sheet, { bottom: keyboardHeight }]}>
+    <View
+      style={[
+        s.sheet,
+        {
+          bottom: keyboardHeight,
+          // Keep the composer in the remaining viewport above the keyboard.
+          maxHeight: keyboardHeight > 0 ? '38%' : '45%',
+        },
+      ]}
+    >
       {renderVoiceChrome(false)}
 
       <ScrollView
@@ -555,6 +593,7 @@ export default function NaviChatDock({
         style={s.transcript}
         contentContainerStyle={s.transcriptContent}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
       >
         {messages.length === 0 ? (
           <Text style={s.empty}>
@@ -583,7 +622,12 @@ export default function NaviChatDock({
         )}
       </ScrollView>
 
-      <View style={s.composer}>
+      <View
+        style={[
+          s.composer,
+          keyboardHeight > 0 ? { paddingBottom: 8 } : null,
+        ]}
+      >
         <TextInput
           style={s.input}
           value={input}
@@ -593,6 +637,9 @@ export default function NaviChatDock({
           placeholderTextColor={colors.textMuted}
           returnKeyType="send"
           multiline
+          onFocus={() => {
+            setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 80);
+          }}
         />
         {showPaste ? (
           <TouchableOpacity

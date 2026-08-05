@@ -83,6 +83,38 @@ function suggestRecovery(action, result, snapshot, context = {}) {
     };
   }
 
+  // SOMETHING IS ON TOP OF IT. The in-page executor found the ref, aimed at it,
+  // and hit a different element — a sticky header, a cookie layer, a filter
+  // panel's own backdrop.
+  //
+  // THIS USED TO RETURN NULL, which the loop reads as "just go round again", so
+  // the planner re-proposed the same covered element and got the same refusal.
+  // On boulanger.com that happened three times against the sort control while
+  // the run had no idea anything was in the way.
+  //
+  // A picture is the right answer for the same reason it is for a silent click:
+  // what is covering the element is visible and is not in the element list.
+  //
+  // BOUNDED BY `attemptCount`, like `timeout` above: looking is a guess too,
+  // and after MAX_ATTEMPTS_BEFORE_ASKING identical failures the user redirects
+  // in one sentence. The ask below must keep outranking this.
+  if (result?.error === 'covered' && attemptCount < MAX_ATTEMPTS_BEFORE_ASKING) {
+    return {
+      strategy: 'use_vision',
+      reason: 'element_covered',
+    };
+  }
+
+  // The planner aimed `type` at something that is not a field — on
+  // boulanger.com, at a product link. Asking the user would be absurd: they
+  // said what to search for, and this is the planner's mistake to correct.
+  if (result?.error === 'not_editable') {
+    return {
+      strategy: 'stale_ref',
+      note: 'not a field — the next pass re-plans against a fresh element list',
+    };
+  }
+
   // Twice through the same action with nothing to show. Guessing a third time
   // is how a budget gets spent; the user can redirect in one sentence.
   if (attemptCount >= MAX_ATTEMPTS_BEFORE_ASKING && lastActionsMatch(history, action)) {

@@ -13,13 +13,53 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env")
+# Mobile process: only backends/.env.
+# Extension process (`backends-extension/main.py`): sets NAVI_SURFACE=extension
+# and loads backends-extension/.env with override *before* importing this module.
+load_dotenv(BASE_DIR / ".env", override=False)
+if os.getenv("NAVI_SURFACE", "mobile").lower() == "extension":
+    ext_env = BASE_DIR.parent / "backends-extension" / ".env"
+    if ext_env.is_file():
+        load_dotenv(ext_env, override=True)
 
 # --- LLM -----------------------------------------------------------------
 MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY")
 AGENT3_MODEL = os.getenv("AGENT3_MODEL", "mistral-small-latest")
-AGENT5_MODEL = os.getenv("MISTRAL_MODEL", "mistral-large-latest")
+# AGENT5_MODEL FIRST, MISTRAL_MODEL SECOND.
+#
+# This read only `MISTRAL_MODEL`, so setting `AGENT5_MODEL=` in .env — the name
+# every other agent uses, and the name this constant has — did nothing at all.
+# A per-agent override that is silently ignored is worse than none: it reads as
+# applied. `MISTRAL_MODEL` stays as the fallback so existing .env files that use
+# it keep working.
+AGENT5_MODEL = os.getenv("AGENT5_MODEL") or os.getenv(
+    "MISTRAL_MODEL", "mistral-large-latest"
+)
 CHAT_MODEL = os.getenv("CHAT_MODEL", "mistral-large-latest")
+
+# --- Groq Cloud (chat + Agents 5/6 quality path) --------------------------
+#
+# OpenAI-compatible API. When GROQ_API_KEY is set, chat streams via Groq
+# (Llama 3.3 70B) and Agents 5/6 use Groq between Gemini and Mistral.
+# Agent 8 stays on Gemini/Mistral (vision + planner).
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+# empty/auto = Groq when key present; "mistral" forces Mistral chat stream.
+CHAT_PROVIDER = os.getenv("CHAT_PROVIDER", "").strip().lower()
+AGENT5_USE_GROQ = os.getenv("AGENT5_USE_GROQ", "1")
+AGENT6_USE_GROQ = os.getenv("AGENT6_USE_GROQ", "1")
+try:
+    GROQ_MAX_CONCURRENCY = max(1, int(os.getenv("GROQ_MAX_CONCURRENCY", "1") or "1"))
+except (TypeError, ValueError):
+    GROQ_MAX_CONCURRENCY = 1
+try:
+    GROQ_MIN_INTERVAL_S = float(os.getenv("GROQ_MIN_INTERVAL_S", "0.5") or "0.5")
+except (TypeError, ValueError):
+    GROQ_MIN_INTERVAL_S = 0.5
+try:
+    GROQ_QUEUE_TIMEOUT_S = max(1, int(os.getenv("GROQ_QUEUE_TIMEOUT_S", "60") or "60"))
+except (TypeError, ValueError):
+    GROQ_QUEUE_TIMEOUT_S = 60
 
 # AGENT 8 HAD NO MODEL OF ITS OWN.
 #
@@ -99,21 +139,50 @@ FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY")
 #
 # Every slot falls back to `MISTRAL_API_KEY`, so a deployment that sets only the
 # one key behaves exactly as it does today.
-def get_agent_key(slot: str) -> str | None:
+def get_agent_key(slot: str, client: str | None = None) -> str | None:
     """
     The API key for one agent, falling back to the shared `MISTRAL_API_KEY`.
 
-    Delegates to `mistral_client.agent_key` so there is one implementation. The
-    table lives there rather than here because Agents 3, 5 and 6 cannot import
-    this module unambiguously — Agent 6 ships its own `config` and
-    `agent6_runtime` swaps `sys.modules["config"]` while loading. They all import
-    `mistral_client` already.
+    When `client` is "extension" (or the request context is), prefers EXT_* keys
+    so the Chrome extension does not share mobile LLM quotas.
 
     NEVER LOG THE RETURN VALUE — log the slot name.
     """
     from mistral_client import agent_key
 
-    return agent_key(slot)
+    return agent_key(slot, client=client)
+
+
+def get_gemini_api_key(client: str | None = None) -> str | None:
+    from navi_client import get_navi_client
+
+    who = (client or get_navi_client() or "mobile").lower()
+    # Prefer live env so tests (and .env.extension reloads) are not stuck on
+    # the value captured at import time.
+    mobile = os.getenv("GEMINI_API_KEY") or GEMINI_API_KEY
+    if who == "extension":
+        return os.getenv("EXT_GEMINI_API_KEY") or mobile
+    return mobile
+
+
+def get_groq_api_key(client: str | None = None) -> str | None:
+    from navi_client import get_navi_client
+
+    who = (client or get_navi_client() or "mobile").lower()
+    mobile = os.getenv("GROQ_API_KEY") or GROQ_API_KEY
+    if who == "extension":
+        return os.getenv("EXT_GROQ_API_KEY") or mobile
+    return mobile
+
+
+def get_firecrawl_api_key(client: str | None = None) -> str | None:
+    from navi_client import get_navi_client
+
+    who = (client or get_navi_client() or "mobile").lower()
+    mobile = os.getenv("FIRECRAWL_API_KEY") or FIRECRAWL_API_KEY
+    if who == "extension":
+        return os.getenv("EXT_FIRECRAWL_API_KEY") or mobile
+    return mobile
 
 # CE PROMPT DOIT DIRE AU MODÈLE CE QUE NAVI SAIT FAIRE.
 #

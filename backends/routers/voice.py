@@ -11,20 +11,23 @@ import json
 import re
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 import config
 from auth import AuthenticatedUser, optional_user
+from extension_services import voxtral_speak
 
 router = APIRouter(prefix="/api/v1/voice", tags=["voice"])
 
 CORRECT_TIMEOUT_HINT = "Keep the reply under 80 tokens."
 
 VOXTRAL_STT_MODEL = "voxtral-mini-latest"
+# Voxtral comma_separated bias: no spaces or commas inside a token.
 DEFAULT_CONTEXT_BIAS = [
     "Navi",
-    "Hey Navi",
+    "HeyNavi",
     "med.tn",
     "mytek.tn",
     "tunisie",
@@ -58,7 +61,18 @@ class TranscribeResponse(BaseModel):
 def _mistral():
     from mistral_client import make_client
 
-    return make_client(config.get_agent_key("chat") or config.get_agent_key("agent8"))
+    key = config.get_agent_key("chat") or config.get_agent_key("agent8")
+    if not key:
+        return None
+    try:
+        return make_client(key)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class SpeakRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2000)
+    voice_id: str = Field(default="en_paul_sad", max_length=80)
 
 
 def _clip_raw(raw: str, limit: int = 800) -> str:
@@ -127,18 +141,32 @@ def _complete(system: str, user: str) -> Optional[str]:
         return None
 
 
+def _sanitize_bias_token(word: str) -> str:
+    """Voxtral rejects tokens with whitespace or commas (code 3051)."""
+    text = str(word or "").strip()[:80]
+    if not text:
+        return ""
+    # Collapse "Hey Navi" → "HeyNavi"
+    text = re.sub(r"[\s,]+", "", text)
+    return text
+
+
 def _parse_bias(raw: Optional[str]) -> list[str]:
     if not raw:
-        return list(DEFAULT_CONTEXT_BIAS)
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, list):
-            words = [str(w).strip()[:80] for w in parsed if str(w).strip()]
-            return (words or list(DEFAULT_CONTEXT_BIAS))[:100]
-    except Exception:  # noqa: BLE001
-        pass
-    words = [w.strip()[:80] for w in str(raw).split(",") if w.strip()]
-    return (words or list(DEFAULT_CONTEXT_BIAS))[:100]
+        words = list(DEFAULT_CONTEXT_BIAS)
+    else:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                words = [str(w).strip()[:80] for w in parsed if str(w).strip()]
+            else:
+                words = []
+        except Exception:  # noqa: BLE001
+            words = [w.strip()[:80] for w in str(raw).split(",") if w.strip()]
+        if not words:
+            words = list(DEFAULT_CONTEXT_BIAS)
+    clean = [_sanitize_bias_token(w) for w in words]
+    return [w for w in clean if w][:100]
 
 
 @router.post("/correct", response_model=CorrectResponse)
@@ -187,6 +215,19 @@ async def correct_voice(
     if not corrected:
         return CorrectResponse(text=raw, ok=False)
     return CorrectResponse(text=corrected, ok=True)
+
+
+@router.post("/speak")
+async def speak_voice(
+    payload: SpeakRequest,
+    user: Optional[AuthenticatedUser] = Depends(optional_user),
+):
+    """Voxtral TTS (MP3) — used by the web extension voice replies."""
+    _ = user
+    audio = voxtral_speak(payload.text, payload.voice_id)
+    if not audio:
+        raise HTTPException(status_code=503, detail="TTS unavailable")
+    return Response(content=audio, media_type="audio/mpeg")
 
 
 @router.post("/transcribe", response_model=TranscribeResponse)
@@ -241,12 +282,25 @@ async def transcribe_voice(
             },
             "language": language or "fr",
         }
+        transcription = None
         try:
-            kwargs["context_bias"] = bias
+            if bias:
+                kwargs["context_bias"] = bias
             transcription = client.audio.transcriptions.complete(**kwargs)
         except TypeError:
             kwargs.pop("context_bias", None)
             transcription = client.audio.transcriptions.complete(**kwargs)
+        except Exception as first_exc:  # noqa: BLE001
+            # Retry without bias when the provider rejects bias tokens (3051).
+            if "context_bias" in kwargs:
+                kwargs.pop("context_bias", None)
+                print(
+                    f"[voice/transcribe] bias rejected, retrying bare: "
+                    f"{type(first_exc).__name__}"
+                )
+                transcription = client.audio.transcriptions.complete(**kwargs)
+            else:
+                raise
         text = str(getattr(transcription, "text", "") or "").strip()
         print("[voice/transcribe] ok", {"out_len": len(text), "user": user_tag})
         return TranscribeResponse(text=text, ok=bool(text))

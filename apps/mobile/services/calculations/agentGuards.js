@@ -144,6 +144,48 @@ const ACTION_TYPES = new Set([
 // re-exported below, since they are part of this module's public surface.
 const { normalizeText, normalizeIdentifier } = require('./textNormalize');
 const { boundRefForValue } = require('./fieldBinding');
+const { SUB_GOAL_ACTIONS } = require('./estimateStepBudget');
+
+/** A request longer than this is a session, not a request. Mirrors `MAX_SUB_GOALS`. */
+const MAX_SUB_GOALS = 8;
+
+/**
+ * Agent 5's steps, in the shape the rest of the device relies on.
+ *
+ * ADMISSION OWNS THIS, like everything else in this file: `sub_goals` arrives
+ * over the network from a model, and every consumer downstream — the budget,
+ * the progress tracker, the plan request — assumes an ordered list of known
+ * actions. Normalising once here means none of them has to re-check.
+ *
+ * `order` is REASSIGNED rather than trusted. It is how a step is identified in
+ * the planner's `[FAIT]` / `[À FAIRE]` list and how progress is matched back;
+ * a model emitting 1, 2, 2 would give two steps one identity.
+ *
+ * Bad entries are dropped, never fatal — four good steps and one malformed one
+ * should leave the user with four steps, not a refused task.
+ */
+function normalizeSubGoals(raw) {
+  if (!Array.isArray(raw)) return [];
+
+  const cleaned = [];
+  raw.forEach((entry, index) => {
+    if (!entry || typeof entry !== 'object') return;
+    const action = String(entry.action || '').trim().toLowerCase();
+    if (!SUB_GOAL_ACTIONS.includes(action)) return;
+    const what = String(entry.what || '').trim().slice(0, 200);
+    if (!what) return;
+    const stated = Number.isFinite(Number(entry.order)) ? Number(entry.order) : index + 1;
+    cleaned.push({ sort: [stated, index], action, what, done: entry.done === true });
+  });
+
+  cleaned.sort((a, b) => a.sort[0] - b.sort[0] || a.sort[1] - b.sort[1]);
+  return cleaned.slice(0, MAX_SUB_GOALS).map((item, position) => ({
+    order: position + 1,
+    action: item.action,
+    what: item.what,
+    done: item.done,
+  }));
+}
 
 function matchesAny(patterns, ...texts) {
   const haystack = texts.filter(Boolean).join(' ');
@@ -267,6 +309,28 @@ function admitTask(agent5Output) {
       parameters,
       // Precomputed once so no per-step check has to re-derive it.
       allowedValues: new Set(Object.values(parameters).map(normalizeText)),
+      // THE GOAL, CARRIED ONTO THE ADMITTED TASK.
+      //
+      // `_agent5Output` keeps the raw classification, so the plan request was
+      // never the problem — but `_task` is what narration, the budget and the
+      // shopping heuristic read, and a goal that only exists on the raw object
+      // is invisible to all three. Copied, not referenced: the device updates
+      // `done` as the run progresses and must not write back into the object
+      // the chat is still holding.
+      //
+      // NOT AUTHORISED VALUES. `allowedValues` above is unchanged and remains
+      // the only thing `checkAction` will let the planner type. These describe
+      // what the user asked for; they are never a source of text for a field.
+      userGoal:
+        typeof agent5Output.user_goal === 'string' && agent5Output.user_goal.trim()
+          ? agent5Output.user_goal.trim().slice(0, 500)
+          : null,
+      successCriteria:
+        typeof agent5Output.success_criteria === 'string' &&
+        agent5Output.success_criteria.trim()
+          ? agent5Output.success_criteria.trim().slice(0, 300)
+          : null,
+      subGoals: normalizeSubGoals(agent5Output.sub_goals),
     },
   };
 }
@@ -481,6 +545,8 @@ module.exports = {
   admitTask,
   admitUserValue,
   checkAction,
+  normalizeSubGoals,
+  MAX_SUB_GOALS,
   looksLikeTyposquat,
   isSameSite,
   normalizeText,

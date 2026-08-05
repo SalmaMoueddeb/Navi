@@ -385,10 +385,27 @@ export function reportAgentOutcome(result, { task = null, pageContext = null } =
   // Prefer the agent's history-based flag — step count alone includes failed
   // attempts and would soften a true cold failure.
   const hadProgress = result.hadProgress === true;
+
+  // WHAT THE RUN ACTUALLY FOUND, so a `budget` or `stuck` ending reports the
+  // task rather than the step counter. Agent 6's reading of the page is
+  // preferred over `result_sample`: it is the model's answer to "what are the
+  // results here", where the sample is whatever link labels the snapshot
+  // happened to carry. Both are already on hand — neither costs a call.
+  const findings =
+    result.goalProgress?.result_items?.length
+      ? result.goalProgress.result_items
+      : (pageContext?.result_sample || []).map((item) =>
+          typeof item === 'string' ? { title: item } : item
+        );
+
   const text = transcriptFor(result.status, {
     site,
     message: result.message,
     hadProgress,
+    findings,
+    // Names the one step that was left, so "je n'ai pas pu aller plus loin"
+    // says what "plus loin" would have been.
+    subGoals: result.subGoals || task?.sub_goals || null,
   });
   if (!text) return;
 

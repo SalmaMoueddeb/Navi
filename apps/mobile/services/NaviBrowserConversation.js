@@ -141,11 +141,19 @@ export async function submitUserTurn(
   if (interactionMode === 'voice' && trimmed && !sttCorrected) {
     try {
       const { correctUtterance } = require('@/services/voice/correctUtterance');
+      const { agentDebug } = require('@/services/calculations/naviAgentDebug');
       const pageUrl = String(host.getCurrentUrl?.() || '').slice(0, 120);
-      trimmed = await correctUtterance(trimmed, {
+      const correction = await correctUtterance(trimmed, {
         context: pageUrl ? { page_url: pageUrl } : { step: 'app' },
         timeoutMs: 4000,
       });
+      trimmed = correction.text;
+      // Correction is best-effort, and now says so. Logged rather than shown
+      // here: this path already has the user's attention on the page, and the
+      // raw transcript is still the best guess available.
+      if (!correction.corrected && correction.reason !== 'control_phrase') {
+        agentDebug('stt_uncorrected', { reason: correction.reason });
+      }
     } catch {
       // Keep original transcript.
     }

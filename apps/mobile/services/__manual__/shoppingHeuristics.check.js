@@ -10,6 +10,7 @@ const {
   suggestShoppingAction,
   normalizeShoppingFollowUp,
   isFacetControl,
+  marksSearchSubmitted,
 } = require('../calculations/shoppingHeuristics');
 
 let checks = 0;
@@ -133,6 +134,45 @@ check('directory task with binding defers to planner', () => {
     steps: 0,
   });
   assert.strictEqual(action, null);
+});
+
+check('directory search_general never bootstraps (no binding)', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '3', tag: 'input', type: 'search', label: 'Search Wikipedia', role: 'searchbox' },
+      { ref: '4', tag: 'button', type: 'submit', label: 'Search' },
+    ],
+    parameters: { query: 'Rome wars' },
+    taskDescription: 'search_general',
+    steps: 4,
+    searchSubmitted: false,
+  });
+  assert.strictEqual(action, null);
+});
+
+check('planner submit marks search submitted', () => {
+  assert.strictEqual(
+    marksSearchSubmitted({ type: 'submit', ref: '4', why: 'Soumettre' }, { ok: true }),
+    true
+  );
+  assert.strictEqual(
+    marksSearchSubmitted(
+      { type: 'click', ref: '4', why: 'Lancer la recherche' },
+      { ok: true }
+    ),
+    true
+  );
+  assert.strictEqual(
+    marksSearchSubmitted(
+      { type: 'click', ref: '13', why: 'Ouvrir le premier résultat' },
+      { ok: true }
+    ),
+    false
+  );
+  assert.strictEqual(
+    marksSearchSubmitted({ type: 'submit', ref: '4' }, { ok: false }),
+    false
+  );
 });
 
 check('disabled heuristic returns null', () => {

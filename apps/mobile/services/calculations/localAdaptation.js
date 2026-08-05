@@ -1,38 +1,22 @@
 /**
- * NAVI — derive an interface adaptation on-device, from what we already know.
- *
- * WHY THIS EXISTS AT ALL. The mini-games now run before login, and the screen
- * the user meets immediately afterwards is the auth form — the most typing and
- * the smallest targets in the app. Waiting for a server round-trip to adapt it
- * would mean the one screen we most need to get right is the one screen that is
- * never adapted. So the games' own results are turned into an adaptation here,
- * locally, with no network and no account.
- *
- * The server's Agent 4 still produces richer adaptations later, from far more
- * evidence. This is the floor, not the ceiling: it must be cheap, immediate and
- * conservative, because it acts on a single session's worth of measurement.
- *
- * CONSERVATIVE MEANS: only ever making things easier to operate — bigger
- * targets, bigger text, more contrast, less motion. Nothing here can shrink
- * anything, so a misread of one short session cannot make the app harder to
- * use than the default.
- *
- * ABSENT IS NOT ZERO. A skipped game yields no capability row, and a missing
- * row must produce no adjustment. Treating "we didn't measure it" as "the worst
- * case" would adapt hardest for the user who told us least.
+ * NAVI — derive an interface adaptation on-device from capability rows.
+ * Mirrors backends/adaptation.py derive_adaptation.
  */
 
-// Thresholds sit where the underlying metric stops being comfortable, not at a
-// midpoint. They are deliberately generous: a false negative leaves the default,
-// which is already accessible; a false positive changes an interface under
-// someone who did not need it.
 const READING_COMFORT_LOW = 0.5;
 const READING_COMFORT_VERY_LOW = 0.3;
 const MOTOR_PRECISION_LOW = 0.6;
 const MOTOR_PRECISION_VERY_LOW = 0.4;
 const TREMOR_HIGH = 0.35;
 const TREMOR_VERY_HIGH = 0.6;
-const DETAIL_AFFINITY_LOW = 0.4;
+const TOUCH_ACCURACY_LOW = 0.6;
+const TOUCH_ACCURACY_VERY_LOW = 0.4;
+const MISTAP_HIGH = 0.45;
+const MISTAP_VERY_HIGH = 0.7;
+const ZOOM_HIGH = 0.4;
+const HESITATION_HIGH = 0.45;
+const REACTION_SLOW_MS = 800;
+const REACTION_VERY_SLOW_MS = 1400;
 
 const BASE_TOUCH_TARGET = 44;
 
@@ -42,14 +26,6 @@ function valueOf(capabilities, name) {
   return row && Number.isFinite(row.value) ? row.value : null;
 }
 
-/**
- * Capability rows → an adaptation, or null when nothing warrants one.
- *
- * Returning null rather than an empty adaptation matters: null means "leave the
- * defaults alone", which is a different state from "an adaptation is active
- * that happens to change nothing" — the latter would scope the user-state
- * agent's sample windows to a profile that does not exist.
- */
 function deriveLocalAdaptation(capabilities) {
   const reasons = [];
   const changes = {};
@@ -57,16 +33,26 @@ function deriveLocalAdaptation(capabilities) {
   const readingComfort = valueOf(capabilities, 'reading_comfort');
   const motorPrecision = valueOf(capabilities, 'motor_precision');
   const tremorIndex = valueOf(capabilities, 'tremor_index');
-  const detailAffinity = valueOf(capabilities, 'detail_processing_affinity');
+  const touchAccuracy = valueOf(capabilities, 'touch_accuracy');
+  const reactionMs = valueOf(capabilities, 'reaction_time_ms');
+  const mistapRate = valueOf(capabilities, 'mistap_rate');
+  const zoomRate = valueOf(capabilities, 'zoom_rate');
+  const zoomReliance = valueOf(capabilities, 'visual_zoom_reliance');
+  const hesitationRate = valueOf(capabilities, 'hesitation_rate');
 
   if (readingComfort !== null && readingComfort < READING_COMFORT_LOW) {
     changes.fontScale = readingComfort < READING_COMFORT_VERY_LOW ? 1.45 : 1.25;
     reasons.push('lecture plus confortable en plus grand');
   }
 
-  // Touch target is driven by whichever of the two motor signals asks for more:
-  // an imprecise drag and a tremor both mean "this target is too small", and
-  // taking the max avoids one measurement quietly undoing the other.
+  const zoomSignal = Math.max(zoomRate ?? 0, zoomReliance ?? 0);
+  if (zoomSignal >= ZOOM_HIGH) {
+    changes.fontScale = Math.max(changes.fontScale || 1, zoomSignal >= 0.7 ? 1.45 : 1.25);
+    if (!reasons.some((r) => r.includes('lecture'))) {
+      reasons.push('texte plus grand (zoom fréquent)');
+    }
+  }
+
   let touchTarget = BASE_TOUCH_TARGET;
   if (motorPrecision !== null && motorPrecision < MOTOR_PRECISION_LOW) {
     touchTarget = Math.max(touchTarget, motorPrecision < MOTOR_PRECISION_VERY_LOW ? 60 : 52);
@@ -74,16 +60,32 @@ function deriveLocalAdaptation(capabilities) {
   }
   if (tremorIndex !== null && tremorIndex > TREMOR_HIGH) {
     touchTarget = Math.max(touchTarget, tremorIndex > TREMOR_VERY_HIGH ? 60 : 56);
-    // A moving interface and an unsteady hand compound each other: the target
-    // is harder to hit precisely while it is still settling.
     changes.reduceMotion = true;
     reasons.push('moins d’animations');
   }
+  if (touchAccuracy !== null && touchAccuracy < TOUCH_ACCURACY_LOW) {
+    touchTarget = Math.max(
+      touchTarget,
+      touchAccuracy < TOUCH_ACCURACY_VERY_LOW ? 60 : 52
+    );
+    if (!reasons.includes('cibles plus grandes')) reasons.push('cibles plus grandes');
+  }
+  if (mistapRate !== null && mistapRate >= MISTAP_HIGH) {
+    touchTarget = Math.max(touchTarget, mistapRate >= MISTAP_VERY_HIGH ? 60 : 56);
+    if (!reasons.includes('cibles plus grandes')) reasons.push('cibles plus grandes');
+  }
   if (touchTarget > BASE_TOUCH_TARGET) changes.minTouchTarget = touchTarget;
 
-  if (detailAffinity !== null && detailAffinity < DETAIL_AFFINITY_LOW) {
-    changes.contrast = 'high';
-    reasons.push('contraste renforcé');
+  if (
+    (hesitationRate !== null && hesitationRate >= HESITATION_HIGH) ||
+    (reactionMs !== null && reactionMs >= REACTION_SLOW_MS)
+  ) {
+    changes.pacing = 'slow';
+    changes.reduceMotion = true;
+    reasons.push('rythme plus lent');
+  }
+  if (reactionMs !== null && reactionMs >= REACTION_VERY_SLOW_MS) {
+    changes.fontScale = Math.max(changes.fontScale || 1, 1.25);
   }
 
   if (!Object.keys(changes).length) return null;
@@ -96,14 +98,6 @@ function deriveLocalAdaptation(capabilities) {
   };
 }
 
-/**
- * A stable id for a set of changes.
- *
- * Deterministic and content-derived, so the same measurements always produce
- * the same id. The user-state agent scopes its trend comparisons by profile id
- * — a random id per launch would split one profile's history into fragments
- * too small to ever compute a trend from.
- */
 function profileIdFor(changes) {
   const parts = Object.keys(changes)
     .sort()
@@ -111,26 +105,85 @@ function profileIdFor(changes) {
   return `local:${parts.join('_')}`;
 }
 
-/**
- * Merge a locally-derived adaptation with one the server has confirmed.
- *
- * The server's wins where they overlap — it has seen far more evidence than one
- * onboarding session — but the local one still fills any gap, so a fresh
- * account does not lose its games-derived adaptation the moment it first syncs.
- */
 function mergeAdaptations(local, remote) {
   if (!remote) return local;
   if (!local) return remote;
-  return { ...local, ...remote, profile_id: remote.profile_id || remote.profileId || local.profile_id };
+  return {
+    ...local,
+    ...remote,
+    profile_id: remote.profile_id || remote.profileId || local.profile_id,
+  };
+}
+
+/**
+ * Human-readable suggestion rows for layer-1 proposals.
+ */
+function buildSuggestions(proposed, active = {}) {
+  if (!proposed || typeof proposed !== 'object') return [];
+  const suggestions = [];
+  const font = proposed.fontScale;
+  if (font != null && font !== active.fontScale) {
+    const approxPx = Math.round(16 * Number(font));
+    suggestions.push({
+      id: 'fontScale',
+      label: `Texte plus grand (~${approxPx}px)`,
+      token: 'fontScale',
+      from: active.fontScale ?? 1,
+      to: font,
+    });
+  }
+  const touch = proposed.minTouchTarget;
+  if (touch != null && touch !== active.minTouchTarget) {
+    suggestions.push({
+      id: 'minTouchTarget',
+      label: `Boutons plus larges (${touch}px)`,
+      token: 'minTouchTarget',
+      from: active.minTouchTarget ?? BASE_TOUCH_TARGET,
+      to: touch,
+    });
+  }
+  if (proposed.contrast === 'high' && active.contrast !== 'high') {
+    suggestions.push({
+      id: 'contrast',
+      label: 'Contraste renforcé',
+      token: 'contrast',
+      from: active.contrast || 'normal',
+      to: 'high',
+    });
+  }
+  if (proposed.reduceMotion && !active.reduceMotion) {
+    suggestions.push({
+      id: 'reduceMotion',
+      label: 'Moins d’animations',
+      token: 'reduceMotion',
+      from: !!active.reduceMotion,
+      to: true,
+    });
+  }
+  if (proposed.pacing === 'slow' && active.pacing !== 'slow') {
+    suggestions.push({
+      id: 'pacing',
+      label: 'Rythme plus lent',
+      token: 'pacing',
+      from: active.pacing || 'normal',
+      to: 'slow',
+    });
+  }
+  return suggestions;
 }
 
 module.exports = {
   deriveLocalAdaptation,
   mergeAdaptations,
   profileIdFor,
+  buildSuggestions,
   READING_COMFORT_LOW,
   MOTOR_PRECISION_LOW,
   TREMOR_HIGH,
-  DETAIL_AFFINITY_LOW,
+  TOUCH_ACCURACY_LOW,
+  MISTAP_HIGH,
+  ZOOM_HIGH,
+  HESITATION_HIGH,
+  REACTION_SLOW_MS,
   BASE_TOUCH_TARGET,
 };

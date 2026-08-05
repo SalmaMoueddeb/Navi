@@ -10,6 +10,7 @@ import { NativeModules, PermissionsAndroid, Platform } from 'react-native';
 
 import {
   commandFromWakeTranscript,
+  looksUnfinished,
   shouldTriggerWake,
 } from './phrases';
 
@@ -18,6 +19,8 @@ const LANG = 'fr-FR';
 const DICTATION_TIMEOUT_MS = 18000;
 /** Trailing silence after the user has spoken (mid-sentence pauses). */
 const SILENCE_MS = 2800;
+/** Extra time granted once when the transcript ends mid-clause. */
+const GRACE_MS = 1500;
 /** If nothing is heard at all, settle empty (does not arm at t=0 as "speech ended"). */
 const NO_SPEECH_TIMEOUT_MS = 10000;
 const WAKE_RESTART_MS = 500;
@@ -227,6 +230,7 @@ class RnVoiceEngine {
       noSpeech: null,
       heardSpeech: false,
       sawPartial: false,
+      extended: false,
     };
     this._dictation = session;
     this._mode = 'dictation';
@@ -253,6 +257,23 @@ class RnVoiceEngine {
       if (!session.heardSpeech) return;
       if (session.silence) clearTimeout(session.silence);
       session.silence = setTimeout(() => {
+        // ONE EXTENSION WHEN THE SENTENCE IS OBVIOUSLY UNFINISHED.
+        //
+        // A fixed trailing-silence timer cannot tell "done" from "thinking",
+        // and the person most likely to pause mid-clause is exactly the user
+        // this app is for. Settling on « cherche un aspirateur sur » sends half
+        // a request and they start over — which reads as the app being slow,
+        // not as it being hasty.
+        //
+        // Once only, and only on a dangling function word or a comma: an open
+        // microphone that never closes is its own failure.
+        if (!session.extended && looksUnfinished(session.transcript)) {
+          session.extended = true;
+          session.silence = setTimeout(() => {
+            Voice.stop().catch(() => settle(session.transcript));
+          }, GRACE_MS);
+          return;
+        }
         Voice.stop().catch(() => settle(session.transcript));
       }, silence);
     };

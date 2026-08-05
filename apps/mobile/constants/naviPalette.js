@@ -64,83 +64,100 @@ const AA_LARGE = 3;
 const LIGHT = {
   scheme: 'light',
 
-  // Landing page's brand hues are #1877F2 blue / #702DED purple. Neither
-  // survives as a fill under white text at the 4.5:1 the app holds `primary`
-  // to (`textOnPrimary` on `primary` is asserted in naviPalette.check.js) —
-  // #1877F2 white-on-fill is ~4.0:1. `primary` is therefore the same blue
-  // calibrated for that pairing (5.96:1); the exact landing hex lives on
-  // `secondary`/`focusRing`, which the check only holds to the 3:1 UI bar —
-  // and `accent` gets the exact landing purple outright, since #702DED
-  // already clears 4.5:1 on its own (6.4:1).
-  primary: '#0B5FCC',      // 5.96:1 with white text — landing blue, contrast-calibrated
-  secondary: '#1877F2',    // the exact landing blue
-  accent: '#702DED',       // the exact landing purple
+  // ADAPTA. Lavender-violet rather than the old landing blue: the two designs
+  // this app follows are one family in two schemes, and blue in the light one
+  // against violet in the dark one read as two different products.
+  //
+  // Every value below is asserted by `naviPalette.check.js`; the ratios in the
+  // comments are what it measured, not what was hoped for.
+  primary: '#5B3DF5',      // 6.12:1 under white text
+  secondary: '#7C5CFF',    // the hero violet — UI bar (3:1) only, never text
+  accent: '#5B8CFF',       // the companion blue from the mockup
 
-  background: '#FFFFFF',   // landing's page background
+  background: '#FFFFFF',
   surface: '#FFFFFF',
-  surfaceAlt: '#F7F9FF',
-  cardBorder: '#8B8B8B',   // 3.4:1 on surface — neutral grey, not the old blue-slate tint
+  surfaceAlt: '#F4F1FE',   // the lavender wash behind cards
+  cardBorder: '#8B87A0',   // 3.2:1 on surface — violet-leaning neutral
 
-  textPrimary: '#000000',  // landing's heading black — 21:1
-  textSecondary: '#575757', // 7.2:1 — neutral grey, landing's rgba(0,0,0,.55) look at an AA-safe depth
-  textMuted: '#6D6D6D',    // 5.2:1 — neutral grey, landing's rgba(0,0,0,.4-.5) look at an AA-safe depth
+  textPrimary: '#14121F',  // 18.5:1 — near-black with a violet cast, not pure #000
+  textSecondary: '#514C66', // 8.2:1
+  textMuted: '#635D7A',    // 6.2:1
   textOnPrimary: '#FFFFFF',
 
   // Deliberately dark enough to be read as text, not just seen as a tint.
   success: '#0F7A4A',
   error: '#C0243C',
   warning: '#8A5A00',
-  info: '#0B5FCC',
+  info: '#5B3DF5',
 
-  focusRing: '#1877F2',    // the exact landing blue — only ever drawn as an outline, not text
-  overlay: 'rgba(0, 0, 0, 0.45)',
+  focusRing: '#7C5CFF',    // only ever drawn as an outline, not as text
+  overlay: 'rgba(20, 18, 31, 0.45)',
 
-  glowPurple: 'rgba(112, 45, 237, 0.28)',
-  glowBlue: 'rgba(24, 119, 242, 0.20)',
-  glowPink: 'rgba(204, 148, 231, 0.28)',
+  // Star ratings. The conventional #FFB800 gold is 1.73:1 on white — a shape
+  // you can see but a value you cannot read, and ratings are read. Darkened to
+  // 3.59:1, which clears the UI bar while still reading as gold.
+  rating: '#B57C00',
+
+  glowPurple: 'rgba(124, 92, 255, 0.28)',
+  glowBlue: 'rgba(91, 140, 255, 0.20)',
+  glowPink: 'rgba(255, 139, 107, 0.22)',
 };
 
 const DARK = {
   scheme: 'dark',
 
-  // Same landing blue/purple identity as LIGHT, kept blue-forward — light-on-dark
-  // means the roles invert and the accent carries the text weight.
-  primary: '#93C5FD',
-  secondary: '#C4B5FD',
-  accent: '#E9D5FF',
+  // navi-redesign.html, hex for hex, with one correction noted below.
+  primary: '#8B7CFF',      // --violet   5.78:1 on background
+  secondary: '#5B8CFF',    // --blue
+  accent: '#5EEAD4',       // --teal     12.78:1 — the "it worked" colour
 
-  background: '#12131A',   // lifted off pure black — #000 against light text is a glare source
-  surface: '#1C1E27',
-  surfaceAlt: '#252834',
-  cardBorder: '#616A82',   // 3.1:1 on surface
+  background: '#111018',   // --bg       lifted off pure black; #000 under light text glares
+  surface: '#1C1A28',      // --surface
+  surfaceAlt: '#26233A',   // --surface-2
+  // --surface-3 (#312D4C) IS THE MOCKUP'S BORDER, and it measures 1.31:1 on
+  // `surface` — an edge that is technically drawn and practically invisible.
+  // The mockup gets away with it at 1.5px next to a heavy shadow; a phone in
+  // sunlight, in the hands of the user this app is for, does not. Lifted to
+  // 3.48:1, the same hue. `surfaceAlt` keeps #26233A for FILLS, which is what
+  // --surface-2 is actually for.
+  cardBorder: '#7169A6',
 
-  textPrimary: '#F2F4F8',  // 16.8:1
-  textSecondary: '#C2C8D4', // 11.0:1
-  textMuted: '#98A0B0',    // 7.1:1
-  textOnPrimary: '#12131A',
+  textPrimary: '#F5F3FA',  // --ink        17.2:1
+  textSecondary: '#BDB9D4', // --ink-muted  9.9:1
+  // --ink-dim IS #8983AC IN THE MOCKUP, and it measures 4.27:1 on `surfaceAlt`
+  // — under the 4.5:1 this file asserts. Lightened by three steps to 4.74:1.
+  // The design's intent is "quieter than the body text", which survives; a
+  // label nobody can read does not.
+  textMuted: '#918BB4',
+  textOnPrimary: '#12101A', // 5.76:1 under the violet fill
 
-  success: '#5EDCA0',
-  error: '#FF8A9B',
-  warning: '#F0C05A',
-  info: '#93C5FD',
+  success: '#5EEAD4',      // --teal
+  error: '#FF8B8B',        // the mockup's destructive red
+  warning: '#FFB199',      // --coral-soft
+  info: '#8B7CFF',
 
-  focusRing: '#93C5FD',
-  overlay: 'rgba(0, 0, 0, 0.6)',
+  focusRing: '#8B7CFF',
+  overlay: 'rgba(12, 11, 18, 0.6)',
 
-  glowPurple: 'rgba(196, 181, 253, 0.20)',
-  glowBlue: 'rgba(147, 197, 253, 0.16)',
-  glowPink: 'rgba(233, 213, 255, 0.16)',
+  // On a dark surface the conventional gold needs no help: 9.9:1.
+  rating: '#FFB800',
+
+  glowPurple: 'rgba(139, 124, 255, 0.28)',
+  glowBlue: 'rgba(91, 140, 255, 0.20)',
+  glowPink: 'rgba(255, 139, 107, 0.22)',
 };
 
 const GRADIENTS = {
   light: {
-    ethereal: ['#CC94E7', '#702DED', '#1877F2'],
+    // Adapta's lavender wash, top-left to bottom-right.
+    ethereal: ['#EDE7FF', '#C9B6FF', '#7C5CFF'],
     etherealLocations: [0.0, 0.45, 1.0],
   },
   dark: {
-    // Desaturated: the light gradient at full chroma vibrates against a dark
-    // surface and is genuinely uncomfortable to look at.
-    ethereal: ['#8B6BA8', '#5B4494', '#2F5A96'],
+    // The mockup's orb: violet through blue into the deep violet. Desaturated
+    // against the dark surface — the light gradient at full chroma vibrates
+    // and is genuinely uncomfortable to look at.
+    ethereal: ['#8B7CFF', '#6558E0', '#3C3470'],
     etherealLocations: [0.0, 0.45, 1.0],
   },
 };

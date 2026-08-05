@@ -49,7 +49,8 @@ def should_fetch_hints(
 
 
 def _firecrawl_map(url: str, limit: int = 12) -> list[str]:
-    key = config.FIRECRAWL_API_KEY
+    getter = getattr(config, "get_firecrawl_api_key", None)
+    key = getter() if callable(getter) else config.FIRECRAWL_API_KEY
     if not key:
         return []
     try:

@@ -150,4 +150,92 @@ check('garbage input still returns a usable budget', () => {
   }
 });
 
+// --- multi-goal requests ---------------------------------------------------
+//
+// THE RUN THIS BLOCK IS WRITTEN AGAINST. « Ouvre Wikipedia et cherche
+// "Rome wars", puis ouvre le premier lien » arrived as `search_general` with
+// `query = Rome wars` — one search, budget 6 — for three pieces of work. The
+// agent spent all six re-running the search and never opened anything.
+
+const WIKIPEDIA_RUN = {
+  status: 'feasible',
+  intent_type: 'specific_task',
+  task_description: 'search_general',
+  target_site: 'en.wikipedia.org',
+  parameters: { query: 'Rome wars' },
+  user_goal: 'Ouvre Wikipedia et cherche « Rome wars », puis ouvre le premier lien',
+  sub_goals: [
+    { order: 1, action: 'navigate', what: 'Wikipedia', done: false },
+    { order: 2, action: 'search', what: 'Rome wars', done: false },
+    { order: 3, action: 'open_result', what: 'premier lien', done: false },
+  ],
+};
+
+check('THE ik21xh CASE: a three-step request is paid for in three parts', () => {
+  assert.strictEqual(goalShape(WIKIPEDIA_RUN), 'multi');
+  // navigate 2 + search 4 + open_result 2
+  assert.strictEqual(estimateStepBudget(WIKIPEDIA_RUN), 8);
+  assert.ok(
+    estimateStepBudget(WIKIPEDIA_RUN) > BUDGET_BY_SHAPE.search,
+    'more than the single-search budget that cut the run off'
+  );
+});
+
+check('a multi-goal request never early-exits as `navigate`', () => {
+  // `NaviBrowserAgent.start` opens the site and stops when the shape is
+  // `navigate`. « ouvre Wikipedia PUIS cherche… » must not take that path.
+  assert.notStrictEqual(goalShape(WIKIPEDIA_RUN), 'navigate');
+});
+
+check('one sub-goal is not a multi-goal request', () => {
+  const single = {
+    intent_type: 'direct_navigation',
+    task_description: 'search_general',
+    parameters: {},
+    sub_goals: [{ order: 1, action: 'navigate', what: 'wikipedia.org' }],
+  };
+  // Falls through to the shape heuristic, which still says "just arrive".
+  assert.strictEqual(goalShape(single), 'navigate');
+  assert.strictEqual(estimateStepBudget(single), BUDGET_BY_SHAPE.navigate);
+});
+
+check('a malformed sub_goals falls back to the shape heuristic', () => {
+  // The field is optional and model-produced. Anything unusable must degrade to
+  // the behaviour we had before it existed, never throw and never inflate.
+  for (const bad of [
+    'puis',
+    42,
+    [{ order: 1 }, { action: 'teleport' }],
+    [null, undefined],
+    [{ action: 'search' }],
+  ]) {
+    const task = { ...WIKIPEDIA_RUN, sub_goals: bad };
+    const n = estimateStepBudget(task);
+    assert.ok(n >= MIN_STEP_BUDGET && n <= MAX_STEP_BUDGET, JSON.stringify(bad));
+  }
+  // Two unrecognised actions must not be summed into a multi-goal budget.
+  assert.strictEqual(
+    estimateStepBudget({ ...WIKIPEDIA_RUN, sub_goals: [{ action: 'x' }, { action: 'y' }] }),
+    BUDGET_BY_SHAPE.search
+  );
+});
+
+check('an absent sub_goals changes nothing', () => {
+  const { sub_goals, user_goal, ...withoutGoals } = WIKIPEDIA_RUN;
+  assert.strictEqual(goalShape(withoutGoals), 'search');
+  assert.strictEqual(estimateStepBudget(withoutGoals), BUDGET_BY_SHAPE.search);
+});
+
+check('a long request is still clamped to the ceiling', () => {
+  const many = {
+    ...WIKIPEDIA_RUN,
+    sub_goals: Array.from({ length: 12 }, (_, i) => ({
+      order: i + 1,
+      action: 'fill',
+      what: `champ ${i}`,
+    })),
+  };
+  assert.strictEqual(estimateStepBudget(many), MAX_STEP_BUDGET);
+});
+
 console.log(`\n${checks} checks passed`);

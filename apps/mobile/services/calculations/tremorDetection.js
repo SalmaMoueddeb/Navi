@@ -287,11 +287,15 @@ function scoreChannels(channels, rateHz, toAmplitudeDeg) {
  * oscillation returns an index of 0, which is a real finding.
  */
 function computeDeviceTremorIndex(burst) {
-  if (!burst || !burst.accelDeg) return null;
+  if (!burst || !burst.accelDeg) {
+    return { rejected: true, rejectReason: 'noBurst' };
+  }
   const rateHz = burst.rateHz || SAMPLE_RATE_HZ;
 
   const hold = isHeldInHand(burst.meanAccel);
-  if (!hold.held) return null;
+  if (!hold.held) {
+    return { rejected: true, rejectReason: hold.reason || 'notHeld' };
+  }
 
   const sensors = burst.gyroDegPerSec ? ['accelerometer', 'gyroscope'] : ['accelerometer'];
   const scored = scoreChannels(burst.accelDeg, rateHz, (m) => m.tremorAmplitude);
@@ -299,7 +303,9 @@ function computeDeviceTremorIndex(burst) {
 
   // Unconditional: too much slow movement means walking or a vehicle, and the
   // window cannot support any claim about the hand — including a calm one.
-  if (gross > MAX_GROSS_MOTION_DEG) return null;
+  if (gross > MAX_GROSS_MOTION_DEG) {
+    return { rejected: true, rejectReason: 'grossMotion', grossMotionDeg: round(gross, 3) };
+  }
 
   const accel = scored.best;
   if (!accel) {

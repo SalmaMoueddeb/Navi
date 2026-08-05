@@ -27,6 +27,7 @@ def agent_llm(monkeypatch):
     # Pretend Gemini is available unless a test overrides.
     fake_gemini = MagicMock()
     fake_gemini.gemini_configured_for.return_value = True
+    fake_gemini.gemini_cooling_down.return_value = False
     monkeypatch.setitem(sys.modules, "gemini_client", fake_gemini)
 
     from agent5 import Agent5
@@ -72,6 +73,11 @@ def test_gemini_success_skips_mistral(agent_llm, monkeypatch):
 def test_gemini_fail_falls_back_to_mistral(agent_llm, monkeypatch):
     agent, fake_gemini, _agent5_module = agent_llm
     fake_gemini.complete_json.side_effect = RuntimeError("gemini down")
+
+    # No Groq in this suite — disable so Gemini failure reaches Mistral.
+    fake_groq = MagicMock()
+    fake_groq.groq_configured_for.return_value = False
+    monkeypatch.setitem(sys.modules, "groq_client", fake_groq)
 
     monkeypatch.setattr(
         agent,

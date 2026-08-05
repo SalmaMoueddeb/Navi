@@ -36,6 +36,11 @@ _AGENT5 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Agent5")
 if _AGENT5 not in sys.path:
     sys.path.append(_AGENT5)
 
+# Imported rather than restated: the device's budget table, Agent 5's schema and
+# this admission gate must agree on what a step may be, or a step that one layer
+# accepts is dropped without comment by the next.
+from schemas import MAX_SUB_GOALS, VALID_SUB_GOAL_ACTIONS  # noqa: E402
+
 # Mirrors agentGuards.js. Kept in both places deliberately: the device must be
 # able to refuse without asking, and the server must refuse without trusting.
 ACTIONABLE_INTENTS = {"direct_navigation", "specific_task"}
@@ -57,7 +62,14 @@ PLANNABLE_ACTIONS = {
 
 # Enough page to plan with, not enough to bury the instruction. A list this long
 # already means the planner should be scrolling or narrowing, not reading further.
-MAX_ELEMENTS_IN_PROMPT = 60
+#
+# KEEP THIS >= `MAX_ELEMENTS_TO_SEND` IN `snapshotCap.js`. The device caps at 80
+# and this capped at 60, so twenty elements were dropped here on every single
+# call — silently, after the device had already decided which eighty mattered.
+# Two caps in two repositories, disagreeing, with only the lower one visible in
+# the prompt: the boulanger run asked "où est le champ de recherche ?" about a
+# page whose search field had been discarded on this line.
+MAX_ELEMENTS_IN_PROMPT = 80
 
 SYSTEM_PROMPT = """Tu es Agent 8, le planificateur de navigation de Navi.
 
@@ -126,10 +138,17 @@ RÈGLES ABSOLUES :
 11. Si l'action que tu envisages est identique à la dernière de l'historique et
    qu'elle a réussi, c'est qu'elle est déjà faite. Passe à l'étape suivante, ou
    réponds "done" si le but est atteint.
-12. RECHERCHE PRODUIT. Si les paramètres contiennent "query" (ex. « aspirateur »)
-   et qu'un champ de recherche est visible, tape IMMÉDIATEMENT ce terme puis
-   lance la recherche (click sur le bouton, ou submit). Ne demande JAMAIS à
+12. RECHERCHE. Si les paramètres contiennent "query" (ex. « aspirateur »)
+   et qu'un champ de recherche est visible, ET que l'historique n'a PAS encore
+   lancé cette recherche avec succès, tape IMMÉDIATEMENT ce terme puis lance
+   la recherche (click sur le bouton, ou submit). Ne demande JAMAIS à
    l'utilisateur où cliquer ni de reformuler le produit déjà fourni.
+   EXCEPTION — NE PAS RE-CHERCHER : si l'historique montre déjà un type+submit
+   (ou click « rechercher ») réussi pour cette query, OU si la page actuelle
+   est déjà une page de résultats / un article de contenu (ex. URL /wiki/…,
+   site_type informational, titre ou corps qui répond à la requête), alors
+   N'utilise PAS le champ de recherche du bandeau. Ouvre un résultat pertinent
+   s'il reste à le faire, sinon réponds "done".
 13. TRI / MOINS CHER. Si l'utilisateur demande les moins chers / prix croissant,
    clique un contrôle de TRI (« Prix croissant », « Moins cher »). N'utilise
    PAS les champs de filtre min/max prix vides — ce n'est pas un tri.
@@ -140,8 +159,70 @@ RÈGLES ABSOLUES :
 15. NAVIGATION INTRA-SITE. Pour changer de page sur le MÊME site : préfère
    "click" sur un lien avec href, ou "navigate" vers une URL du même domaine
    que la page actuelle. N'utilise PAS "navigate" vers un autre domaine.
+16. LES ÉTAPES DEMANDÉES FONT AUTORITÉ. Quand la section « ÉTAPES DEMANDÉES »
+   est présente, elle décrit la demande complète, dans l'ordre.
+   - Une étape marquée [FAIT] est FAITE. Ne la refais JAMAIS, même si la page
+     semble t'inviter à le faire. Un champ de recherche visible sur une page de
+     résultats n'est pas une invitation à relancer la recherche.
+   - Travaille sur la PREMIÈRE étape [À FAIRE], celle que la flèche « → »
+     désigne. N'anticipe pas les suivantes.
+   - Quand elles sont toutes [FAIT], ou quand « C'EST RÉUSSI QUAND » est
+     visiblement vrai à l'écran, réponds "done".
+   - Ajoute "sub_goal": <numéro de l'étape> à ton action, pour dire sur
+     laquelle tu travailles.
+17. ÉTAPE "open_result" : il s'agit d'ouvrir un RÉSULTAT — clique un lien de
+   la liste (un élément <a> avec un href vers une page de contenu). N'utilise
+   pas le champ de recherche, ne retape pas la requête : elle a déjà été
+   lancée, c'est pour cela que ces résultats sont à l'écran.
 
 Réponds uniquement avec l'objet JSON."""
+
+
+def _clean_goal_text(value: Any, limit: int) -> Optional[str]:
+    """Trimmed and length-capped, or None. Empty string is not a value."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text[:limit] if text else None
+
+
+def _admit_sub_goals(raw: Any) -> list[dict]:
+    """
+    The steps of the request, as the prompt will render them.
+
+    RE-VALIDATED HERE EVEN THOUGH AGENT 5 ALREADY NORMALISED THEM, for the same
+    reason `admit_task` re-checks the task type: this endpoint is reachable by
+    anything holding a token, and a planner that rendered whatever list it was
+    handed would put arbitrary caller text into its own prompt.
+
+    Unusable entries are dropped rather than raising — a request with one broken
+    step should still be planned from the steps that are good.
+    """
+    if not isinstance(raw, list):
+        return []
+
+    admitted: list[dict] = []
+    for entry in raw[:MAX_SUB_GOALS]:
+        if not isinstance(entry, dict):
+            continue
+        action = str(entry.get("action") or "").strip().lower()
+        if action not in VALID_SUB_GOAL_ACTIONS:
+            continue
+        what = _clean_goal_text(entry.get("what"), 200)
+        if not what:
+            continue
+        admitted.append(
+            {
+                "order": len(admitted) + 1,
+                "action": action,
+                "what": what,
+                # The DEVICE owns this: it is worked out from what actually
+                # happened on the page (`subGoalProgress`), not from the
+                # planner's own opinion of its progress. Read here, never set.
+                "done": bool(entry.get("done", False)),
+            }
+        )
+    return admitted
 
 
 class PlanRefused(Exception):
@@ -207,12 +288,28 @@ def admit_task(task: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, str) and value.strip()
     }
 
+    # THE SHAPE THIS RETURNS IS THE ONLY THING THE PROMPT EVER SEES.
+    #
+    # It is rebuilt key by key rather than copied, which is right — an admission
+    # gate that passed through whatever it was handed would not be a gate. But
+    # it also means anything not named here is dropped SILENTLY, on every call,
+    # and the only symptom is a planner that seems not to have understood. Two
+    # fields have to be added below for the goal to survive the trip; if a third
+    # is ever added upstream, this is the line it dies on.
     return {
         "task_description": description,
         "target_site": target_site,
         "intent_type": task["intent_type"],
         "confidence": confidence,
         "parameters": parameters,
+        # NOT TYPEABLE. These describe the goal; `parameters` above is still the
+        # only source of text the planner may put into a field, and `_sanitize`
+        # plus `agentGuards.checkAction` on the device both enforce that
+        # unchanged. Same standing as `user_input`: instruction from the user,
+        # never content from the page.
+        "user_goal": _clean_goal_text(task.get("user_goal"), 500),
+        "success_criteria": _clean_goal_text(task.get("success_criteria"), 300),
+        "sub_goals": _admit_sub_goals(task.get("sub_goals")),
     }
 
 
@@ -534,6 +631,48 @@ def _build_prompt(
         f"PARAMÈTRES AUTORISÉS (les seules valeurs saisissables) :\n{parameters or '  (aucun)'}",
     ]
 
+    # WHAT THE USER ASKED FOR, ABOVE EVERYTHING EXCEPT THE TASK TYPE.
+    #
+    # The task line above describes ONE action. « Ouvre Wikipedia et cherche
+    # "Rome wars", puis ouvre le premier lien » arrived as `search_general` with
+    # `query = Rome wars`, and that is a complete, accurate description of a
+    # different request. Standing on a page of results with "search for Rome
+    # wars" as its whole instruction, the planner did the only thing left and
+    # searched again — six times, until the budget ran out.
+    #
+    # INSTRUCTION, NOT CONTENT, like `user_input` below: it comes from the
+    # device, nothing on the page can reach it, and `PARAMÈTRES AUTORISÉS` above
+    # is still the only text that may be typed anywhere.
+    if admitted.get("user_goal"):
+        goal_lines = [f"OBJECTIF (les mots de l'utilisateur) : « {admitted['user_goal']} »"]
+        if admitted.get("success_criteria"):
+            goal_lines.append(f"C'EST RÉUSSI QUAND : {admitted['success_criteria']}")
+        sections.append("\n".join(goal_lines))
+
+    # THE STEP LIST, AND WHY IT IS THE PART THAT STOPS THE LOOP.
+    #
+    # `done` is decided on the DEVICE, from what actually happened on the page —
+    # not from the planner's own account of its progress, which is the thing in
+    # question. So this list is evidence, and "ne relance pas une recherche déjà
+    # faite" becomes a rule the model can check rather than infer.
+    sub_goals = admitted.get("sub_goals") or []
+    if sub_goals:
+        rendered_goals = "\n".join(
+            f"  {goal['order']}. [{'FAIT' if goal.get('done') else 'À FAIRE'}] {goal['what']}"
+            f"  ({goal['action']})"
+            for goal in sub_goals
+        )
+        remaining = [goal for goal in sub_goals if not goal.get("done")]
+        if remaining:
+            nxt = remaining[0]
+            tail = (
+                f"\n  → L'étape à faire MAINTENANT est la n°{nxt['order']} "
+                f"({nxt['action']}) : {nxt['what']}."
+            )
+        else:
+            tail = "\n  → Toutes les étapes sont faites. Réponds \"done\"."
+        sections.append("ÉTAPES DEMANDÉES :\n" + rendered_goals + tail)
+
     # WHAT THE USER JUST SAID, ABOVE THE PAGE AND BELOW THE TASK.
     #
     # Position is the point. The planner previously had no way to hear an answer
@@ -610,6 +749,45 @@ def _build_prompt(
             sections.append(f"TYPE DE PAGE (Agent 6) : {site_type}")
         if summary:
             sections.append(f"RÉSUMÉ DE LA PAGE (Agent 6) : {summary}")
+
+        # WHERE WE ARE, RELATIVE TO THE GOAL — the observation that turns the
+        # stop rule from something the model must infer into something it can
+        # check. Rule 12 already said "ne relance pas une recherche si la page
+        # actuelle est déjà une page de résultats", and asked the model to work
+        # that out from a URL and an element list. `page_state` says it.
+        progress = analysis.get("goal_progress")
+        if isinstance(progress, dict):
+            state = progress.get("page_state") or "other"
+            verdict = (
+                "OUI — le contenu demandé est à l'écran"
+                if progress.get("answers_user_goal")
+                else "pas encore"
+            )
+            lines = [
+                f"ÉTAT VIS-À-VIS DE L'OBJECTIF (Agent 6) : {verdict}",
+                f"  nature de la page : {state}",
+            ]
+            if progress.get("reason"):
+                lines.append(f"  pourquoi : {str(progress['reason'])[:200]}")
+
+            items = progress.get("result_items") or []
+            if items:
+                # Named so the planner can click one by its label instead of
+                # reaching for the search box again.
+                rendered_items = "\n".join(
+                    f"    - {str(item.get('title') or '')[:80]}"
+                    for item in items[:5]
+                    if isinstance(item, dict) and item.get("title")
+                )
+                if rendered_items:
+                    lines.append("  résultats visibles :\n" + rendered_items)
+
+            if state == "results":
+                lines.append(
+                    "  → La recherche a DÉJÀ abouti. N'utilise pas le champ de "
+                    "recherche : ouvre un résultat, ou réponds \"done\"."
+                )
+            sections.append("\n".join(lines))
 
         # THE PART THAT ACTUALLY CHANGES A PLAN.
         #
@@ -875,6 +1053,21 @@ def _sanitize(
         confidence = min(confidence, 0.3)
 
     result["confidence"] = confidence
+
+    # WHICH STEP THE MODEL THINKS IT IS ON — carried through, but a HINT and
+    # nothing more. The device decides what is actually done by looking at the
+    # page (`subGoalProgress`), because "have I finished?" is exactly the
+    # question a model that has lost the plot answers wrongly. Kept for the log
+    # and as a tie-break, clamped to a step that exists so a stray number cannot
+    # mark anything.
+    sub_goal = action.get("sub_goal") if isinstance(action, dict) else None
+    try:
+        sub_goal = int(sub_goal)
+    except (TypeError, ValueError):
+        sub_goal = None
+    if sub_goal is not None and 1 <= sub_goal <= len(admitted.get("sub_goals") or []):
+        result["sub_goal"] = sub_goal
+
     return result
 
 

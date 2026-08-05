@@ -254,14 +254,15 @@ function suggestShoppingAction({
   }
 
   // 2) Search bootstrap — type the authorised query, then submit.
+  // Directory tasks (Wikipedia, search_general, search_professional) keep an
+  // empty header searchbox on result/article pages; device-side re-bootstrap
+  // would send the user back to search. Leave those entirely to the planner.
+  if (directoryShaped && !shoppingShaped) {
+    return null;
+  }
+
   if (query && steps < 6 && !searchSubmitted) {
     const boundRef = boundRefForValue(bindings, query);
-
-    // Directory / search_general with a confident binding: leave to planner
-    // unless the task is shopping-shaped (product param).
-    if (directoryShaped && !shoppingShaped && boundRef) {
-      return null;
-    }
 
     let field = null;
     if (boundRef) {
@@ -325,6 +326,18 @@ function normalizeShoppingFollowUp(text) {
   return out;
 }
 
+/**
+ * Whether a successful action means "search was launched" — planner or heuristic.
+ * Used so Wikipedia/directory sessions do not re-bootstrap after a result opens.
+ */
+function marksSearchSubmitted(action, result) {
+  if (!result?.ok || !action) return false;
+  if (action.type === 'submit') return true;
+  if (action.type !== 'click') return false;
+  const why = String(action.why || '');
+  return /lancer la recherche|soumettre|submit|rechercher|search/i.test(why);
+}
+
 module.exports = {
   detectCheapestIntent,
   findSearchField,
@@ -333,4 +346,5 @@ module.exports = {
   suggestShoppingAction,
   normalizeShoppingFollowUp,
   isFacetControl,
+  marksSearchSubmitted,
 };

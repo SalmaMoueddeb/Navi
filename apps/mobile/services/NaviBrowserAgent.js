@@ -64,11 +64,22 @@ import {
   estimateStepBudgetFromInstruction,
   goalShape,
 } from '@/services/calculations/estimateStepBudget';
+import {
+  canTakeAnotherStep,
+  charge,
+  chargeKind,
+  hitBudget,
+  RECOVERY_RESERVE,
+} from '@/services/calculations/stepAccounting';
+import { allComplete, updateSubGoals } from '@/services/calculations/subGoalProgress';
+import { rankResults, sampleLabels } from '@/services/calculations/resultSampling';
+import { shouldAnalyse } from '@/services/calculations/analysisPolicy';
 import { bindFields, boundRefForValue } from '@/services/calculations/fieldBinding';
 import {
   detectCheapestIntent,
   normalizeShoppingFollowUp,
   suggestShoppingAction,
+  marksSearchSubmitted,
 } from '@/services/calculations/shoppingHeuristics';
 import {
   actionKey,
@@ -264,7 +275,23 @@ export class NaviBrowserAgent {
     this._agent5Output = null;
     this._status = 'idle';
     this._lastMessage = null;
-    this._steps = 0;
+
+    // TWO COUNTERS, ONE CEILING EACH — see `_chargeStep`.
+    //
+    // There used to be one `_steps`, incremented before the action was
+    // evaluated, and the loop gated on it. So a recovery decided on the last
+    // step (`use_vision`, `retry_with_wait`) set its flag, `continue`d, and the
+    // `while` condition immediately threw it away: the run ended on `budget`
+    // having decided how to fix itself and never doing it.
+    //
+    // `_goalSteps` is work in service of the user's goal and is what `stepBudget`
+    // bounds. `_recoverySteps` is re-planning caused by an action that achieved
+    // nothing, and has its own small reserve.
+    this._goalSteps = 0;
+    this._recoverySteps = 0;
+    // Set when a recovery strategy is chosen, cleared by the next action that
+    // genuinely moved the page. Only while it is true may the reserve be spent.
+    this._recoveryPending = false;
 
     // --- the conversational half ---
     // Set only while the loop is parked inside `_awaitUserInput`. Its presence
@@ -344,6 +371,98 @@ export class NaviBrowserAgent {
     return ['done', 'awaiting_user', 'stuck', 'budget', 'blocked'].includes(this._status);
   }
 
+  /**
+   * Every step taken, for telemetry and for anything the user reads.
+   *
+   * DERIVED, NEVER A GATE. Callers that decide whether to keep going must
+   * compare `_goalSteps` against `stepBudget` — mixing recovery into that
+   * comparison is the bug this split exists to remove. This getter is here so
+   * the dozen log lines and status strings that only want "how much has
+   * happened" keep reading one number.
+   */
+  get _steps() {
+    return this._goalSteps + this._recoverySteps;
+  }
+
+  /**
+   * Charge one step to exactly one counter.
+   *
+   * THE INVARIANT: called once per action, and only AFTER the action's result
+   * has been evaluated. Charging before evaluation is what made recovery
+   * unaffordable — an action cannot be classified as goal work or recovery work
+   * until we know whether it moved the page.
+   *
+   * @param {'goal'|'recovery'} kind
+   */
+  _chargeStep(kind) {
+    const next = charge(
+      {
+        goalSteps: this._goalSteps,
+        recoverySteps: this._recoverySteps,
+        recoveryPending: this._recoveryPending,
+      },
+      kind
+    );
+    this._goalSteps = next.goalSteps;
+    this._recoverySteps = next.recoverySteps;
+    this._recoveryPending = next.recoveryPending;
+  }
+
+  /**
+   * Re-read the step list from what the page just did.
+   *
+   * DECIDED HERE, NOT BY THE PLANNER. `action.sub_goal` is the planner saying
+   * which step it believes it is on, and "have I finished?" is the question a
+   * model that has lost the plot answers wrongly — self-reinforcingly, since a
+   * step wrongly marked done is skipped forever. `subGoalProgress` uses only
+   * things that can be observed: where the page went, what Agent 6 says it is,
+   * and what the history records.
+   *
+   * Never fatal: progress tracking is an enhancement over a run that already
+   * worked without it.
+   */
+  _updateGoalProgress(beforeSnapshot, afterSnapshot) {
+    const goals = this._task?.subGoals;
+    if (!Array.isArray(goals) || goals.length === 0) return;
+
+    try {
+      const { subGoals, changed, current } = updateSubGoals(goals, {
+        beforeUrl: beforeSnapshot?.url || '',
+        afterUrl: afterSnapshot?.url || this.getCurrentUrl?.() || '',
+        targetSite: this._task?.targetSite || '',
+        analysis: this._analysis,
+        history: this._history,
+        snapshot: afterSnapshot || beforeSnapshot,
+        beforeElementCount: (beforeSnapshot?.elements || []).length,
+        afterElementCount: (afterSnapshot?.elements || []).length,
+      });
+
+      this._task.subGoals = subGoals;
+
+      if (changed) {
+        this._debug('sub_goal', {
+          done: subGoals.filter((goal) => goal.done).length,
+          total: subGoals.length,
+          current: current ? `${current.order}:${current.action}` : null,
+        });
+      }
+    } catch (error) {
+      this._debug('sub_goal_failed', {
+        error: String(error?.message || error).slice(0, 120),
+      });
+    }
+  }
+
+  /** Counter state in the shape `stepAccounting` expects. */
+  get _accounting() {
+    return {
+      goalSteps: this._goalSteps,
+      recoverySteps: this._recoverySteps,
+      recoveryPending: this._recoveryPending,
+      stepBudget: this.stepBudget,
+    };
+  }
+
   /** At least one recorded step succeeded — chat must not claim total failure. */
   get hadProgress() {
     return (this._history || []).some(
@@ -352,12 +471,39 @@ export class NaviBrowserAgent {
   }
 
   get state() {
-    const eta = remainingStepsHint(this._steps, this.stepBudget);
+    // Goal steps only: the hint answers "how much further", and recovery
+    // re-plans are not progress toward the goal.
+    const eta = remainingStepsHint(this._goalSteps, this.stepBudget);
     return {
       status: this._status,
       message: this._lastMessage,
       steps: this._steps,
       hadProgress: this.hadProgress,
+      // WHAT THE RUN LEFT BEHIND, for the sentence the user actually reads.
+      // `reportAgentOutcome` turns these into « J'ai trouvé "History of Rome".
+      // Il restait à ouvrir le premier lien » instead of « Navi a fait le
+      // maximum d'étapes prévues », which describes a counter rather than the
+      // page in front of them.
+      subGoals: this._task?.subGoals || null,
+      // Agent 6's reading when there is one, otherwise the device's own ranked
+      // links. In the boulanger run `/web/analyze` 502'd and then timed out, so
+      // `goal_progress` was null for the whole session — reporting nothing
+      // found is a property of the analyser being down, not of the page.
+      goalProgress:
+        this._analysis?.goal_progress ||
+        (this._lastSnapshot
+          ? {
+              page_state: null,
+              result_items: rankResults(this._lastSnapshot.elements || [], {
+                query:
+                  this._task?.parameters?.query ||
+                  this._task?.parameters?.produit ||
+                  this._task?.userGoal ||
+                  '',
+                limit: 5,
+              }),
+            }
+          : null),
       stepBudget: this.stepBudget,
       task: this._task,
       paused: this._paused,
@@ -482,16 +628,22 @@ export class NaviBrowserAgent {
     // been sent: short labels a person can read on screen. Still no
     // `main_content_text`, which is page prose and the field most likely to
     // carry something personal.
-    const resultSample = (live?.elements || [])
-      .filter(
-        (element) =>
-          element.tag === 'a' &&
-          element.label &&
-          element.label.trim().length >= 12 &&
-          element.inViewport !== false
-      )
-      .map((element) => element.label.trim().slice(0, 120))
-      .slice(0, 8);
+    // RANKED AGAINST THE QUERY, not taken in page order.
+    //
+    // The old rule was "the first 8 links of 12+ characters that are in the
+    // viewport", and on a Wikipedia search page that is the notice banner:
+    // the chat reported « J'ai trouvé "Wikipedia:Verifiability" et
+    // "Wikipedia:No original research" » while Ancient Rome, Roman Kingdom and
+    // Roman Republic sat below, unmentioned. Every part of the old rule was a
+    // proxy for "interesting" and none of it was about what the user asked.
+    const resultSample = sampleLabels(live?.elements || [], {
+      query:
+        this._task?.parameters?.query ||
+        this._task?.parameters?.produit ||
+        this._task?.userGoal ||
+        '',
+      limit: 8,
+    });
 
     return {
       // Live URL and title first: they are cheap, exact, and the two fields most
@@ -522,8 +674,8 @@ export class NaviBrowserAgent {
    *
    * `sessionId` separates instances. `seq` is monotonic per instance and never
    * resets, so it stays truthful when `_steps` legitimately goes backwards —
-   * `_resume` sets `_steps = 0` on every follow-up instruction, which is exactly
-   * the thing that made the original trace ambiguous.
+   * `_resume` zeroes both step counters on every follow-up instruction, which is
+   * exactly the thing that made the original trace ambiguous.
    */
   _debug(event, fields = {}) {
     this._seq += 1;
@@ -717,8 +869,13 @@ export class NaviBrowserAgent {
       const snapshot = await this._snapshotWhenReady('analysis', { quiet: true });
       if (!snapshot || snapshot.error || !snapshot.html) return null;
 
+      // WHAT AGENT 6 IS ASKED ABOUT. This used to be `taskDescription` — the
+      // enum, so Agent 6's prompt read "User context: search_general", which
+      // tells it nothing a URL would not. The user's own sentence is what makes
+      // "does this page answer the goal?" a question with an answer.
       const result = await analyzePage(snapshot, {
-        userIntent: this._task?.taskDescription || null,
+        userIntent: this._task?.userGoal || this._task?.taskDescription || null,
+        subGoals: this._task?.subGoals || [],
       });
       if (result?.ok && result.analysis) {
         this._analysisUrl = snapshot.url || this.getCurrentUrl?.() || null;
@@ -748,17 +905,45 @@ export class NaviBrowserAgent {
     if (!url) return;
     const prev = String(this._analysisUrl || '').trim();
     if (prev === url) return;
+
     if (!prev) {
       // First URL sighting — do not cancel the landing analysis already in flight.
       this._analysisUrl = url;
       if (!this._analysisPromise && this._analysis == null) {
+        this._analysisCount = (this._analysisCount || 0) + 1;
+        this._analysisAt = Date.now();
         this._analysisPromise = this._fetchAnalysis();
       }
       return;
     }
-    // Real navigation / in-site URL change.
-    this._analysis = null;
+
+    // NOT EVERY URL CHANGE IS A NEW PAGE. This used to re-analyse on any
+    // difference, and on a shop the URL changes when you sort or paginate — so
+    // Agent 6 burned the fast model tiers on pages it had already described,
+    // and every other agent, including the once-per-step planner, dropped to
+    // the slowest provider. See `analysisPolicy`.
+    const verdict = shouldAnalyse({
+      previousUrl: prev,
+      nextUrl: url,
+      lastAt: this._analysisAt || 0,
+      count: this._analysisCount || 0,
+    });
+
+    // The URL is recorded either way: not analysing it is a decision about this
+    // page, not a reason to keep asking about it.
     this._analysisUrl = url;
+
+    if (!verdict.analyse) {
+      this._debug('analysis_skipped', { reason: verdict.reason });
+      // The previous reading is kept rather than cleared. It describes the same
+      // kind of page, and a stale orientation beats none — `goal_progress` is
+      // recomputed on the device from the live snapshot regardless.
+      return;
+    }
+
+    this._analysis = null;
+    this._analysisCount = (this._analysisCount || 0) + 1;
+    this._analysisAt = Date.now();
     this._analysisPromise = this._fetchAnalysis();
   }
 
@@ -999,13 +1184,14 @@ export class NaviBrowserAgent {
       changed: typeof result?.changed === 'boolean' ? result.changed : null,
     });
 
-    // Shopping heuristic progress flags (history never stores typed characters).
-    if (result?.ok && action?.source === 'shopping_heuristic') {
-      if (action.type === 'type') this._shoppingQueryTyped = true;
-      if (
-        action.type === 'submit' ||
-        (action.type === 'click' && /lancer la recherche/i.test(String(action.why || '')))
-      ) {
+    // Search / shopping progress flags (history never stores typed characters).
+    // Planner-driven submit must count too — otherwise Wikipedia search_general
+    // keeps re-bootstraping after a successful result open.
+    if (result?.ok) {
+      if (action?.source === 'shopping_heuristic' && action.type === 'type') {
+        this._shoppingQueryTyped = true;
+      }
+      if (marksSearchSubmitted(action, result)) {
         this._shoppingSearchSubmitted = true;
       }
     }
@@ -1137,7 +1323,21 @@ export class NaviBrowserAgent {
     // the second instruction in a conversation gets whatever the first left,
     // and the fifth gets none — the budget exists to bound one goal, not a
     // whole session.
-    this._steps = 0;
+    this._goalSteps = 0;
+    this._recoverySteps = 0;
+    this._recoveryPending = false;
+    // THE STEP LIST BELONGED TO THE PREVIOUS INSTRUCTION, and must not survive
+    // into this one. It is not merely stale — by the time a follow-up arrives
+    // its steps are usually all `done`, and the loop stops as soon as
+    // `allComplete` is true. Keeping it would make « et filtre par prix » end
+    // instantly with "Navi a terminé", having done nothing.
+    //
+    // Cleared rather than recomputed because Agent 5 does not run again here:
+    // `_resume` re-enters on the page as it is, with only the raw instruction.
+    // No list is the honest state, and the loop falls back to the planner's own
+    // judgement of when it is finished — which is how it behaved before
+    // sub-goals existed.
+    if (this._task) this._task.subGoals = [];
     // Recompute the ceiling from THIS instruction. A session that opened as
     // « va sur X » (navigate → 3) must not keep that ceiling when the user then
     // asks to search for a hotel.
@@ -1176,6 +1376,15 @@ export class NaviBrowserAgent {
       typeableCount: Object.values(agent5Output?.parameters || {}).filter(
         (v) => typeof v === 'string' && v.trim()
       ).length,
+      // HOP 5 OF THE GOAL PLUMBING. `admitTask` rebuilds the task key by key,
+      // so a goal that arrived from Agent 5 and is absent here died on that
+      // boundary — which is silent, and looks exactly like a planner that did
+      // not understand. `sentSubGoals` vs `admittedSubGoals` says which side.
+      sentSubGoals: Array.isArray(agent5Output?.sub_goals)
+        ? agent5Output.sub_goals.length
+        : 0,
+      admittedSubGoals: admission.task?.subGoals?.length || 0,
+      hasUserGoal: !!admission.task?.userGoal,
     });
     if (!admission.admitted) {
       this._setStatus('refused', admission.message);
@@ -1186,7 +1395,9 @@ export class NaviBrowserAgent {
     this._agent5Output = agent5Output;
     this._analysis = analysis;
     this._history = [];
-    this._steps = 0;
+    this._goalSteps = 0;
+    this._recoverySteps = 0;
+    this._recoveryPending = false;
     this._stopped = false;
     this._paused = false;
     // A reused instance must not inherit the previous task's conversation: its
@@ -1197,6 +1408,10 @@ export class NaviBrowserAgent {
     this._userValueCount = 0;
     this._consecutiveWaits = 0;
     this._analysisUrl = analysis?.url || null;
+    // Per-session, like the step counters: a new task on a new site
+    // deserves a fresh look, whatever the last one spent.
+    this._analysisCount = analysis ? 1 : 0;
+    this._analysisAt = analysis ? Date.now() : 0;
     this._pendingUserInput = null;
     this._shoppingQueryTyped = false;
     this._shoppingSearchSubmitted = false;
@@ -1317,7 +1532,18 @@ export class NaviBrowserAgent {
     this._looping = true;
 
     try {
-      while (!this._stopped && this._steps < this.stepBudget) {
+      // THE CONDITION THAT USED TO DISCARD RECOVERIES.
+      //
+      // `this._steps < this.stepBudget` charged a no-op action to the goal
+      // budget and then refused to re-plan, so `use_vision` / `retry_with_wait`
+      // chosen on the final step never ran. A run could decide exactly how to
+      // fix itself and end anyway.
+      //
+      // The second clause is the reserve: while a recovery is outstanding, the
+      // loop may go round up to RECOVERY_RESERVE more times. `_chargeStep`
+      // clears `_recoveryPending` on the next action that actually moved the
+      // page, so this cannot become a standing extension of the budget.
+      while (!this._stopped && canTakeAnotherStep(this._accounting)) {
         await this._waitIfPaused();
         if (this._stopped) break;
 
@@ -1504,7 +1730,9 @@ export class NaviBrowserAgent {
         // because the user cannot tell it is spurious.
         if (
           !this._askedForMissingFields &&
-          this._steps === 0 &&
+          // "Before anything has been done to the page" — a recovery re-plan
+          // has not touched the form, so it must not close this window.
+          this._goalSteps === 0 &&
           binding.missing.length > 0 &&
           binding.bound.length > 0
         ) {
@@ -1539,7 +1767,7 @@ export class NaviBrowserAgent {
               offeredRetry: this._stuckOfferedRetry,
             });
             // Offer one retry instead of a dead-end handoff when budget remains.
-            if (!this._stuckOfferedRetry && this._steps < this.stepBudget - 1) {
+            if (!this._stuckOfferedRetry && this._goalSteps < this.stepBudget - 1) {
               this._stuckOfferedRetry = true;
               this._telemetry('user_manual_intervention', { reason: 'stuck' });
               const answer = await this._askUser(
@@ -1618,7 +1846,21 @@ export class NaviBrowserAgent {
             plan = await naviRequest('/api/v1/browser/plan', {
               method: 'POST',
               body: {
-                task: this._agent5Output,
+                // `_agent5Output` is the classification as it arrived and never
+                // changes. `subGoals` DOES — the device marks steps done from
+                // what actually happened on the page — so the live list is
+                // spread over the top. Sending the raw object alone would tell
+                // the planner, on every call, that nothing had been achieved
+                // yet, and it would re-plan step 1 forever. That is the same
+                // class of bug as the history shape that caused the fourteen
+                // -step mytek run.
+                //
+                // ALWAYS the device's list, including when it is EMPTY. A
+                // follow-up instruction clears it (`_resume`), and falling back
+                // to `_agent5Output.sub_goals` there would hand the planner the
+                // previous instruction's steps with every `done` flag reset —
+                // telling it to redo work the user already watched happen.
+                task: { ...this._agent5Output, sub_goals: this._task?.subGoals || [] },
                 page: {
                   url: snapshot.url || '',
                   title: snapshot.title || '',
@@ -1899,7 +2141,9 @@ export class NaviBrowserAgent {
                   this._currentAction = narrateAction(action, snapshot.elements || []);
                   const result = await this._performAction(action);
                   this._recordStep(action, result);
-                  this._steps += 1;
+                  // The corrected field is the action the user asked for, on the
+                  // ref the bindings say is right — goal work either way.
+                  this._chargeStep('goal');
                   if (result?.ok) {
                     noteFirstOk(this._metrics);
                     if (action.source === 'shopping_heuristic' && this._metrics) {
@@ -1993,7 +2237,11 @@ export class NaviBrowserAgent {
               changed: false,
               detail: 'same_url',
             });
-            this._steps += 1;
+            // `changed: false` — the planner asked to navigate somewhere we
+            // already are. Nothing moved, so this is recovery, not goal work;
+            // charging it to the goal budget spent the user's allowance on a
+            // no-op. Same reasoning as `silent_action` below.
+            this._chargeStep('recovery');
             this._consecutiveWaits = 0;
             // Not progress — leave unchangedStreak so fingerprint stall can fire.
             this._setStatus(
@@ -2005,7 +2253,7 @@ export class NaviBrowserAgent {
 
           this.navigate?.(action.url);
           this._recordStep(action, { ok: true, changed: true });
-          this._steps += 1;
+          this._chargeStep('goal');
           this._consecutiveWaits = 0;
           this._scrollRecoveryCount = 0;
           // Navigation is progress even before the next snapshot proves it.
@@ -2109,7 +2357,10 @@ export class NaviBrowserAgent {
 
         const result = await this._performAction(action);
         this._recordStep(action, result);
-        this._steps += 1;
+        // NOT CHARGED HERE. Which counter this belongs to depends on whether
+        // the page moved, and that is not known until `evaluateActionResult`
+        // below. Charging up front is precisely the bug: a no-op was billed to
+        // the goal budget and the recovery it triggered could not be afforded.
         this._clearProgress();
 
         if (result?.ok) {
@@ -2152,6 +2403,39 @@ export class NaviBrowserAgent {
           // new problem, and carrying counts across it would make the next
           // action look like a repeat of something that already worked.
           this._actionAttempts.clear();
+        }
+
+        // THE CHARGE, now that the outcome is known. An action needing a
+        // recovery strategy achieved nothing for the goal by definition, so it
+        // is billed to the reserve; anything else is goal work and retires any
+        // outstanding recovery claim.
+        const kind = chargeKind(postEval);
+        this._chargeStep(kind);
+
+        this._debug('charge', {
+          kind,
+          goalSteps: this._goalSteps,
+          budget: this.stepBudget,
+          recoverySteps: this._recoverySteps,
+          reserve: RECOVERY_RESERVE,
+        });
+
+        this._updateGoalProgress(snapshot, afterSnapshot);
+
+        // EVERY STEP THE USER ASKED FOR IS DONE.
+        //
+        // Checked here rather than left to the planner's `done`. The planner
+        // gets one more round trip to notice, and on the run that prompted this
+        // it did not notice at all — it saw a search box on a results page and
+        // proposed a search. Stopping on the observation costs nothing and
+        // cannot loop.
+        if (allComplete(this._task?.subGoals)) {
+          this._debug('goal_complete', {
+            steps: this._goalSteps,
+            subGoals: this._task.subGoals.length,
+          });
+          this._setStatus('done', 'Navi a terminé ce que vous avez demandé.');
+          break;
         }
 
         if (postEval.recovery?.needsStrategy) {
@@ -2237,7 +2521,9 @@ export class NaviBrowserAgent {
         await sleep(SETTLE_MS);
       }
 
-      if (!this._stopped && this._steps >= this.stepBudget && this._status === 'running') {
+      // Goal steps only: a run that spent its reserve getting unstuck and then
+      // finished has not hit the budget, and must not be reported as if it had.
+      if (!this._stopped && hitBudget(this._accounting) && this._status === 'running') {
         this._setStatus(
           'budget',
           'Navi a fait le maximum d’étapes prévues. La suite vous revient.'
@@ -2259,6 +2545,9 @@ export class NaviBrowserAgent {
       this._debug('loop_end', {
         status: this._status,
         steps: this._steps,
+        goalSteps: this._goalSteps,
+        recoverySteps: this._recoverySteps,
+        budget: this.stepBudget,
       });
     }
 
@@ -2267,6 +2556,31 @@ export class NaviBrowserAgent {
       message: this._lastMessage,
       steps: this._steps,
       hadProgress: this.hadProgress,
+      // WHAT THE RUN LEFT BEHIND, for the sentence the user actually reads.
+      // `reportAgentOutcome` turns these into « J'ai trouvé "History of Rome".
+      // Il restait à ouvrir le premier lien » instead of « Navi a fait le
+      // maximum d'étapes prévues », which describes a counter rather than the
+      // page in front of them.
+      subGoals: this._task?.subGoals || null,
+      // Agent 6's reading when there is one, otherwise the device's own ranked
+      // links. In the boulanger run `/web/analyze` 502'd and then timed out, so
+      // `goal_progress` was null for the whole session — reporting nothing
+      // found is a property of the analyser being down, not of the page.
+      goalProgress:
+        this._analysis?.goal_progress ||
+        (this._lastSnapshot
+          ? {
+              page_state: null,
+              result_items: rankResults(this._lastSnapshot.elements || [], {
+                query:
+                  this._task?.parameters?.query ||
+                  this._task?.parameters?.produit ||
+                  this._task?.userGoal ||
+                  '',
+                limit: 5,
+              }),
+            }
+          : null),
     };
   }
 }
