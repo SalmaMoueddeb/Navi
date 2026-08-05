@@ -1,66 +1,30 @@
-import { Ionicons } from '@expo/vector-icons';
 import { Tabs } from 'expo-router';
 
-import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts } from '@/constants/naviFonts';
+import NaviTabBar from '@/components/ui/NaviTabBar';
 
 /**
- * The tab bar is on screen on every tab, so it is the one piece of chrome that
- * must never be left on the old palette — an unthemed bar under a dark app is
- * the most visible way for dark mode to look half-finished.
+ * Four tabs, in the order the design fixes them: Browser, Chat, Scanner,
+ * Account.
  *
- * Its height follows `minTouchTarget`: these are the four controls the user
- * hits most often, so they are the ones an adaptation for imprecise motor
- * control most needs to grow.
+ * The bar itself is `components/ui/NaviTabBar` — a floating glass slab that
+ * screens scroll underneath — rather than the platform tab bar, so everything
+ * about its appearance (height, colours, the fact that it carries dots instead
+ * of icons, how it follows `minTouchTarget`) lives there. React Navigation
+ * still owns tab state, focus and the `tabPress` event; only the rendering is
+ * ours.
+ *
+ * LABELS STAY FRENCH. The design's copy is English throughout, but this app
+ * speaks French to its user — every voice prompt, error and narration is
+ * French, and `preferences.language` defaults to `fr`. Tab labels are content,
+ * not presentation, so they keep the words the product already uses.
  */
 export default function TabLayout() {
-  const { tokens } = useNaviTheme();
-  const { colors, minTouchTarget, font } = tokens;
-
   return (
-    <Tabs
-      screenOptions={{
-        headerShown: false,
-        tabBarActiveTintColor: colors.primary,
-        tabBarInactiveTintColor: colors.textMuted,
-        tabBarStyle: {
-          backgroundColor: colors.surface,
-          borderTopColor: colors.cardBorder,
-          height: minTouchTarget + 30,
-          paddingTop: 6,
-          paddingBottom: 6,
-        },
-        tabBarLabelStyle: { fontSize: font(11), fontFamily: NaviFonts.semibold },
-      }}
-    >
-      <Tabs.Screen
-        name="index"
-        options={{
-          title: 'Navigation',
-          tabBarIcon: ({ color }) => <Ionicons name="compass" size={24} color={color} />,
-        }}
-      />
-      <Tabs.Screen
-        name="navi"
-        options={{
-          title: 'Navi',
-          tabBarIcon: ({ color }) => <Ionicons name="chatbubble-ellipses" size={24} color={color} />,
-        }}
-      />
-      <Tabs.Screen
-        name="explore"
-        options={{
-          title: 'Scanner',
-          tabBarIcon: ({ color }) => <Ionicons name="scan" size={24} color={color} />,
-        }}
-      />
-      <Tabs.Screen
-        name="compte"
-        options={{
-          title: 'Compte',
-          tabBarIcon: ({ color }) => <Ionicons name="person" size={24} color={color} />,
-        }}
-      />
+    <Tabs screenOptions={{ headerShown: false }} tabBar={(props) => <NaviTabBar {...props} />}>
+      <Tabs.Screen name="index" options={{ title: 'Navigation' }} />
+      <Tabs.Screen name="navi" options={{ title: 'Navi' }} />
+      <Tabs.Screen name="explore" options={{ title: 'Scanner' }} />
+      <Tabs.Screen name="compte" options={{ title: 'Compte' }} />
     </Tabs>
   );
 }

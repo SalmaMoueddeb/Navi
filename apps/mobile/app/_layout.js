@@ -29,13 +29,20 @@ import { Stack, router } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, View } from 'react-native';
+import { useFonts } from 'expo-font';
 import {
-  useFonts,
-  PlusJakartaSans_400Regular,
-  PlusJakartaSans_500Medium,
-  PlusJakartaSans_600SemiBold,
-  PlusJakartaSans_700Bold,
-} from '@expo-google-fonts/plus-jakarta-sans';
+  Manrope_400Regular,
+  Manrope_500Medium,
+  Manrope_600SemiBold,
+  Manrope_700Bold,
+  Manrope_800ExtraBold,
+} from '@expo-google-fonts/manrope';
+import {
+  Sora_400Regular,
+  Sora_500Medium,
+  Sora_600SemiBold,
+  Sora_700Bold,
+} from '@expo-google-fonts/sora';
 
 // A hung Supabase/network call used to leave a black spinner forever — and wake
 // words never start because the mic only mounts after login.
@@ -400,14 +407,21 @@ function RootNavigator() {
 }
 
 export default function RootLayout() {
-  // The native splash (held open above) stays up until the brand typeface is
-  // ready too — otherwise every screen flashes in the system font first and
-  // visibly re-lays-out a moment later once PlusJakartaSans swaps in.
+  // The native splash (held open above) stays up until BOTH brand typefaces are
+  // ready — otherwise every screen flashes in the system font first and visibly
+  // re-lays-out a moment later once Sora and Manrope swap in. Sora is the
+  // display face and Manrope the body face; see constants/naviFonts.js for why
+  // the two jobs are not given to one family.
   const [fontsLoaded] = useFonts({
-    PlusJakartaSans_400Regular,
-    PlusJakartaSans_500Medium,
-    PlusJakartaSans_600SemiBold,
-    PlusJakartaSans_700Bold,
+    Sora_400Regular,
+    Sora_500Medium,
+    Sora_600SemiBold,
+    Sora_700Bold,
+    Manrope_400Regular,
+    Manrope_500Medium,
+    Manrope_600SemiBold,
+    Manrope_700Bold,
+    Manrope_800ExtraBold,
   });
 
   if (!fontsLoaded) return null;
