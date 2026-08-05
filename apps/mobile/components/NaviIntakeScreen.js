@@ -1,4 +1,5 @@
 import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
 import * as ImagePicker from 'expo-image-picker';
 import { useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -12,9 +13,17 @@ import {
   StatusBar,
   StyleSheet,
   Text, TextInput, TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { NaviRadii } from '@/app/naviDesignSystem';
+import GlassCard from './ui/GlassCard';
+import NaviChip from './ui/NaviChip';
+import NaviOrb from './ui/NaviOrb';
+import NaviScreenBackground from './ui/NaviScreenBackground';
+import { NAVI_TAB_BAR_SPACE } from './ui/NaviTabBar';
 import {
   getMessages,
   isSending,
@@ -25,7 +34,6 @@ import { submitUserTurn } from '@/services/NaviBrowserConversation';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { offerTask } from '@/services/naviTaskHandoff';
 import { admitTask } from '@/services/calculations/agentGuards';
-import NaviMascot, { NaviMini } from './NaviMascot';
 import NaviMessageBubble from './NaviMessageBubble';
 import naviVoice from './NaviVoice';
 
@@ -69,7 +77,15 @@ export default function NaviIntakeScreen() {
   const scrollRef = useRef(null);
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
-  const { colors } = tokens;
+  const { colors, gradients } = tokens;
+  const window = useWindowDimensions();
+
+  // One orb, four states, driven by what the screen already knows. The design
+  // makes the orb the primary status channel — but it is never the only one:
+  // the word beside it says the same thing.
+  const orbMode = isTyping ? 'thinking' : mood === 'happy' ? 'speaking' : mood === 'thinking' ? 'thinking' : 'idle';
+  const orbStatus = isTyping ? 'écrit…' : 'Ici, tranquillement';
+  const canSend = Boolean(inputText.trim() || attachedImage);
 
   /**
    * Hand Agent 5's full classification to the Navigator tab.
@@ -341,34 +357,37 @@ export default function NaviIntakeScreen() {
       {/* Follows the scheme, or dark mode renders black status text on a black
           bar and the top of the screen looks empty. */}
       <StatusBar barStyle={tokens.scheme === 'dark' ? 'light-content' : 'dark-content'} />
+      <NaviScreenBackground box={window} />
 
-      {/* Header */}
+      {/* Header — the orb, its name, and what it is doing. The design floats
+          this over the ground rather than sitting it on a bar, so there is no
+          divider: the header is just the first thing in the column. */}
       <View style={s.header}>
+        <NaviOrb size={40} mode={orbMode} />
         <View style={s.hLeft}>
-          <NaviMini size={36} style={s.hAvatar} />
-          <View>
-            <Text style={s.hName}>Navi</Text>
-            {/* The dot used to carry the state on colour alone — green and
-                amber are the same dot to a user with deuteranopia. The icon
-                shape is now the signal and the colour is the redundant
-                channel. */}
-            <View style={s.hStatus}>
-              <Ionicons
-                name={isTyping ? 'ellipsis-horizontal-circle' : 'checkmark-circle'}
-                size={12}
-                color={isTyping ? tokens.colors.warning : tokens.colors.success}
-              />
-              <Text style={s.hStatusText}>{isTyping ? 'écrit...' : 'en ligne'}</Text>
-            </View>
-          </View>
+          <Text style={s.hName}>Navi</Text>
+          {/* The status used to be carried by a coloured dot — green and amber
+              are the same dot to a user with deuteranopia. It is now a word,
+              with the orb's motion as the redundant channel. */}
+          <Text style={s.hStatusText}>{orbStatus}</Text>
         </View>
         <View style={s.hRight}>
-          <TouchableOpacity onPress={() => naviVoice.toggle()} style={s.soundBtn}>
-            <Ionicons name={naviVoice.isEnabled ? 'volume-high-outline' : 'volume-mute-outline'} size={18} color={colors.primary} />
+          <TouchableOpacity
+            onPress={() => naviVoice.toggle()}
+            style={s.headerBtn}
+            accessibilityRole="button"
+            accessibilityLabel={naviVoice.isEnabled ? 'Couper la voix' : 'Activer la voix'}
+          >
+            <Ionicons name={naviVoice.isEnabled ? 'volume-high' : 'volume-mute'} size={18} color={colors.accent} />
           </TouchableOpacity>
           {messages.length > 0 && (
-            <TouchableOpacity onPress={onReset} style={s.newBtn}>
-              <Ionicons name="create-outline" size={18} color={colors.primary} />
+            <TouchableOpacity
+              onPress={onReset}
+              style={s.headerBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Nouvelle conversation"
+            >
+              <Ionicons name="create-outline" size={18} color={colors.accent} />
             </TouchableOpacity>
           )}
         </View>
@@ -394,27 +413,9 @@ export default function NaviIntakeScreen() {
       >
         {messages.length === 0 && (
           <Animated.View style={[s.hero, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
-            <NaviMascot size={160} mood={mood} style={{}} />
+            <NaviOrb size={160} mode={orbMode} />
             <Text style={s.heroTitle}>Discute avec Navi</Text>
-            <Text style={s.heroSub}>Pose-moi n'importe quelle question{'\n'}ou envoie-moi une photo !</Text>
-            <View style={s.chips}>
-              {[
-                { e: '💡', t: 'Explique-moi la relativité' },
-                { e: '✍️', t: 'Écris-moi un poème' },
-                { e: '💻', t: 'Aide-moi avec du code' },
-                { e: '🌍', t: 'Traduis en anglais' },
-                { e: '📸', t: 'Analyse une photo', action: 'photo' },
-                { e: '🧮', t: 'Résous un problème de maths' },
-              ].map((c, i) => (
-                <TouchableOpacity key={i} style={s.chip} onPress={() => {
-                  if (c.action === 'photo') { pickImage(); }
-                  else { setInputText(c.t); }
-                }} activeOpacity={0.7}>
-                  <Text style={s.chipE}>{c.e}</Text>
-                  <Text style={s.chipT}>{c.t}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
+            <Text style={s.heroSub}>Pose-moi n&apos;importe quelle question{'\n'}ou envoie-moi une photo !</Text>
           </Animated.View>
         )}
 
@@ -424,34 +425,55 @@ export default function NaviIntakeScreen() {
         {messages.map(renderMsg)}
       </ScrollView>
 
-      {/* Image preview */}
-      {attachedImage && (
-        <View style={s.previewBar}>
-          <Image source={{ uri: attachedImage.uri }} style={s.previewImg} />
-          <View style={s.previewInfo}>
-            <Text style={s.previewLabel}>Image attachée</Text>
-            <Text style={s.previewHint}>Ajoute un message ou envoie directement</Text>
-          </View>
-          <TouchableOpacity onPress={removeImage} style={s.previewClose}>
-            <Ionicons name="close-circle" size={24} color={colors.error} />
-          </TouchableOpacity>
-        </View>
-      )}
+      {/* The bottom stack: suggestion chips, then the composer, both floating
+          clear of the tab bar rather than sitting on a bar of their own. */}
+      <View style={s.dock} pointerEvents="box-none">
+        {attachedImage && (
+          <GlassCard depth="base" radius={22} style={s.previewBar} contentStyle={s.previewRow}>
+            <Image source={{ uri: attachedImage.uri }} style={s.previewImg} />
+            <View style={s.previewInfo}>
+              <Text style={s.previewLabel}>Image attachée</Text>
+              <Text style={s.previewHint}>Ajoute un message ou envoie directement</Text>
+            </View>
+            <TouchableOpacity
+              onPress={removeImage}
+              style={s.previewClose}
+              accessibilityRole="button"
+              accessibilityLabel="Retirer l'image"
+            >
+              <Ionicons name="close-circle" size={24} color={colors.error} />
+            </TouchableOpacity>
+          </GlassCard>
+        )}
 
-      {/* Input */}
-      <View style={s.inputWrap}>
-        <View style={s.inputBar}>
+        {/* Every chip is one tap to a whole task — the lowest-effort input on
+            the screen, and the one a user who finds typing hard relies on. They
+            wrap rather than scroll so none of them can hide off-edge. */}
+        <View style={s.chips}>
+          {SUGGESTIONS.map((c, i) => (
+            <NaviChip
+              key={i}
+              label={c.label}
+              onPress={() => (c.action === 'photo' ? pickImage() : setInputText(c.label))}
+              accessibilityHint={
+                c.action === 'photo' ? 'Ouvre la caméra ou la galerie' : 'Place ce texte dans le message'
+              }
+            />
+          ))}
+        </View>
+
+        <GlassCard depth="base" radius={30} style={s.composerShell} contentStyle={s.composer}>
           <TouchableOpacity
             style={s.attachBtn}
             onPress={pickImage}
             accessibilityRole="button"
             accessibilityLabel="Ajouter une image"
           >
-            <Ionicons name="add-circle-outline" size={24} color={colors.primary} />
+            <Ionicons name="add-circle-outline" size={24} color={colors.accent} />
           </TouchableOpacity>
           <TextInput
             style={s.input}
-            placeholder="Envoyer un message..."
+            placeholder="Demande-moi ce que tu veux…"
             placeholderTextColor={colors.textMuted}
             value={inputText}
             onChangeText={setInputText}
@@ -460,27 +482,48 @@ export default function NaviIntakeScreen() {
             multiline
             maxLength={4000}
           />
-          <TouchableOpacity style={s.mic} accessibilityRole="button" accessibilityLabel="Dicter un message">
-            <Ionicons name="mic-outline" size={20} color={colors.textSecondary} />
-          </TouchableOpacity>
+          {/* The design's one filled control down here: a 42pt gradient disc.
+              Dictation is not duplicated into it — `NaviFloatingMic` is mounted
+              app-wide and owns the microphone on every screen, so a second mic
+              here would be a second, competing way to start listening. */}
           <TouchableOpacity
-            style={[s.send, (inputText.trim() || attachedImage) ? s.sendOn : {}]}
             onPress={onSend}
-            disabled={(!inputText.trim() && !attachedImage) || isTyping}
+            disabled={!canSend || isTyping}
             accessibilityRole="button"
             accessibilityLabel="Envoyer"
+            accessibilityState={{ disabled: !canSend || isTyping }}
+            style={s.actionDisc}
           >
-            <Ionicons
-              name="arrow-up"
-              size={18}
-              color={(inputText.trim() || attachedImage) ? colors.textOnPrimary : colors.textMuted}
-            />
+            <LinearGradient
+              colors={gradients.action}
+              locations={gradients.actionLocations}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 1 }}
+              style={[s.actionDiscFill, { opacity: canSend && !isTyping ? 1 : 0.45 }]}
+            >
+              <Ionicons name="arrow-up" size={19} color={colors.textOnPrimary} />
+            </LinearGradient>
           </TouchableOpacity>
-        </View>
+        </GlassCard>
       </View>
     </KeyboardAvoidingView>
   );
 }
+
+/**
+ * One-tap starting points. These are the same six the screen has always
+ * offered — five fill the composer, one opens the picker — restyled as the
+ * design's glass chips and moved from the empty state to a permanent row, so
+ * they are still reachable once a conversation is under way.
+ */
+const SUGGESTIONS = [
+  { label: 'Explique-moi la relativité' },
+  { label: 'Écris-moi un poème' },
+  { label: 'Aide-moi avec du code' },
+  { label: 'Traduis en anglais' },
+  { label: 'Analyse une photo', action: 'photo' },
+  { label: 'Résous un problème de maths' },
+];
 
 /**
  * Styles are built from the active tokens rather than declared as constants.
@@ -495,117 +538,90 @@ export default function NaviIntakeScreen() {
  * of the conversation is at 22.
  */
 function makeStyles(t) {
-  const { colors: c, font, minTouchTarget: tap } = t;
-  const control = Math.max(36, tap * 0.8);
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const control = Math.max(38, tap * 0.86);
 
   return StyleSheet.create({
-    container: { flex: 1, backgroundColor: c.background },
+    // Transparent: the ambient ground is drawn behind everything by
+    // NaviScreenBackground, and a background colour here would cover it.
+    container: { flex: 1, backgroundColor: 'transparent' },
+
     header: {
-      flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
-      paddingHorizontal: 16, paddingTop: Platform.OS === 'ios' ? 58 : 38, paddingBottom: 12,
-      backgroundColor: c.surface, borderBottomWidth: 1, borderBottomColor: c.cardBorder,
+      flexDirection: 'row', alignItems: 'center', gap: 11,
+      paddingHorizontal: 18, paddingTop: Platform.OS === 'ios' ? 54 : 38, paddingBottom: 14,
     },
-    hLeft: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-    hAvatar: { borderRadius: 20, overflow: 'hidden' },
-    hName: { fontSize: font(17), fontWeight: '600', color: c.textPrimary },
-    hStatus: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 1 },
-    hStatusText: { fontSize: font(12), color: c.textMuted },
+    hLeft: { flex: 1 },
+    hName: { ...NaviType.displaySm, fontSize: font(17), color: c.textPrimary },
+    hStatusText: {
+      ...NaviType.captionSm, fontSize: font(11.5), color: c.textMuted, marginTop: 1,
+    },
     hRight: { flexDirection: 'row', gap: 8 },
-    soundBtn: {
+    headerBtn: {
       width: control, height: control, borderRadius: control / 2,
-      backgroundColor: c.surfaceAlt, justifyContent: 'center', alignItems: 'center',
+      backgroundColor: sf.glass, borderWidth: StyleSheet.hairlineWidth * 2, borderColor: sf.glassBorder,
+      justifyContent: 'center', alignItems: 'center',
     },
-    newBtn: {
-      width: control, height: control, borderRadius: control / 2,
-      backgroundColor: c.surfaceAlt, justifyContent: 'center', alignItems: 'center',
-    },
+
     body: { flex: 1 },
     zoomPill: {
-      position: 'absolute', top: Platform.OS === 'ios' ? 108 : 88, alignSelf: 'center', zIndex: 20,
+      position: 'absolute', top: Platform.OS === 'ios' ? 104 : 88, alignSelf: 'center', zIndex: 20,
       flexDirection: 'row', alignItems: 'center', gap: 6,
-      paddingHorizontal: 12, minHeight: tap * 0.7, borderRadius: 999,
-      backgroundColor: c.surfaceAlt, borderWidth: 1, borderColor: c.cardBorder,
+      paddingHorizontal: 14, minHeight: Math.max(34, tap * 0.7), borderRadius: NaviRadii.pill,
+      backgroundColor: sf.glassStrong, borderWidth: StyleSheet.hairlineWidth * 2, borderColor: sf.glassStrongBorder,
     },
-    zoomPillText: { fontSize: font(12), fontWeight: '700', color: c.primary },
-    bodyC: { padding: 16, paddingBottom: 20 },
-    hero: { alignItems: 'center', paddingTop: 10 },
-    heroTitle: { fontSize: font(22), fontWeight: '700', color: c.textPrimary, marginTop: 8 },
+    zoomPillText: { fontFamily: NaviFonts.bold, fontSize: font(12), color: c.accent },
+
+    // Bottom padding clears the whole floating stack — chips, composer and the
+    // tab bar — so the last message is never hidden behind them.
+    bodyC: { paddingHorizontal: 18, paddingTop: 4, paddingBottom: NAVI_TAB_BAR_SPACE + 190 },
+    hero: { alignItems: 'center', paddingTop: 12 },
+    heroTitle: {
+      ...NaviType.displayLg, fontSize: font(27), lineHeight: font(30),
+      color: c.textPrimary, marginTop: 10,
+    },
     heroSub: {
-      fontSize: font(15), color: c.textSecondary, textAlign: 'center',
-      lineHeight: font(22), marginTop: 6,
+      ...NaviType.body, fontSize: font(15), lineHeight: font(23),
+      color: c.textSecondary, textAlign: 'center', marginTop: 8,
     },
-    chips: {
-      flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 28,
-      justifyContent: 'center', paddingHorizontal: 8,
+
+    dock: {
+      position: 'absolute', left: 14, right: 14,
+      bottom: NAVI_TAB_BAR_SPACE - 14, gap: 10,
     },
-    chip: {
-      flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: c.surface,
-      paddingHorizontal: 12, minHeight: tap, borderRadius: 20,
-      borderWidth: 1, borderColor: c.cardBorder,
-    },
-    chipE: { fontSize: font(15) },
-    chipT: { fontSize: font(12), color: c.textSecondary, fontWeight: '500' },
-    msgRow: { flexDirection: 'row', marginBottom: 12, alignItems: 'flex-end' },
-    naviRow: { justifyContent: 'flex-start' },
-    userRow: { justifyContent: 'flex-end' },
-    miniWrap: { marginRight: 8 },
-    bubble: { maxWidth: '80%', paddingHorizontal: 14, paddingVertical: 10, borderRadius: 20 },
-    naviBubble: {
-      backgroundColor: c.surface, borderBottomLeftRadius: 6,
-      borderWidth: 1, borderColor: c.cardBorder,
-    },
-    userBubble: { backgroundColor: c.primary, borderBottomRightRadius: 6 },
-    naviLabel: { fontSize: font(11), fontWeight: '600', color: c.primary, marginBottom: 2 },
-    bubbleText: { fontSize: font(15), lineHeight: font(22) },
-    naviText: { color: c.textPrimary },
-    userText: { color: c.textOnPrimary },
-    msgImage: { width: 200, height: 150, borderRadius: 12, marginBottom: 8 },
-    speakBtn: { marginTop: 6, alignSelf: 'flex-start', padding: 4, justifyContent: 'center' },
-    webTaskBtn: {
-      marginTop: 10,
-      alignSelf: 'stretch',
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 8,
-      backgroundColor: c.primary,
-      borderRadius: 12,
-      paddingHorizontal: 14,
-      paddingVertical: 10,
-    },
-    webTaskBtnText: {
-      color: '#FFFFFF',
-      fontWeight: '700',
-      fontSize: font(14),
-      flexShrink: 1,
-    },
-    dots: { flexDirection: 'row', gap: 6 },
-    dot: { width: 8, height: 8, borderRadius: 4, backgroundColor: c.primary },
-    previewBar: {
-      flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingVertical: 10,
-      backgroundColor: c.surface, borderTopWidth: 1, borderTopColor: c.cardBorder, gap: 12,
-    },
-    previewImg: { width: 56, height: 56, borderRadius: 12 },
+    chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+
+    previewBar: { marginBottom: 2 },
+    previewRow: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 10 },
+    previewImg: { width: 52, height: 52, borderRadius: NaviRadii.sm },
     previewInfo: { flex: 1 },
-    previewLabel: { fontSize: font(13), fontWeight: '600', color: c.textPrimary },
-    previewHint: { fontSize: font(11), color: c.textMuted, marginTop: 2 },
+    previewLabel: { fontFamily: NaviFonts.bold, fontSize: font(13), color: c.textPrimary },
+    previewHint: { fontFamily: NaviFonts.regular, fontSize: font(11), color: c.textMuted, marginTop: 2 },
     previewClose: { padding: 4 },
-    inputWrap: {
-      backgroundColor: c.surface, paddingHorizontal: 12, paddingTop: 8,
-      paddingBottom: Platform.OS === 'ios' ? 32 : 12,
-      borderTopWidth: 1, borderTopColor: c.cardBorder,
+
+    composerShell: {
+      shadowColor: sf.shadow, shadowOpacity: 0.3, shadowRadius: 22,
+      shadowOffset: { width: 0, height: 12 }, elevation: 8,
     },
-    inputBar: {
-      flexDirection: 'row', alignItems: 'flex-end', backgroundColor: c.surfaceAlt,
-      borderRadius: 24, paddingLeft: 6, paddingRight: 4, paddingVertical: 4,
+    composer: {
+      flexDirection: 'row', alignItems: 'flex-end', gap: 9,
+      paddingLeft: 10, paddingRight: 9, paddingVertical: 9,
     },
-    attachBtn: { width: control, height: control, borderRadius: control / 2, justifyContent: 'center', alignItems: 'center' },
-    input: { flex: 1, fontSize: font(15), color: c.textPrimary, paddingVertical: 8, maxHeight: font(100) },
-    mic: { width: control, height: control, borderRadius: control / 2, justifyContent: 'center', alignItems: 'center' },
-    send: {
-      width: control, height: control, borderRadius: control / 2,
-      justifyContent: 'center', alignItems: 'center', backgroundColor: c.surfaceAlt,
+    attachBtn: {
+      width: 38, height: 38, borderRadius: 19,
+      justifyContent: 'center', alignItems: 'center',
     },
-    sendOn: { backgroundColor: c.primary },
+    input: {
+      flex: 1, fontFamily: NaviFonts.medium, fontSize: font(14.5),
+      color: c.textPrimary, paddingVertical: 9, maxHeight: font(110),
+    },
+    actionDisc: {
+      width: 42, height: 42, borderRadius: 21,
+      shadowColor: sf.shadow, shadowOpacity: 0.5, shadowRadius: 13,
+      shadowOffset: { width: 0, height: 6 }, elevation: 6,
+    },
+    actionDiscFill: {
+      width: 42, height: 42, borderRadius: 21,
+      justifyContent: 'center', alignItems: 'center',
+    },
   });
 }

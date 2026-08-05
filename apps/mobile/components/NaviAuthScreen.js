@@ -7,6 +7,7 @@ import {
   KeyboardAvoidingView, Platform, ScrollView, StatusBar,
   StyleSheet,
   Text, TextInput, TouchableOpacity,
+  useWindowDimensions,
   View
 } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
@@ -24,13 +25,17 @@ import {
 } from '@/services/calculations/voiceAuthFlow';
 import { isNegative, markVoicePreferred } from '@/services/naviVoiceSession';
 import { correctAuthField } from '@/services/voice/correctUtterance';
-import NaviMascot from './NaviMascot';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { NaviRadii } from '@/app/naviDesignSystem';
+import NaviOrb from './ui/NaviOrb';
+import NaviScreenBackground from './ui/NaviScreenBackground';
 import naviVoice from './NaviVoice';
 
 const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
   const { tokens } = useNaviTheme();
   const { colors, gradients } = tokens;
   const s = useMemo(() => makeStyles(tokens), [tokens]);
+  const windowSize = useWindowDimensions();
 
   const [mode, setMode] = useState('login');
   const [email, setEmail] = useState('');
@@ -422,19 +427,24 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
   return (
     <KeyboardAvoidingView style={s.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <StatusBar barStyle={tokens.scheme === 'dark' ? 'light-content' : 'dark-content'} />
-      <LinearGradient
-        colors={[colors.background, colors.surfaceAlt, colors.surface]}
-        style={s.gradient}
-      >
+      <NaviScreenBackground box={windowSize} />
+      <View style={s.gradient}>
         <ScrollView contentContainerStyle={s.scroll} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
           <Animated.View style={[s.mascotWrap, { transform: [{ scale: mascotScale }] }]}>
-            <NaviMascot size={120} mood={mood} style={{}} />
+            {/* The orb's mode mirrors what Navi is doing in the voice guide, so
+                the same status channel works here as everywhere else. */}
+            <NaviOrb
+              size={130}
+              mode={
+                voiceGuiding ? 'listening' : mood === 'thinking' ? 'thinking' : mood === 'happy' ? 'speaking' : 'idle'
+              }
+            />
           </Animated.View>
 
-          {/* Speech bubble */}
-          <View style={s.speechBubble}>
+          {/* What Navi is saying — the same frosted bubble the chat uses, so the
+              voice guide reads as the same conversation, not a form hint. */}
+          <View style={s.speechBubble} accessibilityLiveRegion="polite">
             <Text style={s.speechText}>{naviMessage}</Text>
-            <View style={s.speechArrow} />
           </View>
 
           {/* Tabs */}
@@ -536,7 +546,7 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
             </View>
           </View>
         </ScrollView>
-      </LinearGradient>
+      </View>
     </KeyboardAvoidingView>
   );
 });
@@ -553,68 +563,124 @@ export default NaviAuthScreen;
  * hardcoding 44 would throw away the whole point of measuring.
  */
 function makeStyles(t) {
-  const { colors: c, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
 
   return StyleSheet.create({
     container: { flex: 1 },
     gradient: { flex: 1 },
-    scroll: { paddingHorizontal: 28, paddingTop: Platform.OS === 'ios' ? 70 : 50, paddingBottom: 40, alignItems: 'center' },
-    mascotWrap: { marginBottom: 8 },
+    scroll: {
+      paddingHorizontal: 26,
+      paddingTop: Platform.OS === 'ios' ? 64 : 46,
+      paddingBottom: 40,
+      alignItems: 'center',
+    },
+    mascotWrap: { marginBottom: 6 },
+
+    // Navi's own bubble, matching the chat's: frosted glass, 26pt with the
+    // corner nearest the speaker at 8pt.
     speechBubble: {
-      backgroundColor: c.surface, paddingHorizontal: 20, paddingVertical: 12, borderRadius: 20,
-      marginBottom: 24, maxWidth: '85%', borderWidth: 1, borderColor: c.cardBorder,
+      backgroundColor: sf.glass,
+      paddingHorizontal: 18,
+      paddingVertical: 15,
+      borderRadius: 26,
+      borderBottomLeftRadius: 8,
+      marginBottom: 22,
+      maxWidth: '92%',
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassBorder,
     },
-    speechText: { fontSize: font(15), color: c.textPrimary, textAlign: 'center', lineHeight: font(21) },
-    speechArrow: {
-      position: 'absolute', top: -8, alignSelf: 'center', width: 0, height: 0,
-      borderLeftWidth: 8, borderRightWidth: 8, borderBottomWidth: 8,
-      borderLeftColor: 'transparent', borderRightColor: 'transparent', borderBottomColor: c.surface,
+    speechText: {
+      ...NaviType.body,
+      fontSize: font(15),
+      color: c.textPrimary,
+      textAlign: 'center',
+      lineHeight: font(22),
     },
+
     tabs: {
-      flexDirection: 'row', backgroundColor: c.surfaceAlt, borderRadius: 14,
-      padding: 4, marginBottom: 24, width: '100%',
+      flexDirection: 'row',
+      gap: 6,
+      backgroundColor: sf.glassSoft,
+      borderRadius: 20,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassBorder,
+      padding: 5,
+      marginBottom: 22,
+      width: '100%',
     },
-    tab: { flex: 1, minHeight: tap, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
-    tabActive: { backgroundColor: c.surface, borderWidth: 1, borderColor: c.cardBorder },
-    tabText: { fontSize: font(14), fontWeight: '500', color: c.textSecondary },
-    tabTextActive: { color: c.primary, fontWeight: '700' },
-    form: { width: '100%', gap: 14 },
+    tab: {
+      flex: 1,
+      minHeight: Math.max(42, tap - 2),
+      borderRadius: 16,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    tabActive: {
+      backgroundColor: sf.glassStrong,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassStrongBorder,
+    },
+    tabText: { fontFamily: NaviFonts.semibold, fontSize: font(13.5), color: c.textSecondary },
+    tabTextActive: { fontFamily: NaviFonts.extrabold, color: c.accent },
+
+    form: { width: '100%', gap: 13 },
     voiceGuideBtn: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
       gap: 8,
       minHeight: tap,
-      paddingHorizontal: 16,
-      borderRadius: 14,
-      backgroundColor: c.surfaceAlt,
-      borderWidth: 1,
-      borderColor: c.primary,
+      paddingHorizontal: 18,
+      borderRadius: NaviRadii.pill,
+      backgroundColor: sf.glass,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: c.accent,
     },
     // Listening changes the icon as well as the fill, so the state is not
     // carried on colour alone.
     voiceGuideBtnActive: { backgroundColor: c.primary, borderColor: c.primary },
-    voiceGuideText: { color: c.primary, fontWeight: '700', fontSize: font(15) },
+    voiceGuideText: { fontFamily: NaviFonts.bold, color: c.accent, fontSize: font(14.5) },
     voiceGuideTextActive: { color: c.textOnPrimary },
+
     inputWrap: {
-      flexDirection: 'row', alignItems: 'center', backgroundColor: c.surface, borderRadius: 14,
-      paddingHorizontal: 14, borderWidth: 1, borderColor: c.cardBorder, minHeight: tap + 8,
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: sf.glass,
+      borderRadius: NaviRadii.lg,
+      paddingHorizontal: 16,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassBorder,
+      minHeight: tap + 10,
     },
     inputIcon: { marginRight: 10 },
-    input: { flex: 1, fontSize: font(15), color: c.textPrimary, paddingVertical: 14 },
+    input: {
+      flex: 1,
+      fontFamily: NaviFonts.medium,
+      fontSize: font(15),
+      color: c.textPrimary,
+      paddingVertical: 14,
+    },
     eyeBtn: { minWidth: tap, minHeight: tap, alignItems: 'center', justifyContent: 'center' },
     forgotBtn: { alignSelf: 'flex-end', minHeight: tap, justifyContent: 'center' },
-    forgotText: { fontSize: font(13), color: c.primary, fontWeight: '600' },
-    submitBtn: { minHeight: tap + 8, borderRadius: 14, alignItems: 'center', justifyContent: 'center' },
-    submitText: { color: '#fff', fontSize: font(16), fontWeight: '600' },
+    forgotText: { fontFamily: NaviFonts.bold, fontSize: font(13), color: c.accent },
+
+    submitBtn: {
+      minHeight: Math.max(56, tap + 8),
+      borderRadius: NaviRadii.pill,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    submitText: { color: '#fff', fontFamily: NaviFonts.bold, fontSize: font(16) },
+
     divider: { flexDirection: 'row', alignItems: 'center', gap: 12, marginVertical: 8 },
-    dividerLine: { flex: 1, height: 1, backgroundColor: c.cardBorder },
-    dividerText: { fontSize: font(13), color: c.textMuted },
-    socialRow: { flexDirection: 'row', justifyContent: 'center', gap: 16 },
+    dividerLine: { flex: 1, height: StyleSheet.hairlineWidth * 2, backgroundColor: sf.hairline },
+    dividerText: { fontFamily: NaviFonts.semibold, fontSize: font(12.5), color: c.textMuted },
+
+    socialRow: { flexDirection: 'row', justifyContent: 'center', gap: 14 },
     socialBtn: {
-      width: Math.max(52, tap), height: Math.max(52, tap), borderRadius: 14,
-      backgroundColor: c.surface, justifyContent: 'center', alignItems: 'center',
-      borderWidth: 1, borderColor: c.cardBorder,
+      width: Math.max(54, tap), height: Math.max(54, tap), borderRadius: NaviRadii.md,
+      backgroundColor: sf.glass, justifyContent: 'center', alignItems: 'center',
+      borderWidth: StyleSheet.hairlineWidth * 2, borderColor: sf.glassBorder,
     },
   });
 }

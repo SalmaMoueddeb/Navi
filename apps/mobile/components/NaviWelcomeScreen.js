@@ -1,19 +1,27 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, Animated, Easing,
-  StatusBar, Platform,
+  StatusBar, Platform, useWindowDimensions,
 } from 'react-native';
-import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import NaviMascot from './NaviMascot';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import GradientButton from './ui/GradientButton';
+import NaviOrb from './ui/NaviOrb';
+import NaviScreenBackground from './ui/NaviScreenBackground';
 import naviVoice from './NaviVoice';
 
 /**
  * The first screen anyone sees — and, since the mini-games now run before
  * login, the last one shown before we know anything about the user at all. It
  * therefore has to be readable on the accessible defaults alone.
+ *
+ * This is the design's first onboarding beat: the orb at its largest, the
+ * product introducing itself in the first person, and exactly one thing to
+ * press. Nothing asks the user to classify themselves — that is the whole
+ * argument of the product, and putting a disability picker here would
+ * contradict the sentence directly underneath it.
  */
 export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
   const fadeAnim = useRef(new Animated.Value(0)).current;
@@ -21,8 +29,9 @@ export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
   const btnAnim = useRef(new Animated.Value(0)).current;
 
   const { tokens } = useNaviTheme();
-  const { colors, gradients, reduceMotion, minTouchTarget } = tokens;
+  const { colors, reduceMotion } = tokens;
   const s = useMemo(() => makeStyles(tokens), [tokens]);
+  const window = useWindowDimensions();
 
   useEffect(() => {
     if (reduceMotion) {
@@ -58,7 +67,8 @@ export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
   };
 
   return (
-    <LinearGradient colors={s.screenGradient} style={s.container}>
+    <View style={s.container}>
+      <NaviScreenBackground box={window} />
       <StatusBar barStyle={tokens.scheme === 'dark' ? 'light-content' : 'dark-content'} />
 
       <TouchableOpacity
@@ -71,34 +81,38 @@ export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
         accessibilityLabel={naviVoice.isEnabled ? 'Couper le son' : 'Activer le son'}
       >
         <Ionicons
-          name={naviVoice.isEnabled ? 'volume-high-outline' : 'volume-mute-outline'}
-          size={22}
-          color={colors.primary}
+          name={naviVoice.isEnabled ? 'volume-high' : 'volume-mute'}
+          size={20}
+          color={colors.accent}
         />
       </TouchableOpacity>
 
-      <View style={s.deco1} />
-      <View style={s.deco2} />
-      <View style={s.deco3} />
+      {/* The design's step indicator. Three beats: hello, the mini-games, then
+          the account. This is the first. */}
+      <View style={s.dots}>
+        {[0, 1, 2].map((i) => (
+          <View key={i} style={[s.dot, i === 0 ? s.dotActive : null]} />
+        ))}
+      </View>
 
       <Animated.View style={[s.content, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
-        <NaviMascot size={180} mood="excited" style={{}} />
+        <NaviOrb size={188} mode="idle" />
 
         <Text style={s.title}>Salut, moi c&apos;est Navi !</Text>
         <Text style={s.subtitle}>
-          Je suis ton assistant personnel.{'\n'}
-          Je rends le web accessible et adapté{'\n'}
-          à tes besoins. Prêt à commencer ?
+          Je ne vais pas te demander de choisir un handicap, ni de fouiller dans un menu de
+          réglages. Je regarde simplement comment tu aimes te servir des choses — et je réorganise
+          le web autour de ça.
         </Text>
 
         <View style={s.features}>
           {[
-            { emoji: '🔍', text: 'Adapte les sites web' },
-            { emoji: '🎨', text: "Personnalise l'affichage" },
-            { emoji: '🗣️', text: 'Guidage vocal' },
+            { icon: 'globe-outline', text: 'Adapte les sites web' },
+            { icon: 'color-palette-outline', text: "Personnalise l'affichage" },
+            { icon: 'mic-outline', text: 'Guidage vocal' },
           ].map((f) => (
             <View key={f.text} style={s.featureRow}>
-              <Text style={s.featureEmoji}>{f.emoji}</Text>
+              <Ionicons name={f.icon} size={17} color={colors.accent} />
               <Text style={s.featureText}>{f.text}</Text>
             </View>
           ))}
@@ -106,79 +120,75 @@ export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
       </Animated.View>
 
       <Animated.View style={[s.bottomSection, { opacity: btnAnim }]}>
-        <TouchableOpacity
+        <GradientButton
+          label="C'est parti !"
           onPress={handleGetStarted}
-          activeOpacity={0.85}
-          accessibilityRole="button"
-          accessibilityLabel="Commencer"
-        >
-          <LinearGradient
-            colors={gradients.ethereal}
-            start={{ x: 0, y: 0 }}
-            end={{ x: 1, y: 0 }}
-            style={[s.btn, { minHeight: minTouchTarget }]}
-          >
-            <Text style={s.btnText}>C&apos;est parti !</Text>
-          </LinearGradient>
-        </TouchableOpacity>
+          accessibilityHint="Commence les quatre mini-jeux, environ deux minutes"
+        />
         {onSkipToAuth ? (
           <TouchableOpacity
             onPress={() => {
               naviVoice.stop();
               onSkipToAuth();
             }}
-            style={{ marginTop: 12, minHeight: minTouchTarget, justifyContent: 'center' }}
+            style={s.skip}
             accessibilityRole="button"
             accessibilityLabel="Aller à la connexion"
           >
-            <Text style={[s.terms, { textDecorationLine: 'underline' }]}>
-              Déjà un compte ? Connexion
-            </Text>
+            <Text style={s.skipText}>Déjà un compte ? Connexion</Text>
           </TouchableOpacity>
         ) : null}
         <Text style={s.terms}>Dis « Hey Navi » ou appuie pour continuer</Text>
       </Animated.View>
-    </LinearGradient>
+    </View>
   );
 }
 
 function makeStyles(t) {
-  const { colors: c, font, scheme } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
 
-  return {
-    // The soft wash behind the welcome. In dark it collapses towards the base
-    // surface rather than inverting to a bright one.
-    screenGradient:
-      scheme === 'dark'
-        ? [c.background, c.surface, c.surfaceAlt]
-        : [c.background, c.surfaceAlt, c.surface],
+  return StyleSheet.create({
+    container: { flex: 1 },
+    content: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 26 },
+    soundBtn: {
+      position: 'absolute', top: Platform.OS === 'ios' ? 58 : 38, right: 20, zIndex: 10,
+      width: Math.max(44, tap), height: Math.max(44, tap),
+      borderRadius: Math.max(44, tap) / 2,
+      backgroundColor: sf.glass,
+      justifyContent: 'center', alignItems: 'center',
+      borderWidth: StyleSheet.hairlineWidth * 2, borderColor: sf.glassBorder,
+    },
 
-    ...StyleSheet.create({
-      container: { flex: 1 },
-      content: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 32 },
-      soundBtn: {
-        position: 'absolute', top: Platform.OS === 'ios' ? 58 : 38, right: 20, zIndex: 10,
-        width: Math.max(44, t.minTouchTarget), height: Math.max(44, t.minTouchTarget),
-        borderRadius: Math.max(44, t.minTouchTarget) / 2,
-        backgroundColor: c.surface,
-        justifyContent: 'center', alignItems: 'center',
-        borderWidth: 1, borderColor: c.cardBorder,
-      },
-      // Decorative only — never the sole carrier of anything, so they stay at
-      // low opacity and are hidden from assistive technology by having no text.
-      deco1: { position: 'absolute', top: -40, right: -40, width: 160, height: 160, borderRadius: 80, backgroundColor: c.glowPurple },
-      deco2: { position: 'absolute', bottom: 100, left: -60, width: 200, height: 200, borderRadius: 100, backgroundColor: c.glowPink },
-      deco3: { position: 'absolute', top: 120, left: -30, width: 80, height: 80, borderRadius: 40, backgroundColor: c.glowBlue },
-      title: { fontSize: font(28), fontWeight: '700', color: c.textPrimary, marginTop: 16, textAlign: 'center' },
-      subtitle: { fontSize: font(16), color: c.textSecondary, textAlign: 'center', lineHeight: font(24), marginTop: 10 },
-      features: { marginTop: 32, gap: 14 },
-      featureRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-      featureEmoji: { fontSize: font(20) },
-      featureText: { fontSize: font(15), color: c.textSecondary, fontWeight: '500' },
-      bottomSection: { paddingHorizontal: 32, paddingBottom: Platform.OS === 'ios' ? 50 : 30 },
-      btn: { paddingVertical: 16, borderRadius: 16, alignItems: 'center', justifyContent: 'center' },
-      btnText: { color: '#fff', fontSize: font(17), fontWeight: '600' },
-      terms: { fontSize: font(12), color: c.textMuted, textAlign: 'center', marginTop: 12 },
-    }),
-  };
+    dots: {
+      position: 'absolute', top: Platform.OS === 'ios' ? 74 : 54, left: 26,
+      flexDirection: 'row', gap: 6, zIndex: 5,
+    },
+    dot: { height: 4, width: 10, borderRadius: 999, backgroundColor: sf.barIdle },
+    dotActive: { width: 26, backgroundColor: c.accent },
+
+    title: {
+      ...NaviType.displayXL,
+      fontSize: font(34), lineHeight: font(36),
+      color: c.textPrimary, marginTop: 18, textAlign: 'center',
+    },
+    subtitle: {
+      fontFamily: NaviFonts.regular, fontSize: font(15),
+      color: c.textSecondary, textAlign: 'center',
+      lineHeight: font(23), marginTop: 14,
+    },
+    features: { marginTop: 30, gap: 13 },
+    featureRow: { flexDirection: 'row', alignItems: 'center', gap: 11 },
+    featureText: { fontFamily: NaviFonts.semibold, fontSize: font(14.5), color: c.textSecondary },
+
+    bottomSection: { paddingHorizontal: 26, paddingBottom: Platform.OS === 'ios' ? 44 : 30 },
+    skip: { marginTop: 10, minHeight: tap, justifyContent: 'center' },
+    skipText: {
+      fontFamily: NaviFonts.bold, fontSize: font(13),
+      color: c.textSecondary, textAlign: 'center', textDecorationLine: 'underline',
+    },
+    terms: {
+      fontFamily: NaviFonts.regular, fontSize: font(12),
+      color: c.textMuted, textAlign: 'center', marginTop: 12,
+    },
+  });
 }
