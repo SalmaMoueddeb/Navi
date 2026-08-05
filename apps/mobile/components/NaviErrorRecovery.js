@@ -15,6 +15,9 @@ import {
   View,
 } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { NaviRadii } from '@/app/naviDesignSystem';
+import NaviScreenBackground from './ui/NaviScreenBackground';
 
 /**
  * Error classification and recovery strategies
@@ -199,8 +202,11 @@ export default function NaviErrorRecovery({
 
   return (
     <View style={s.container}>
+      {/* The full-screen variant owns its own ground — it replaces a screen
+          rather than floating over one, so nothing else is drawing it. */}
+      <NaviScreenBackground />
       <View style={s.content}>
-        <View style={[s.iconContainer, { backgroundColor: colors.error + '15' }]}>
+        <View style={s.iconContainer}>
           <Ionicons name={strategy.icon} size={48} color={colors.error} />
         </View>
 
@@ -251,17 +257,38 @@ export default function NaviErrorRecovery({
   );
 }
 
+/**
+ * Two shapes, one visual language.
+ *
+ * `banner` sits between the address bar and a live page, so it is glass over
+ * content — the same material as the address bar directly above it, floating
+ * rather than a full-width strip.
+ *
+ * The full-screen variant is the ambient ground with the message centred on it.
+ * Error codes and technical detail stay monospace throughout: they are strings
+ * to be copied or read back, not sentences.
+ */
 function makeStyles(t) {
-  const { colors: c, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const mono = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
+
   return StyleSheet.create({
     banner: {
-      backgroundColor: c.surface,
-      borderBottomWidth: 1,
-      borderBottomColor: c.cardBorder,
-      paddingHorizontal: 12,
-      paddingVertical: 10,
-      gap: 8,
+      backgroundColor: sf.glassStrong,
+      borderRadius: 22,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: c.error,
+      marginHorizontal: 14,
+      marginBottom: 8,
+      paddingHorizontal: 14,
+      paddingVertical: 12,
+      gap: 10,
       zIndex: 20,
+      shadowColor: sf.shadow,
+      shadowOpacity: 0.3,
+      shadowRadius: 18,
+      shadowOffset: { width: 0, height: 8 },
+      elevation: 6,
     },
     bannerRow: {
       flexDirection: 'row',
@@ -270,14 +297,14 @@ function makeStyles(t) {
     },
     bannerTitle: {
       flex: 1,
+      fontFamily: NaviFonts.bold,
       fontSize: font(13),
-      fontWeight: '600',
       color: c.textPrimary,
     },
     bannerCode: {
       fontSize: font(11),
       color: c.textMuted,
-      fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+      fontFamily: mono,
     },
     bannerActions: {
       flexDirection: 'row',
@@ -288,35 +315,35 @@ function makeStyles(t) {
       flexDirection: 'row',
       alignItems: 'center',
       gap: 6,
-      paddingHorizontal: 12,
+      paddingHorizontal: 15,
       paddingVertical: 8,
-      borderRadius: 12,
+      borderRadius: NaviRadii.pill,
       minHeight: Math.min(tap, 40),
     },
     bannerBtnPrimary: {
       backgroundColor: c.primary,
     },
     bannerBtnSecondary: {
-      backgroundColor: c.surfaceAlt || c.background,
-      borderWidth: 1,
-      borderColor: c.cardBorder,
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
     },
     bannerBtnPrimaryText: {
       color: c.textOnPrimary,
       fontSize: font(12),
-      fontWeight: '700',
+      fontFamily: NaviFonts.bold,
     },
     bannerBtnSecondaryText: {
       color: c.textPrimary,
       fontSize: font(12),
-      fontWeight: '600',
+      fontFamily: NaviFonts.semibold,
     },
+
     container: {
       flex: 1,
-      backgroundColor: c.background,
       justifyContent: 'center',
       alignItems: 'center',
-      padding: 24,
+      padding: 26,
     },
     content: {
       width: '100%',
@@ -330,35 +357,41 @@ function makeStyles(t) {
       alignItems: 'center',
       justifyContent: 'center',
       marginBottom: 24,
+      backgroundColor: sf.glass,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassBorder,
     },
     title: {
-      fontSize: font(22),
-      fontWeight: '700',
+      ...NaviType.displayLg,
+      fontSize: font(24),
+      lineHeight: font(28),
       color: c.textPrimary,
       textAlign: 'center',
       marginBottom: 12,
     },
     description: {
-      fontSize: font(16),
+      fontFamily: NaviFonts.regular,
+      fontSize: font(15),
       color: c.textSecondary,
       textAlign: 'center',
-      lineHeight: font(24),
+      lineHeight: font(23),
       marginBottom: 16,
     },
     technicalDetail: {
-      fontSize: font(14),
+      fontSize: font(13),
       color: c.textMuted,
       textAlign: 'center',
       marginBottom: 16,
       paddingHorizontal: 16,
-      paddingVertical: 8,
-      backgroundColor: c.surfaceAlt,
-      borderRadius: 8,
-      fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+      paddingVertical: 10,
+      backgroundColor: sf.glassSoft,
+      borderRadius: NaviRadii.md,
+      overflow: 'hidden',
+      fontFamily: mono,
     },
     actions: {
       width: '100%',
-      gap: 12,
+      gap: 10,
       marginTop: 8,
     },
     actionButton: {
@@ -366,38 +399,38 @@ function makeStyles(t) {
       alignItems: 'center',
       justifyContent: 'center',
       gap: 10,
-      minHeight: Math.max(tap, 52),
+      minHeight: Math.max(tap, 56),
       paddingHorizontal: 24,
-      borderRadius: 16,
+      borderRadius: NaviRadii.pill,
     },
     actionButtonPrimary: {
       backgroundColor: c.primary,
-      shadowColor: c.primary,
-      shadowOpacity: 0.3,
-      shadowRadius: 8,
-      shadowOffset: { width: 0, height: 4 },
+      shadowColor: sf.shadow,
+      shadowOpacity: 0.4,
+      shadowRadius: 18,
+      shadowOffset: { width: 0, height: 12 },
       elevation: 4,
     },
     actionButtonPrimaryText: {
       color: c.textOnPrimary,
       fontSize: font(16),
-      fontWeight: '700',
+      fontFamily: NaviFonts.bold,
     },
     actionButtonSecondary: {
-      backgroundColor: c.surface,
-      borderWidth: 1.5,
-      borderColor: c.cardBorder,
+      backgroundColor: sf.glass,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassStrongBorder,
     },
     actionButtonSecondaryText: {
-      color: c.textPrimary,
+      color: c.textSecondary,
       fontSize: font(16),
-      fontWeight: '600',
+      fontFamily: NaviFonts.bold,
     },
     errorCode: {
       fontSize: font(12),
       color: c.textMuted,
       marginTop: 24,
-      fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
+      fontFamily: mono,
     },
   });
 }

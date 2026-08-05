@@ -6,6 +6,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { useEffect, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Switch, Text, View } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { NaviRadii } from '@/app/naviDesignSystem';
 import naviNarrator from '@/services/NaviNarrator';
 import {
   getVoicePreferences,
@@ -31,7 +33,7 @@ function nearest(steps, value) {
 
 export default function VoiceSettingsPanel() {
   const { tokens } = useNaviTheme();
-  const { colors, font, minTouchTarget } = tokens;
+  const { colors, surfaces, font, minTouchTarget } = tokens;
   const s = useMemo(() => makeStyles(tokens), [tokens]);
   const [prefs, setPrefs] = useState(getVoicePreferences());
 
@@ -52,9 +54,9 @@ export default function VoiceSettingsPanel() {
   };
 
   return (
-    <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.cardBorder }]}>
+    <View style={[s.card, { backgroundColor: surfaces.glass, borderColor: surfaces.glassBorder }]}>
       <View style={s.header}>
-        <Ionicons name="mic-outline" size={20} color={colors.primary} />
+        <Ionicons name="mic" size={19} color={colors.accent} />
         <Text style={[s.title, { color: colors.textPrimary, fontSize: font(16) }]}>
           Paramètres vocaux
         </Text>
@@ -66,6 +68,7 @@ export default function VoiceSettingsPanel() {
         value={prefs.voiceEnabled !== false}
         onChange={(voiceEnabled) => update({ voiceEnabled })}
         colors={colors}
+        surfaces={surfaces}
         font={font}
         minTouchTarget={minTouchTarget}
       />
@@ -75,6 +78,7 @@ export default function VoiceSettingsPanel() {
         value={prefs.narratorEnabled !== false}
         onChange={(narratorEnabled) => update({ narratorEnabled })}
         colors={colors}
+        surfaces={surfaces}
         font={font}
         minTouchTarget={minTouchTarget}
       />
@@ -84,12 +88,13 @@ export default function VoiceSettingsPanel() {
         value={prefs.autoConversation !== false}
         onChange={(autoConversation) => update({ autoConversation })}
         colors={colors}
+        surfaces={surfaces}
         font={font}
         minTouchTarget={minTouchTarget}
         isLast={false}
       />
 
-      <Text style={[s.sectionLabel, { color: colors.textSecondary, fontSize: font(13) }]}>
+      <Text style={[s.sectionLabel, { color: colors.accent }]}>
         Niveau de détail du narrateur
       </Text>
       <View style={s.choices}>
@@ -103,8 +108,8 @@ export default function VoiceSettingsPanel() {
                 s.choice,
                 {
                   minHeight: minTouchTarget,
-                  borderColor: active ? colors.primary : colors.cardBorder,
-                  backgroundColor: active ? colors.primary : 'transparent',
+                  borderColor: active ? colors.primary : surfaces.glassSoftBorder,
+                  backgroundColor: active ? colors.primary : surfaces.glassSoft,
                 },
               ]}
               accessibilityRole="radio"
@@ -113,7 +118,7 @@ export default function VoiceSettingsPanel() {
               <Text
                 style={{
                   color: active ? colors.textOnPrimary : colors.textSecondary,
-                  fontWeight: active ? '700' : '500',
+                  fontFamily: active ? NaviFonts.bold : NaviFonts.semibold,
                   fontSize: font(13),
                 }}
               >
@@ -124,7 +129,7 @@ export default function VoiceSettingsPanel() {
         })}
       </View>
 
-      <Text style={[s.sectionLabel, { color: colors.textSecondary, fontSize: font(13) }]}>
+      <Text style={[s.sectionLabel, { color: colors.accent }]}>
         Vitesse de parole
       </Text>
       <View style={s.choices}>
@@ -138,8 +143,8 @@ export default function VoiceSettingsPanel() {
                 s.choice,
                 {
                   minHeight: minTouchTarget,
-                  borderColor: active ? colors.primary : colors.cardBorder,
-                  backgroundColor: active ? colors.primary : 'transparent',
+                  borderColor: active ? colors.primary : surfaces.glassSoftBorder,
+                  backgroundColor: active ? colors.primary : surfaces.glassSoft,
                 },
               ]}
             >
@@ -147,7 +152,7 @@ export default function VoiceSettingsPanel() {
                 style={{
                   color: active ? colors.textOnPrimary : colors.textSecondary,
                   fontSize: font(13),
-                  fontWeight: active ? '700' : '500',
+                  fontFamily: active ? NaviFonts.bold : NaviFonts.semibold,
                 }}
               >
                 {rate.toFixed(2)}x
@@ -157,7 +162,7 @@ export default function VoiceSettingsPanel() {
         })}
       </View>
 
-      <Text style={[s.sectionLabel, { color: colors.textSecondary, fontSize: font(13) }]}>
+      <Text style={[s.sectionLabel, { color: colors.accent }]}>
         Hauteur de voix
       </Text>
       <View style={s.choices}>
@@ -171,8 +176,8 @@ export default function VoiceSettingsPanel() {
                 s.choice,
                 {
                   minHeight: minTouchTarget,
-                  borderColor: active ? colors.primary : colors.cardBorder,
-                  backgroundColor: active ? colors.primary : 'transparent',
+                  borderColor: active ? colors.primary : surfaces.glassSoftBorder,
+                  backgroundColor: active ? colors.primary : surfaces.glassSoft,
                 },
               ]}
             >
@@ -180,7 +185,7 @@ export default function VoiceSettingsPanel() {
                 style={{
                   color: active ? colors.textOnPrimary : colors.textSecondary,
                   fontSize: font(13),
-                  fontWeight: active ? '700' : '500',
+                  fontFamily: active ? NaviFonts.bold : NaviFonts.semibold,
                 }}
               >
                 {pitch.toFixed(1)}
@@ -202,7 +207,7 @@ export default function VoiceSettingsPanel() {
         accessibilityRole="button"
         accessibilityLabel="Tester la voix"
       >
-        <Text style={{ color: colors.textOnPrimary, fontWeight: '700', fontSize: font(15) }}>
+        <Text style={{ color: colors.textOnPrimary, fontFamily: NaviFonts.bold, fontSize: font(15) }}>
           Tester la voix
         </Text>
       </Pressable>
@@ -210,56 +215,77 @@ export default function VoiceSettingsPanel() {
   );
 }
 
-function Toggle({ label, hint, value, onChange, colors, font, minTouchTarget, isLast = false }) {
+function Toggle({ label, hint, value, onChange, colors, surfaces, font, minTouchTarget, isLast = false }) {
   return (
     <View
       style={[
         {
           minHeight: minTouchTarget,
-          paddingVertical: 12,
-          borderBottomWidth: isLast ? 0 : 1,
-          borderBottomColor: colors.cardBorder,
+          paddingVertical: 13,
+          borderBottomWidth: isLast ? 0 : StyleSheet.hairlineWidth * 2,
+          borderBottomColor: surfaces.hairline,
         },
       ]}
     >
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-        <Text style={{ color: colors.textPrimary, fontSize: font(15), flex: 1, paddingRight: 12 }}>
+        <Text
+          style={{
+            color: colors.textPrimary,
+            fontFamily: NaviFonts.bold,
+            fontSize: font(14),
+            flex: 1,
+            paddingRight: 12,
+          }}
+        >
           {label}
         </Text>
         <Switch
           value={value}
           onValueChange={onChange}
           accessibilityLabel={label}
-          trackColor={{ true: colors.primary, false: colors.cardBorder }}
+          trackColor={{ true: colors.primary, false: surfaces.switchOff }}
         />
       </View>
       {!!hint && (
-        <Text style={{ color: colors.textMuted, fontSize: font(12), marginTop: 4 }}>{hint}</Text>
+        <Text
+          style={{
+            color: colors.textMuted,
+            fontFamily: NaviFonts.regular,
+            fontSize: font(11.5),
+            marginTop: 3,
+          }}
+        >
+          {hint}
+        </Text>
       )}
     </View>
   );
 }
 
-function makeStyles(t) {
+/**
+ * Rendered inside the Account screen, between two of its glass cards, so it
+ * takes the same 32pt frosted panel and the same choice pills. It used to draw
+ * an opaque `surface` card at 16pt, which read as a component from a different
+ * app wedged into the middle of the settings list.
+ */
+function makeStyles() {
   return StyleSheet.create({
     card: {
-      borderRadius: 16,
-      borderWidth: 1,
-      padding: 16,
+      borderRadius: 32,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      padding: 20,
     },
     header: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 8,
+      gap: 9,
       marginBottom: 8,
     },
-    title: { fontWeight: '700' },
+    title: { fontFamily: NaviType.displaySm.fontFamily },
     sectionLabel: {
-      marginTop: 16,
-      marginBottom: 8,
-      fontWeight: '600',
-      textTransform: 'uppercase',
-      letterSpacing: 0.4,
+      ...NaviType.eyebrow,
+      marginTop: 18,
+      marginBottom: 9,
     },
     choices: {
       flexDirection: 'row',
@@ -269,13 +295,13 @@ function makeStyles(t) {
     choice: {
       flexDirection: 'row',
       alignItems: 'center',
-      paddingHorizontal: 12,
-      borderRadius: 999,
-      borderWidth: 1.5,
+      paddingHorizontal: 15,
+      borderRadius: NaviRadii.pill,
+      borderWidth: StyleSheet.hairlineWidth * 2,
     },
     testBtn: {
       marginTop: 20,
-      borderRadius: 12,
+      borderRadius: NaviRadii.pill,
       alignItems: 'center',
       justifyContent: 'center',
       paddingHorizontal: 16,

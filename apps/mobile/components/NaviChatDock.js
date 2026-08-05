@@ -37,6 +37,8 @@ import {
 } from 'react-native';
 
 import { STATUS_COPY, toneColor } from '@/constants/naviAgentStatus';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { NaviRadii } from '@/app/naviDesignSystem';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import {
   isAgentAwaitingUser,
@@ -576,7 +578,7 @@ function makeStyles(t) {
       flexDirection: 'row',
       flexWrap: 'wrap',
       gap: 8,
-      paddingHorizontal: 14,
+      paddingHorizontal: 16,
       marginBottom: 4,
     },
     agentBtn: {
@@ -584,31 +586,36 @@ function makeStyles(t) {
       alignItems: 'center',
       gap: 6,
       minHeight: Math.min(tap, 40),
-      paddingHorizontal: 12,
-      borderRadius: 12,
+      paddingHorizontal: 15,
+      borderRadius: NaviRadii.pill,
     },
     agentBtnPrimary: { backgroundColor: c.primary },
     agentBtnPrimaryText: {
       color: c.textOnPrimary,
-      fontWeight: '700',
+      fontFamily: NaviFonts.bold,
       fontSize: font(13),
     },
-    agentBtnSecondary: { backgroundColor: c.surfaceAlt },
+    agentBtnSecondary: {
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
+    },
     agentBtnSecondaryText: {
       color: c.textPrimary,
-      fontWeight: '600',
+      fontFamily: NaviFonts.semibold,
       fontSize: font(13),
     },
     agentBtnDanger: { backgroundColor: c.error },
     agentBtnDangerText: {
       color: c.textOnPrimary,
-      fontWeight: '700',
+      fontFamily: NaviFonts.bold,
       fontSize: font(13),
     },
 
     transcript: { flexGrow: 0 },
-    transcriptContent: { paddingHorizontal: 14, paddingBottom: 8 },
+    transcriptContent: { paddingHorizontal: 16, paddingBottom: 8 },
     empty: {
+      fontFamily: NaviFonts.regular,
       fontSize: font(14),
       color: c.textMuted,
       paddingVertical: 16,
@@ -618,24 +625,27 @@ function makeStyles(t) {
     composer: {
       flexDirection: 'row',
       alignItems: 'flex-end',
-      gap: 8,
-      paddingHorizontal: 12,
-      paddingTop: 8,
+      gap: 9,
+      paddingHorizontal: 14,
+      paddingTop: 10,
       paddingBottom: Platform.OS === 'ios' ? 28 : 12,
-      borderTopWidth: 1,
-      borderTopColor: c.cardBorder,
+      borderTopWidth: StyleSheet.hairlineWidth * 2,
+      borderTopColor: sf.hairline,
     },
     input: {
       flex: 1,
       minHeight: tap,
       maxHeight: 110,
-      paddingHorizontal: 14,
-      paddingTop: 10,
-      paddingBottom: 10,
-      borderRadius: 20,
-      backgroundColor: c.surfaceAlt,
+      paddingHorizontal: 16,
+      paddingTop: 11,
+      paddingBottom: 11,
+      borderRadius: 30,
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
       color: c.textPrimary,
-      fontSize: font(15),
+      fontFamily: NaviFonts.medium,
+      fontSize: font(14.5),
     },
     sendBtn: {
       width: tap,
@@ -645,10 +655,15 @@ function makeStyles(t) {
       alignItems: 'center',
       justifyContent: 'center',
     },
-    sendBtnOff: { backgroundColor: c.surfaceAlt },
+    sendBtnOff: {
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
+    },
     micNotice: {
-      paddingHorizontal: 14,
+      paddingHorizontal: 16,
       paddingTop: 6,
+      fontFamily: NaviFonts.regular,
       fontSize: font(13),
       color: c.textMuted,
     },

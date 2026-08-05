@@ -14,6 +14,8 @@ import {
 } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { NaviRadii } from '@/app/naviDesignSystem';
 
 const RATING_OPTIONS = [
   { label: 'Toutes', value: null },
@@ -196,33 +198,41 @@ export default function FilterPanel({
   );
 }
 
+/**
+ * A bottom sheet, in the design's sheet language: the navy scrim, a 34pt
+ * top-corner radius, and strong glass — the same treatment as the adaptive
+ * moment, because both are modal surfaces that have to win over what is behind
+ * them.
+ */
 function makeStyles(t) {
-  const { colors: c, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
   return StyleSheet.create({
     backdrop: {
       flex: 1,
-      backgroundColor: 'rgba(0,0,0,0.45)',
+      backgroundColor: sf.scrimDark,
       justifyContent: 'flex-end',
     },
     sheet: {
-      backgroundColor: c.surface,
-      borderTopLeftRadius: 20,
-      borderTopRightRadius: 20,
+      backgroundColor: sf.glassStrong,
+      borderTopLeftRadius: 34,
+      borderTopRightRadius: 34,
+      borderTopWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassStrongBorder,
       maxHeight: '80%',
-      paddingBottom: 12,
+      paddingBottom: 14,
     },
     header: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
-      paddingHorizontal: 16,
-      paddingVertical: 14,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: c.cardBorder,
+      paddingHorizontal: 20,
+      paddingVertical: 16,
+      borderBottomWidth: StyleSheet.hairlineWidth * 2,
+      borderBottomColor: sf.hairline,
     },
     title: {
+      ...NaviType.displaySm,
       fontSize: font(17),
-      fontWeight: '700',
       color: c.textPrimary,
     },
     closeBtn: {
@@ -232,15 +242,14 @@ function makeStyles(t) {
       justifyContent: 'center',
     },
     body: {
-      paddingHorizontal: 16,
-      paddingTop: 12,
+      paddingHorizontal: 20,
+      paddingTop: 14,
     },
     section: {
-      fontSize: font(14),
-      fontWeight: '700',
-      color: c.textPrimary,
-      marginTop: 12,
-      marginBottom: 8,
+      ...NaviType.eyebrow,
+      color: c.accent,
+      marginTop: 14,
+      marginBottom: 9,
     },
     chipRow: {
       flexDirection: 'row',
@@ -248,13 +257,13 @@ function makeStyles(t) {
       gap: 8,
     },
     chip: {
-      paddingHorizontal: 12,
-      paddingVertical: 8,
-      borderRadius: 12,
-      borderWidth: 1,
-      borderColor: c.cardBorder,
-      backgroundColor: c.surfaceAlt,
-      minHeight: Math.max(tap * 0.75, 36),
+      paddingHorizontal: 15,
+      paddingVertical: 9,
+      borderRadius: NaviRadii.pill,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
+      backgroundColor: sf.glassSoft,
+      minHeight: Math.max(tap * 0.8, 38),
       justifyContent: 'center',
     },
     chipActive: {
@@ -262,44 +271,46 @@ function makeStyles(t) {
       borderColor: c.primary,
     },
     chipText: {
+      fontFamily: NaviFonts.semibold,
       fontSize: font(13),
-      fontWeight: '600',
-      color: c.textPrimary,
+      color: c.textSecondary,
     },
     chipTextActive: {
+      fontFamily: NaviFonts.bold,
       color: c.textOnPrimary,
     },
     footer: {
       flexDirection: 'row',
       gap: 10,
-      paddingHorizontal: 16,
-      paddingTop: 12,
+      paddingHorizontal: 20,
+      paddingTop: 14,
     },
     resetBtn: {
       flex: 1,
-      minHeight: Math.max(tap, 44),
-      borderRadius: 12,
-      borderWidth: 1,
-      borderColor: c.cardBorder,
+      minHeight: Math.max(tap, 46),
+      borderRadius: NaviRadii.pill,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassStrongBorder,
+      backgroundColor: sf.glassSoft,
       alignItems: 'center',
       justifyContent: 'center',
     },
     resetText: {
+      fontFamily: NaviFonts.bold,
       fontSize: font(14),
-      fontWeight: '600',
-      color: c.textPrimary,
+      color: c.textSecondary,
     },
     applyBtn: {
       flex: 1.4,
-      minHeight: Math.max(tap, 44),
-      borderRadius: 12,
+      minHeight: Math.max(tap, 46),
+      borderRadius: NaviRadii.pill,
       backgroundColor: c.primary,
       alignItems: 'center',
       justifyContent: 'center',
     },
     applyText: {
+      fontFamily: NaviFonts.bold,
       fontSize: font(14),
-      fontWeight: '700',
       color: c.textOnPrimary,
     },
   });

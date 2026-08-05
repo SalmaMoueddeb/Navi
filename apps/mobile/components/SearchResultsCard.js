@@ -14,6 +14,8 @@ import {
 } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { NaviRadii } from '@/app/naviDesignSystem';
 
 function formatPrice(price) {
   if (price == null || price === '') return null;
@@ -121,14 +123,23 @@ export default function SearchResultsCard({
   );
 }
 
+/**
+ * Rendered INSIDE a Navi bubble, so this is a nested card rather than a
+ * free-standing one: it takes the design's inner-card treatment (the softest
+ * glass at 18pt, the same as the letter summary in the chat spec) instead of
+ * repeating the bubble's own frosted panel at full strength, which would read
+ * as a card inside an identical card.
+ */
 function makeStyles(t) {
-  const { colors: c, font } = t;
+  const { colors: c, surfaces: sf, font } = t;
   return StyleSheet.create({
     container: {
-      marginTop: 10,
-      borderTopWidth: StyleSheet.hairlineWidth,
-      borderTopColor: c.cardBorder,
-      paddingTop: 10,
+      marginTop: 12,
+      padding: 14,
+      borderRadius: 18,
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
       gap: 4,
     },
     header: {
@@ -139,36 +150,37 @@ function makeStyles(t) {
       gap: 8,
     },
     title: {
+      ...NaviType.eyebrow,
       flex: 1,
-      fontSize: font(14),
-      fontWeight: '700',
-      color: c.textPrimary,
+      color: c.accent,
     },
     filterBtn: {
       flexDirection: 'row',
       alignItems: 'center',
       gap: 4,
-      paddingHorizontal: 8,
+      paddingHorizontal: 10,
       paddingVertical: 6,
+      borderRadius: NaviRadii.pill,
+      backgroundColor: sf.glass,
     },
     filterText: {
-      fontSize: font(13),
-      fontWeight: '600',
-      color: c.primary,
+      fontFamily: NaviFonts.bold,
+      fontSize: font(12),
+      color: c.accent,
     },
     productRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 10,
-      paddingVertical: 8,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: c.cardBorder,
+      gap: 11,
+      paddingVertical: 9,
+      borderBottomWidth: StyleSheet.hairlineWidth * 2,
+      borderBottomColor: sf.hairline,
     },
     image: {
       width: 56,
       height: 56,
-      borderRadius: 8,
-      backgroundColor: c.surfaceAlt,
+      borderRadius: NaviRadii.sm,
+      backgroundColor: sf.trackIdle,
     },
     imagePlaceholder: {
       alignItems: 'center',
@@ -176,8 +188,8 @@ function makeStyles(t) {
     },
     info: { flex: 1, gap: 2 },
     name: {
-      fontSize: font(14),
-      fontWeight: '600',
+      fontFamily: NaviFonts.semibold,
+      fontSize: font(13.5),
       color: c.textPrimary,
       lineHeight: font(18),
     },
@@ -188,24 +200,25 @@ function makeStyles(t) {
       gap: 6,
     },
     price: {
+      fontFamily: NaviFonts.extrabold,
       fontSize: font(15),
-      fontWeight: '700',
-      color: c.primary,
+      color: c.accent,
     },
     oldPrice: {
+      fontFamily: NaviFonts.regular,
       fontSize: font(12),
       color: c.textMuted,
       textDecorationLine: 'line-through',
     },
     discountBadge: {
-      backgroundColor: c.success + '22',
-      paddingHorizontal: 6,
+      backgroundColor: c.speakingBg,
+      paddingHorizontal: 8,
       paddingVertical: 2,
-      borderRadius: 6,
+      borderRadius: NaviRadii.pill,
     },
     discountText: {
+      fontFamily: NaviFonts.extrabold,
       fontSize: font(11),
-      fontWeight: '700',
       color: c.success,
     },
     ratingRow: {
@@ -215,17 +228,18 @@ function makeStyles(t) {
       marginTop: 2,
     },
     rating: {
+      fontFamily: NaviFonts.semibold,
       fontSize: font(12),
       color: c.textMuted,
     },
     moreBtn: {
       alignItems: 'center',
-      paddingVertical: 8,
+      paddingVertical: 10,
     },
     moreText: {
+      fontFamily: NaviFonts.bold,
       fontSize: font(13),
-      fontWeight: '600',
-      color: c.primary,
+      color: c.accent,
     },
   });
 }

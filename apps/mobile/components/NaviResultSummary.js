@@ -16,6 +16,8 @@ import {
   View,
 } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { NaviRadii } from '@/app/naviDesignSystem';
 
 /**
  * NaviResultSummary Component
@@ -131,30 +133,35 @@ export default function NaviResultSummary({
   );
 }
 
+/**
+ * What Navi came back with after driving a page — the design's "result" card:
+ * frosted glass at 30pt, an eyebrow instead of a heavy title bar, and the site
+ * it acted on kept in monospace so a URL never reads as prose.
+ */
 function makeStyles(t) {
-  const { colors: c, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
   return StyleSheet.create({
     card: {
-      backgroundColor: c.surface,
-      borderRadius: 16,
-      borderWidth: 1,
-      borderColor: c.cardBorder,
+      backgroundColor: sf.glass,
+      borderRadius: 30,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassBorder,
       marginHorizontal: 14,
       marginVertical: 8,
       overflow: 'hidden',
-      shadowColor: '#000',
-      shadowOpacity: 0.1,
-      shadowRadius: 8,
-      shadowOffset: { width: 0, height: 2 },
+      shadowColor: sf.shadow,
+      shadowOpacity: 0.24,
+      shadowRadius: 20,
+      shadowOffset: { width: 0, height: 10 },
       elevation: 3,
     },
     header: {
       flexDirection: 'row',
       alignItems: 'center',
-      padding: 14,
+      padding: 16,
       gap: 12,
-      borderBottomWidth: 1,
-      borderBottomColor: c.cardBorder,
+      borderBottomWidth: StyleSheet.hairlineWidth * 2,
+      borderBottomColor: sf.hairline,
     },
     iconContainer: {
       width: 40,
@@ -162,19 +169,20 @@ function makeStyles(t) {
       borderRadius: 20,
       alignItems: 'center',
       justifyContent: 'center',
+      backgroundColor: sf.glassSoft,
     },
     headerText: {
       flex: 1,
-      gap: 2,
+      gap: 3,
     },
     title: {
+      ...NaviType.displaySm,
       fontSize: font(16),
-      fontWeight: '700',
       color: c.textPrimary,
     },
     subtitle: {
-      fontSize: font(13),
-      fontWeight: '500',
+      fontFamily: NaviFonts.semibold,
+      fontSize: font(11.5),
       color: c.textMuted,
     },
     closeBtn: {
@@ -189,7 +197,7 @@ function makeStyles(t) {
     },
     resultItem: {
       flexDirection: 'row',
-      paddingHorizontal: 14,
+      paddingHorizontal: 16,
       paddingVertical: 8,
       gap: 10,
     },
@@ -203,6 +211,7 @@ function makeStyles(t) {
     },
     resultText: {
       flex: 1,
+      fontFamily: NaviFonts.regular,
       fontSize: font(14),
       color: c.textPrimary,
       lineHeight: font(20),
@@ -213,20 +222,20 @@ function makeStyles(t) {
       justifyContent: 'center',
       gap: 6,
       paddingVertical: 10,
-      marginHorizontal: 14,
+      marginHorizontal: 16,
       marginTop: 4,
     },
     expandText: {
-      fontSize: font(14),
-      fontWeight: '600',
-      color: c.primary,
+      fontFamily: NaviFonts.bold,
+      fontSize: font(13.5),
+      color: c.accent,
     },
     actions: {
       flexDirection: 'row',
       gap: 8,
-      padding: 14,
-      borderTopWidth: 1,
-      borderTopColor: c.cardBorder,
+      padding: 16,
+      borderTopWidth: StyleSheet.hairlineWidth * 2,
+      borderTopColor: sf.hairline,
     },
     actionBtn: {
       flex: 1,
@@ -234,37 +243,39 @@ function makeStyles(t) {
       alignItems: 'center',
       justifyContent: 'center',
       gap: 6,
-      minHeight: Math.max(tap, 44),
-      borderRadius: 12,
+      minHeight: Math.max(tap, 46),
+      borderRadius: NaviRadii.pill,
     },
     actionBtnPrimary: {
       backgroundColor: c.primary,
     },
     actionBtnPrimaryText: {
       color: c.textOnPrimary,
-      fontSize: font(14),
-      fontWeight: '700',
+      fontSize: font(13.5),
+      fontFamily: NaviFonts.bold,
     },
     actionBtnSecondary: {
-      backgroundColor: c.surfaceAlt,
-      borderWidth: 1,
-      borderColor: c.cardBorder,
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassStrongBorder,
     },
     actionBtnSecondaryText: {
-      color: c.primary,
-      fontSize: font(14),
-      fontWeight: '600',
+      color: c.textSecondary,
+      fontSize: font(13.5),
+      fontFamily: NaviFonts.bold,
     },
     siteBadge: {
       flexDirection: 'row',
       alignItems: 'center',
       gap: 4,
-      paddingHorizontal: 14,
+      paddingHorizontal: 16,
       paddingBottom: 12,
     },
     siteText: {
       fontSize: font(11),
       color: c.textMuted,
+      // Deliberately NOT Manrope: a URL read as prose invites misreading where
+      // it matters most — this is the site Navi just acted on.
       fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
     },
   });

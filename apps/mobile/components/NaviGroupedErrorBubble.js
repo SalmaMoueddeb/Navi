@@ -9,6 +9,7 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useMemo, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
 import { expandGroupedError } from '@/services/calculations/errorGrouping';
 
 /**
@@ -109,26 +110,35 @@ export default function NaviGroupedErrorBubble({ message, onExpand }) {
   );
 }
 
+/**
+ * Shaped like one of Navi's own message bubbles — same 26pt radius with the 8pt
+ * corner on Navi's side, same frosted glass — because that is what it is: Navi
+ * reporting a problem, in the run of the conversation. The only difference is
+ * the error-tinted border, which is a hint and not the message; the count and
+ * the icon carry that.
+ */
 function makeStyles(t) {
-  const { colors: c, font } = t;
+  const { colors: c, surfaces: sf, font } = t;
   return StyleSheet.create({
     container: {
-      backgroundColor: c.surface,
-      borderRadius: 16,
-      borderWidth: 1,
-      borderColor: c.error + '30',
+      backgroundColor: sf.glass,
+      borderRadius: 26,
+      borderBottomLeftRadius: 8,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: c.error,
       marginVertical: 4,
       overflow: 'hidden',
     },
     summary: {
       flexDirection: 'row',
       alignItems: 'center',
-      padding: 12,
+      paddingHorizontal: 16,
+      paddingVertical: 14,
       gap: 12,
     },
     summaryExpanded: {
-      borderBottomWidth: 1,
-      borderBottomColor: c.cardBorder,
+      borderBottomWidth: StyleSheet.hairlineWidth * 2,
+      borderBottomColor: sf.hairline,
     },
     iconContainer: {
       width: 36,
@@ -136,24 +146,25 @@ function makeStyles(t) {
       borderRadius: 18,
       alignItems: 'center',
       justifyContent: 'center',
+      backgroundColor: c.listeningBg,
     },
     summaryText: {
       flex: 1,
       gap: 4,
     },
     count: {
-      fontSize: font(13),
-      fontWeight: '700',
+      ...NaviType.eyebrow,
       color: c.error,
     },
     preview: {
+      fontFamily: NaviFonts.semibold,
       fontSize: font(14),
       color: c.textPrimary,
       lineHeight: font(20),
     },
     details: {
-      paddingHorizontal: 12,
-      paddingVertical: 8,
+      paddingHorizontal: 16,
+      paddingVertical: 10,
       gap: 8,
     },
     errorItem: {
@@ -171,6 +182,7 @@ function makeStyles(t) {
     },
     errorText: {
       flex: 1,
+      fontFamily: NaviFonts.regular,
       fontSize: font(13),
       color: c.textSecondary,
       lineHeight: font(19),
