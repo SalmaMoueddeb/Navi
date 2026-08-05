@@ -25,6 +25,11 @@ import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-nativ
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { isBusy, subscribeBusy } from '@/lib/naviBusy';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { NaviRadii } from '@/app/naviDesignSystem';
+import GlassCard from './ui/GlassCard';
+import GradientButton from './ui/GradientButton';
+import NaviOrb from './ui/NaviOrb';
 
 // Long enough that the prompt is not the first thing a returning user sees, and
 // that a burst of activity has settled before we interrupt.
@@ -115,7 +120,7 @@ export default function NaviAdaptationPrompt() {
     Animated.timing(slide, {
       toValue: visible ? 0 : 120,
       // A card about reducing motion should not itself fly across the screen.
-      duration: tokens.reduceMotion ? 0 : 260,
+      duration: tokens.reduceMotion ? 0 : 420,
       easing: Easing.out(Easing.cubic),
       useNativeDriver: true,
     }).start();
@@ -123,135 +128,135 @@ export default function NaviAdaptationPrompt() {
 
   if (!shouldOffer) return null;
 
-  const { colors, minTouchTarget, font } = tokens;
+  const { colors, surfaces, minTouchTarget, font } = tokens;
 
   const answer = (decision) => {
     setVisible(false);
     respondToProposal(decision);
   };
 
+  /**
+   * The design's "adaptive moment": a scrim, then a tall bottom sheet with the
+   * orb speaking at the top of it. It is the only full-screen interruption in
+   * the app, and it is earned — it appears after Navi has just done something
+   * for the user, never before.
+   *
+   * The scrim is not tappable-to-dismiss. Every other modal surface in the app
+   * is, but this one asks a question whose answer the profiling system needs;
+   * a stray tap outside the sheet must not be recorded as an opinion. The two
+   * explicit ways out are both below.
+   */
   return (
-    <Animated.View
-      style={[
-        s.wrap,
-        {
-          transform: [{ translateY: slide }],
-          backgroundColor: colors.surface,
-          borderColor: colors.cardBorder,
-        },
-      ]}
-      accessibilityViewIsModal={false}
-      accessibilityLiveRegion="polite"
-    >
-      <View style={s.header}>
-        <Ionicons name="color-wand-outline" size={20} color={colors.primary} />
-        <Text style={[s.title, { color: colors.textPrimary, fontSize: font(15) }]}>
-          Navi peut adapter l’affichage
-        </Text>
-      </View>
-
-      {!!proposal.reason && (
-        <Text style={[s.reason, { color: colors.textSecondary, fontSize: font(13) }]}>
-          {proposal.reason}
-        </Text>
-      )}
-
-      {/* The preview: agreeing to a change you cannot see is a guess, not
-          consent. Each row is rendered at the size it is proposing. */}
-      <View style={[s.preview, { backgroundColor: colors.surfaceAlt, borderColor: colors.cardBorder }]}>
-        {changes.map((change) => (
-          <View key={change.token} style={s.previewRow}>
-            <Ionicons name="checkmark-circle" size={16} color={colors.success} />
-            <Text
-              style={{
-                color: colors.textPrimary,
-                fontSize:
-                  change.token === 'fontScale' && Number.isFinite(change.value)
-                    ? Math.round(13 * change.value)
-                    : font(13),
-                flexShrink: 1,
-              }}
-            >
-              {change.text}
-            </Text>
+    <View style={s.overlay} accessibilityViewIsModal accessibilityLiveRegion="polite">
+      <View style={[StyleSheet.absoluteFill, { backgroundColor: surfaces.scrimDark }]} />
+      <Animated.View style={[s.sheetWrap, { transform: [{ translateY: slide }] }]}>
+        <GlassCard depth="strong" radius={40} overContent contentStyle={s.sheet}>
+          <View style={s.orbRow}>
+            <NaviOrb size={86} mode="speaking" />
           </View>
-        ))}
-      </View>
 
-      <View style={s.actions}>
-        <Pressable
-          onPress={() => answer('accepted')}
-          style={[s.primary, { backgroundColor: colors.primary, minHeight: minTouchTarget }]}
-          accessibilityRole="button"
-          accessibilityLabel="Accepter l’adaptation proposée"
-        >
-          <Text style={[s.primaryText, { color: colors.textOnPrimary, fontSize: font(14) }]}>
-            Accepter
+          <Text style={[NaviType.eyebrow, s.eyebrow, { color: colors.accent }]}>
+            Navi peut adapter l’affichage
           </Text>
-        </Pressable>
 
-        <Pressable
-          onPress={() => setVisible(false)}
-          style={[s.secondary, { borderColor: colors.cardBorder, minHeight: minTouchTarget }]}
-          accessibilityRole="button"
-          accessibilityLabel="Ne pas adapter maintenant"
-        >
-          <Text style={[s.secondaryText, { color: colors.textSecondary, fontSize: font(14) }]}>
-            Pas maintenant
+          <Text
+            style={[
+              NaviType.displayMd,
+              s.title,
+              { color: colors.textPrimary, fontSize: font(20), lineHeight: font(26) },
+            ]}
+          >
+            J’ai remarqué quelque chose.
           </Text>
-        </Pressable>
-      </View>
 
-      {/* A refusal is a decision the system needs, not just a dismissal — it is
-          what stops the same proposal coming back. */}
-      <Pressable
-        onPress={() => answer('refused')}
-        style={[s.tertiary, { minHeight: minTouchTarget }]}
-        accessibilityRole="button"
-        accessibilityLabel="Ne plus proposer d’adaptation"
-      >
-        <Text style={[s.tertiaryText, { color: colors.textMuted, fontSize: font(12) }]}>
-          Ne plus proposer
-        </Text>
-      </Pressable>
-    </Animated.View>
+          {!!proposal.reason && (
+            <Text style={[s.reason, { color: colors.textSecondary, fontSize: font(14.5), lineHeight: font(22) }]}>
+              {proposal.reason}
+            </Text>
+          )}
+
+          {/* The preview: agreeing to a change you cannot see is a guess, not
+              consent. Each row is rendered at the size it is proposing. */}
+          <View
+            style={[
+              s.preview,
+              { backgroundColor: surfaces.glassSoft, borderColor: surfaces.glassSoftBorder },
+            ]}
+          >
+            {changes.map((change) => (
+              <View key={change.token} style={s.previewRow}>
+                <Ionicons name="checkmark-circle" size={16} color={colors.success} />
+                <Text
+                  style={{
+                    color: colors.textPrimary,
+                    fontFamily: NaviFonts.semibold,
+                    fontSize:
+                      change.token === 'fontScale' && Number.isFinite(change.value)
+                        ? Math.round(13.5 * change.value)
+                        : font(13.5),
+                    flexShrink: 1,
+                  }}
+                >
+                  {change.text}
+                </Text>
+              </View>
+            ))}
+          </View>
+
+          <GradientButton
+            label="Oui — fais-le pour moi"
+            onPress={() => answer('accepted')}
+            accessibilityHint="Applique tout de suite les changements listés ci-dessus"
+            style={s.accept}
+          />
+
+          <GradientButton
+            label="Pas maintenant"
+            variant="ghost"
+            height={46}
+            onPress={() => setVisible(false)}
+            accessibilityHint="Ferme sans changer l’affichage ; Navi pourra reproposer plus tard"
+          />
+
+          {/* A refusal is a decision the system needs, not just a dismissal — it
+              is what stops the same proposal coming back. */}
+          <Pressable
+            onPress={() => answer('refused')}
+            style={[s.tertiary, { minHeight: minTouchTarget }]}
+            accessibilityRole="button"
+            accessibilityLabel="Ne plus proposer d’adaptation"
+          >
+            <Text style={[s.tertiaryText, { color: colors.textMuted, fontSize: font(12) }]}>
+              Ne plus proposer
+            </Text>
+          </Pressable>
+        </GlassCard>
+      </Animated.View>
+    </View>
   );
 }
 
 const s = StyleSheet.create({
-  wrap: {
-    position: 'absolute',
-    left: 12,
-    right: 12,
-    bottom: 90,
-    borderRadius: 18,
-    borderWidth: 1,
-    padding: 16,
-    gap: 10,
+  overlay: {
+    ...StyleSheet.absoluteFillObject,
+    justifyContent: 'flex-end',
     zIndex: 50,
-    shadowColor: '#000',
-    shadowOpacity: 0.15,
-    shadowRadius: 18,
-    shadowOffset: { width: 0, height: 8 },
-    elevation: 8,
   },
-  header: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  title: { fontWeight: '700', flexShrink: 1 },
-  reason: { lineHeight: 19 },
-  preview: { borderRadius: 12, borderWidth: 1, padding: 12, gap: 8 },
-  previewRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  actions: { flexDirection: 'row', gap: 10, marginTop: 2 },
-  primary: { flex: 1, borderRadius: 999, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 16 },
-  primaryText: { fontWeight: '700' },
-  secondary: {
-    flex: 1,
-    borderRadius: 999,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 16,
+  sheetWrap: { padding: 14 },
+  sheet: { paddingHorizontal: 24, paddingTop: 26, paddingBottom: 18 },
+  orbRow: { alignItems: 'center', marginBottom: 14 },
+  eyebrow: { textAlign: 'center', marginBottom: 8 },
+  title: { textAlign: 'center', marginBottom: 10 },
+  reason: { textAlign: 'center', fontFamily: NaviFonts.regular, marginBottom: 16 },
+  preview: {
+    borderRadius: NaviRadii.lg,
+    borderWidth: StyleSheet.hairlineWidth * 2,
+    padding: 14,
+    gap: 9,
+    marginBottom: 18,
   },
-  secondaryText: { fontWeight: '600' },
+  previewRow: { flexDirection: 'row', alignItems: 'center', gap: 9 },
+  accept: { marginBottom: 4 },
   tertiary: { alignItems: 'center', justifyContent: 'center' },
-  tertiaryText: { fontWeight: '600', textDecorationLine: 'underline' },
+  tertiaryText: { fontFamily: NaviFonts.bold, textDecorationLine: 'underline' },
 });

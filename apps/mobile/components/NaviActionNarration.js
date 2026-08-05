@@ -6,10 +6,15 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
 import React, { useEffect, useMemo, useRef } from 'react';
-import { Animated, Platform, StyleSheet, Text, View } from 'react-native';
+import { Animated, StyleSheet, Text, View } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { toneColor } from '@/constants/naviAgentStatus';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import NaviOrb from './ui/NaviOrb';
+
+/** Above this many steps the segment row is bucketed rather than one-per-step. */
+const SEGMENT_CAP = 8;
 
 /**
  * Get icon for current action type
@@ -49,7 +54,6 @@ function getActionIcon(actionType) {
 export default function NaviActionNarration({ agentState, meta, statusColor }) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
-  const { colors } = tokens;
 
   // Animated progress bar
   const progress = useRef(new Animated.Value(0)).current;
@@ -102,54 +106,62 @@ export default function NaviActionNarration({ agentState, meta, statusColor }) {
     ? getActionIcon(agentState.currentActionType)
     : meta?.icon || 'settings-outline';
 
+  const running = agentState.status === 'running';
+
+  /**
+   * The design draws progress as discrete segments rather than one sliding
+   * bar — you can see how many moves are left, not just roughly how far along
+   * Navi is. Budgets bigger than SEGMENT_CAP are bucketed into that many
+   * segments so the row never turns into a row of slivers.
+   */
+  const segmentCount = showStepCounter ? Math.min(agentState.stepBudget, SEGMENT_CAP) : 0;
+  const segmentsFilled = Math.round(ratio * segmentCount);
+
   return (
     <View style={s.container}>
-      {/* Status Row with Icon and Narration */}
       <View style={s.statusRow}>
-        <Animated.View
-          style={[
-            s.iconContainer,
-            { backgroundColor: statusColor + '15' },
-            agentState.status === 'running' && {
-              transform: [{ scale: pulseAnim }],
-            },
-          ]}
-        >
-          <Ionicons name={actionIcon} size={20} color={statusColor} />
-        </Animated.View>
+        {/* The orb while Navi is actually working; the specific action icon
+            whenever it is paused, asking or finished — those states need to be
+            distinguishable from each other, and one orb cannot do that. */}
+        {running ? (
+          <NaviOrb size={34} mode="thinking" />
+        ) : (
+          <Animated.View style={[s.iconContainer, { backgroundColor: tokens.surfaces.glassSoft }]}>
+            <Ionicons name={actionIcon} size={19} color={statusColor} />
+          </Animated.View>
+        )}
 
         <View style={s.textContainer}>
-          {/* Main Narration */}
           <Text style={s.narration} numberOfLines={2}>
             {agentState.currentAction || agentState.message || 'Navi réfléchit…'}
           </Text>
 
-          {/* Step Counter */}
           {showStepCounter && (
-            <Text style={s.stepCounter}>
-              Étape {agentState.steps} sur {agentState.stepBudget}
-            </Text>
+            <View style={s.segments}>
+              {Array.from({ length: segmentCount }).map((_, i) =>
+                i < segmentsFilled ? (
+                  <LinearGradient
+                    key={i}
+                    colors={tokens.gradients.action}
+                    locations={tokens.gradients.actionLocations}
+                    start={{ x: 0, y: 0 }}
+                    end={{ x: 1, y: 0 }}
+                    style={s.segment}
+                  />
+                ) : (
+                  <View key={i} style={[s.segment, { backgroundColor: tokens.surfaces.barIdle }]} />
+                )
+              )}
+            </View>
           )}
         </View>
-      </View>
 
-      {/* Animated Progress Bar */}
-      {showStepCounter && (
-        <View style={s.progressTrack}>
-          <Animated.View
-            style={[
-              s.progressFill,
-              {
-                backgroundColor: statusColor,
-                width: progress.interpolate({
-                  inputRange: [0, 1],
-                  outputRange: ['0%', '100%'],
-                }),
-              },
-            ]}
-          />
-        </View>
-      )}
+        {showStepCounter && (
+          <Text style={s.stepCounter}>
+            {agentState.steps} / {agentState.stepBudget}
+          </Text>
+        )}
+      </View>
     </View>
   );
 }
@@ -159,47 +171,43 @@ function makeStyles(t) {
   return StyleSheet.create({
     container: {
       paddingHorizontal: 14,
-      paddingVertical: 8,
+      paddingVertical: 10,
     },
     statusRow: {
       flexDirection: 'row',
-      alignItems: 'flex-start',
+      alignItems: 'center',
       gap: 12,
     },
     iconContainer: {
-      width: 40,
-      height: 40,
-      borderRadius: 20,
+      width: 34,
+      height: 34,
+      borderRadius: 17,
       alignItems: 'center',
       justifyContent: 'center',
-      marginTop: 2,
     },
     textContainer: {
       flex: 1,
-      gap: 4,
+      minWidth: 0,
+      gap: 7,
     },
     narration: {
-      fontSize: font(15),
-      fontWeight: '600',
+      fontFamily: NaviFonts.bold,
+      fontSize: font(13),
       color: c.textPrimary,
-      lineHeight: font(21),
+      lineHeight: font(17),
+    },
+    segments: {
+      flexDirection: 'row',
+      gap: 4,
+    },
+    segment: {
+      flex: 1,
+      height: 3,
+      borderRadius: 999,
     },
     stepCounter: {
-      fontSize: font(13),
-      fontWeight: '500',
-      color: c.textMuted,
-    },
-    progressTrack: {
-      height: 4,
-      marginTop: 10,
-      marginHorizontal: 4,
-      borderRadius: 2,
-      backgroundColor: c.surfaceAlt,
-      overflow: 'hidden',
-    },
-    progressFill: {
-      height: '100%',
-      borderRadius: 2,
+      ...NaviType.eyebrow,
+      color: c.accent,
     },
   });
 }
