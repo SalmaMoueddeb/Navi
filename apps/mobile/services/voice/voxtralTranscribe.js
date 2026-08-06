@@ -1,6 +1,15 @@
 /**
  * Voxtral batch STT — record one utterance, upload, get text.
  * Never use for password / secret fields (caller must gate).
+ *
+ * BATCH, NOT STREAMING. Nothing comes back until the recording is finished and
+ * uploaded, so the caller owns telling the user something is happening. This is
+ * the accuracy path (contextual biasing on "med.tn", spelled-out emails), not
+ * the interactive one — see `NaviVoice._tryVoxtralDictation`.
+ *
+ * A recording that cannot be interrupted is worse than no recording: the mic
+ * stays open past the point the user asked it to stop, and the utterance still
+ * gets delivered afterwards. Every call therefore takes a control handle.
  */
 
 import { naviConfig } from '@/lib/naviConfig';
@@ -26,17 +35,53 @@ try {
   Audio = null;
 }
 
+const POLL_MS = 100;
+/** Quiet window at the top of the recording used to measure the room. */
+const CALIBRATION_MS = 400;
+/** How far above the room's own noise floor a reading has to sit to be speech. */
+const SPEECH_MARGIN_DB = 12;
+/** Bounds on the derived threshold, so one freak reading cannot make the
+ *  recorder deaf (too high) or permanently triggered (too low). */
+const MIN_THRESHOLD_DB = -50;
+const MAX_THRESHOLD_DB = -20;
+
 export function isVoxtralRecordingAvailable() {
   return !!Audio;
 }
 
 /**
- * Record until silence / maxMs, return local URI or null.
+ * Handle for interrupting an in-flight recording.
+ *
+ * `stop()` keeps what has been said so far and transcribes it; `cancel()` throws
+ * the audio away. Both are checked every {@link POLL_MS}, so a tap ends the mic
+ * within about a tenth of a second rather than at the hard cap.
+ */
+export function createVoiceControl() {
+  return {
+    stopped: false,
+    cancelled: false,
+    stop() {
+      this.stopped = true;
+    },
+    cancel() {
+      this.cancelled = true;
+      this.stopped = true;
+    },
+  };
+}
+
+/**
+ * Record until the user stops speaking, `control` says so, or `maxMs`.
+ *
+ * @returns {Promise<string|null>} local URI, or null when there is nothing worth
+ *   uploading (cancelled, silent, or the recorder failed).
  */
 export async function recordUtterance({
   maxMs = 12000,
-  silenceMs = 1800,
-  onPartial = null,
+  silenceMs = 1500,
+  noSpeechMs = 6000,
+  control = null,
+  onLevel = null,
 } = {}) {
   if (!Audio) return null;
 
@@ -59,32 +104,77 @@ export async function recordUtterance({
     await recording.startAsync();
 
     const started = Date.now();
-    let lastMeter = started;
-    let heard = false;
-    const hardStop = Math.min(maxMs, 12000);
+    const hardStop = Math.max(2000, Math.min(maxMs, 15000));
+    const silence = Math.max(600, silenceMs);
+    const noSpeech = Math.max(2000, noSpeechMs);
 
-    while (Date.now() - started < hardStop) {
-      await new Promise((r) => setTimeout(r, 200));
+    let lastLoud = started;
+    let heard = false;
+    let metered = false;
+    // Start pessimistic: until the room has been measured, only a clearly loud
+    // reading counts. Calibration then walks this down to the real floor.
+    let floor = -60;
+    let threshold = MAX_THRESHOLD_DB;
+
+    for (;;) {
+      if (control?.cancelled) break;
+      const now = Date.now();
+      if (control?.stopped) break;
+      if (now - started >= hardStop) break;
+
+      await new Promise((r) => setTimeout(r, POLL_MS));
+
       const status = await recording.getStatusAsync();
       if (!status?.isRecording) break;
-      const level = typeof status.metering === 'number' ? status.metering : null;
-      if (level != null) {
-        if (level > -42) {
-          heard = true;
-          lastMeter = Date.now();
-          onPartial?.('(écoute…)');
-        } else if (heard && Date.now() - lastMeter >= silenceMs) {
-          break;
-        }
-      } else if (Date.now() - started >= Math.max(silenceMs + 800, 3200)) {
-        // No metering on this platform — fixed short window then stop.
-        break;
+
+      const level =
+        typeof status.metering === 'number' && Number.isFinite(status.metering)
+          ? status.metering
+          : null;
+
+      if (level == null) {
+        // No metering on this platform: we are blind to end-of-speech, so fall
+        // back to a fixed window rather than holding the mic open to the cap.
+        if (!metered && Date.now() - started >= Math.max(noSpeech, silence + 2500)) break;
+        continue;
       }
+
+      metered = true;
+      const elapsed = Date.now() - started;
+
+      // A fixed -42 dBFS gate misreads both a quiet headset (never trips, so the
+      // mic runs the full cap) and a noisy room (always tripped, so it never
+      // ends). Measure this room instead.
+      if (elapsed < CALIBRATION_MS) {
+        floor = Math.min(floor, level);
+        threshold = Math.max(
+          MIN_THRESHOLD_DB,
+          Math.min(MAX_THRESHOLD_DB, floor + SPEECH_MARGIN_DB)
+        );
+        continue;
+      }
+
+      onLevel?.(Math.max(0, Math.min(1, (level - floor) / Math.max(1, -floor))));
+
+      if (level > threshold) {
+        heard = true;
+        lastLoud = Date.now();
+        continue;
+      }
+
+      // Trailing silence ends the turn; leading silence gives up early instead
+      // of recording a room tone the transcriber will only return empty for.
+      if (heard && Date.now() - lastLoud >= silence) break;
+      if (!heard && elapsed >= noSpeech) break;
     }
 
     await recording.stopAndUnloadAsync();
     const uri = recording.getURI();
     await Audio.setAudioModeAsync({ allowsRecordingIOS: false });
+
+    if (control?.cancelled) return null;
+    // Nothing above the floor the whole time — skip the upload round trip.
+    if (metered && !heard) return null;
     return uri || null;
   } catch (err) {
     console.warn('[voxtral] record failed:', err?.message || err);
@@ -165,16 +255,22 @@ export async function transcribeUri(uri, { purpose = 'utterance', bias = DEFAULT
 
 /**
  * Record + transcribe. Returns '' on any failure (caller falls back to OS STT).
+ *
+ * A cancelled turn returns '' even if the upload had already been sent, so a
+ * user who stopped the mic never sees their words arrive a second later.
  */
 export async function voxtralDictate({
   purpose = 'utterance',
   maxMs = 12000,
-  silenceMs = 1800,
-  onPartial = null,
+  silenceMs = 1500,
+  noSpeechMs = 6000,
+  control = null,
+  onLevel = null,
 } = {}) {
   if (purpose === 'password' || purpose === 'secret') return '';
   if (!isVoxtralRecordingAvailable()) return '';
-  const uri = await recordUtterance({ maxMs, silenceMs, onPartial });
-  if (!uri) return '';
-  return transcribeUri(uri, { purpose });
+  const uri = await recordUtterance({ maxMs, silenceMs, noSpeechMs, control, onLevel });
+  if (!uri || control?.cancelled) return '';
+  const text = await transcribeUri(uri, { purpose });
+  return control?.cancelled ? '' : text;
 }

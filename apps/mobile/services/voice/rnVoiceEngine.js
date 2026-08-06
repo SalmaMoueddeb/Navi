@@ -199,6 +199,7 @@ class RnVoiceEngine {
     onPartial,
     onFinal,
     onError,
+    onStart,
     silenceMs = SILENCE_MS,
     noSpeechTimeoutMs = NO_SPEECH_TIMEOUT_MS,
     dictationTimeoutMs = DICTATION_TIMEOUT_MS,
@@ -227,6 +228,7 @@ class RnVoiceEngine {
       noSpeech: null,
       heardSpeech: false,
       sawPartial: false,
+      onFinal: onFinal || null,
     };
     this._dictation = session;
     this._mode = 'dictation';
@@ -267,6 +269,12 @@ class RnVoiceEngine {
           session.noSpeech = null;
         }
       }
+    };
+
+    Voice.onSpeechStart = () => {
+      // The mic is only truly open here — everything before this is permission
+      // prompts and tearing down the wake session.
+      if (!session.settled) onStart?.();
     };
 
     Voice.onSpeechPartialResults = (e) => {
@@ -340,6 +348,9 @@ class RnVoiceEngine {
     this._dictation = null;
     this._mode = null;
     await this._destroy();
+    // Callers await a turn that only ever completes through onFinal. Dropping
+    // the utterance is the point of a cancel; leaving the caller hanging is not.
+    session?.onFinal?.('');
   }
 }
 
