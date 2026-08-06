@@ -9,7 +9,6 @@ import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
-  Easing,
   Platform,
   StyleSheet,
   Text,
@@ -17,9 +16,14 @@ import {
   PanResponder,
   Dimensions,
 } from 'react-native';
-import { LinearGradient } from 'expo-linear-gradient';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+<<<<<<< Updated upstream
+=======
+import { NaviFonts } from '@/constants/naviFonts';
+import { useVoiceStatus } from '@/hooks/useVoiceStatus';
+>>>>>>> Stashed changes
 import NaviListeningOverlay from './ui/NaviListeningOverlay';
+import NaviOrb from './ui/NaviOrb';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import {
   isComposerOpen,
@@ -31,6 +35,15 @@ import naviVoice from './NaviVoice';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const ECHO_MS = 2200;
+
+/**
+ * The bubble's diameter, floored at 56 and never below the profile's touch
+ * target. The component and its stylesheet both need it — the orb is sized in
+ * the render, the frame in `makeStyles` — so it is derived once here rather
+ * than computed twice and left to drift.
+ */
+const MIN_BUBBLE = 56;
+const bubbleSize = (tokens) => Math.max(MIN_BUBBLE, tokens.minTouchTarget);
 
 export default function NaviFloatingMic({
   onVoiceResult,
@@ -63,8 +76,18 @@ export default function NaviFloatingMic({
   const [composerOpen, setComposerOpen] = useState(isComposerOpen);
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
-  const pulseAnim = useRef(new Animated.Value(1)).current;
+  const size = bubbleSize(tokens);
   const hintAnim = useRef(new Animated.Value(1)).current;
+
+  // THE FOUR STATES, from the one bus that knows all of them.
+  //
+  // This component's own state only ever knew two — the mic is open, or it is
+  // not — so `thinking` (Navi has heard you and is answering) and `speaking`
+  // looked exactly like idle on the bubble. That is the moment a user decides
+  // they were not heard and says it again. `useVoiceStatus` is the same
+  // subscription the status chip and the docked mic read, so all three now
+  // agree rather than each inventing a state from what it happens to know.
+  const voiceStatus = useVoiceStatus();
   const echoTimer = useRef(null);
   const enableConversationRef = useRef(enableConversation);
   enableConversationRef.current = enableConversation;
@@ -84,31 +107,6 @@ export default function NaviFloatingMic({
     }, 5000);
     return () => clearTimeout(timer);
   }, [hintAnim]);
-
-  useEffect(() => {
-    if (isListening) {
-      const loop = Animated.loop(
-        Animated.sequence([
-          Animated.timing(pulseAnim, {
-            toValue: 1.3,
-            duration: 600,
-            easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
-          }),
-          Animated.timing(pulseAnim, {
-            toValue: 1,
-            duration: 600,
-            easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
-          }),
-        ])
-      );
-      loop.start();
-      return () => loop.stop();
-    }
-    pulseAnim.setValue(1);
-    return undefined;
-  }, [isListening, pulseAnim]);
 
   useEffect(() => {
     setComposerOpen(isComposerOpen());
@@ -323,6 +321,24 @@ export default function NaviFloatingMic({
   const bubble = notice || heard;
   const active = isListening || inConversation;
 
+  /**
+   * Which of the orb's four motions the bubble wears.
+   *
+   * The bus is the source of truth for `thinking` and `speaking` — this
+   * component has no way of knowing either. It is NOT the source of truth for
+   * the gap between a tap and the recogniser actually opening: `isListening`
+   * goes true optimistically there, and the bus, correctly, stays silent. The
+   * orb spends that gap `thinking`, which is the honest reading — the engine is
+   * working, it is not yet hearing — and it is the same thing the hint says in
+   * words with « Un instant… ». Claiming to listen early is how the first word
+   * of a sentence goes missing and the app looks deaf.
+   */
+  const orbMode = useMemo(() => {
+    if (isListening && !micReady) return 'thinking';
+    if (voiceStatus !== 'idle') return voiceStatus;
+    return isListening ? 'listening' : 'idle';
+  }, [voiceStatus, isListening, micReady]);
+
   if (composerOpen && !active) return null;
 
   // Hooks above have already run — the engine, the wake listener and the
@@ -367,37 +383,52 @@ export default function NaviFloatingMic({
           </Animated.View>
         ) : null}
 
-        {isListening && <Animated.View style={[s.pulse, { transform: [{ scale: pulseAnim }] }]} />}
         <View
           style={s.btn}
           accessibilityRole="button"
           accessibilityLabel={
             isListening
               ? 'Navi écoute — appuyez pour arrêter'
-              : inConversation
-                ? 'Arrêter la conversation vocale'
-                : 'Parler à Navi'
+              : voiceStatus === 'speaking'
+                ? 'Navi parle — appuyez pour arrêter'
+                : voiceStatus === 'thinking'
+                  ? 'Navi réfléchit — appuyez pour arrêter'
+                  : inConversation
+                    ? 'Arrêter la conversation vocale'
+                    : 'Parler à Navi'
           }
-          accessibilityState={{ busy: isListening }}
+          accessibilityState={{ busy: active }}
         >
-          {/* Idle it is the brand gradient; live it goes solid `error`, because
-              "stop" has to be unmistakable and the gradient reads as inviting.
-              The icon changes with it, so the state is never colour alone. */}
-          {active ? (
-            <View style={[s.btnFill, { backgroundColor: tokens.colors.error }]}>
-              <Ionicons name="stop" size={22} color={tokens.colors.textOnPrimary} />
-            </View>
-          ) : (
-            <LinearGradient
-              colors={tokens.gradients.action}
-              locations={tokens.gradients.actionLocations}
-              start={{ x: 0, y: 0 }}
-              end={{ x: 1, y: 1 }}
-              style={s.btnFill}
-            >
-              <Ionicons name="mic" size={24} color={tokens.colors.textOnPrimary} />
-            </LinearGradient>
-          )}
+          {/* THE BUBBLE IS THE ORB, in all four states.
+              It used to be a flat gradient disc with one 600ms scale pulse
+              bolted on for `listening`, which is the one thing the orb spec
+              forbids twice over — the sphere never carries a motion that isn't
+              its own, and hue never signals state. Now the state is carried by
+              the orb's own motion: the 6s breathe at rest, the three ping rings
+              when the mic is open, the aurora while Navi works, the paired
+              waves while it talks. It also stops being a second, divergent
+              interpretation of voice state, since it reads the same bus as
+              every other surface.
+
+              Its own cast shadow grounds it, so the wrapper no longer carries
+              one — two would read as a dark ring, which the spec rules out
+              explicitly for busy backgrounds. */}
+          <NaviOrb size={size} mode={orbMode} />
+
+          {/* The glyph, over the sphere. Motion carries the state, but this is a
+              CONTROL and not just a status light: while the mic is live a tap
+              means stop and nothing else, so "stop" gets the `error` disc and
+              its own shape. Colour is never alone in saying it — the icon, the
+              label above and the orb's motion all say it too. */}
+          <View style={s.glyph} pointerEvents="none">
+            {active ? (
+              <View style={[s.stopBadge, { backgroundColor: tokens.colors.error }]}>
+                <Ionicons name="stop" size={16} color={tokens.colors.textOnPrimary} />
+              </View>
+            ) : (
+              <Ionicons name="mic" size={22} color={tokens.colors.textOnPrimary} />
+            )}
+          </View>
         </View>
       </Animated.View>
     </>
@@ -405,8 +436,13 @@ export default function NaviFloatingMic({
 }
 
 function makeStyles(t) {
+<<<<<<< Updated upstream
   const { colors: c, surfaces: sf, font, minTouchTarget, fonts: f } = t;
   const size = Math.max(56, minTouchTarget);
+=======
+  const { colors: c, font } = t;
+  const size = bubbleSize(t);
+>>>>>>> Stashed changes
 
   return StyleSheet.create({
     container: {
@@ -456,31 +492,25 @@ function makeStyles(t) {
       borderRightColor: 'transparent',
       borderTopColor: c.textPrimary,
     },
-    pulse: {
-      position: 'absolute',
-      width: size + 4,
-      height: size + 4,
-      borderRadius: (size + 4) / 2,
-      backgroundColor: c.glowPurple,
-    },
     btn: {
       width: size,
       height: size,
-      borderRadius: size / 2,
-      // The shadow sits on the wrapper because the fill below clips to its own
-      // radius, and a clipped layer casts no iOS shadow.
-      shadowColor: sf.shadow,
-      shadowOpacity: 0.5,
-      shadowRadius: 14,
-      shadowOffset: { width: 0, height: 8 },
-      elevation: 8,
-    },
-    btnFill: {
-      width: size,
-      height: size,
-      borderRadius: size / 2,
-      justifyContent: 'center',
       alignItems: 'center',
+      justifyContent: 'center',
+    },
+    // The glyph floats over the sphere rather than inside it: the orb clips its
+    // own children to a circle, and the listening rings need to leave the box.
+    glyph: {
+      ...StyleSheet.absoluteFillObject,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    stopBadge: {
+      width: 30,
+      height: 30,
+      borderRadius: 15,
+      alignItems: 'center',
+      justifyContent: 'center',
     },
   });
 }

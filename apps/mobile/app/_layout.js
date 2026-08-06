@@ -5,7 +5,6 @@ import NaviFloatingMic from '@/components/NaviFloatingMic';
 import NaviTouchCapture from '@/components/NaviTouchCapture';
 import NaviUserStateBackground from '@/components/NaviUserStateBackground';
 import NaviWelcomeScreen from '@/components/NaviWelcomeScreen';
-import VoiceStatusIndicator from '@/components/VoiceStatusIndicator';
 import naviVoice from '@/components/NaviVoice';
 import { NaviAdaptationProvider, useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { supabase } from '@/lib/supabase';
@@ -414,13 +413,17 @@ function RootNavigator() {
       {/* Engine always, button only where there is no docked mic.
           The Navigation tab docks its own into the bottom bar; a second
           floating one there is the overlay that covered the composer. */}
+      {/* No status chip at the top any more. The mic state is carried by the
+          control itself — the orb docked in the centre of the tab bar in the
+          app, and the floating bubble before it — so the chip was a second copy
+          of the same fact, pinned over the top of every screen. The full-screen
+          listening overlay still announces the session in words. */}
       <NaviFloatingMic
         style={{}}
         onVoiceResult={handleGlobalVoice}
         enableConversation={step === 'app'}
         headless={step === 'app'}
       />
-      <VoiceStatusIndicator />
     </>
   );
 }
