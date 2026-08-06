@@ -129,6 +129,9 @@ class AdaptRequest(BaseModel):
     html: Optional[str] = None
     # Ranked blocks from CLUTTER_MAP_SCRIPT — selectors the model may choose.
     clutter_map: Optional[list[dict[str, Any]]] = None
+    # Client profile fingerprint — aligns server prompt with on-device CSS.
+    capabilities: Optional[list[dict[str, Any]]] = None
+    tokens: Optional[dict[str, Any]] = None
 
 
 @router.post("/web/adapt")
@@ -172,6 +175,13 @@ async def adapt_site(
     profile = database.fetch_profile(user.user_id) or {}
     caps = database.get_capabilities(user.user_id)
     profile = {**profile, "capabilities": caps}
+    if payload.capabilities is not None:
+        profile = {**profile, "capabilities": payload.capabilities}
+    if payload.tokens:
+        profile = {
+            **profile,
+            "adaptation": {**(profile.get("adaptation") or {}), **payload.tokens},
+        }
 
     adaptation = page_adapter.adapt_page(
         payload.url,

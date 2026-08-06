@@ -480,7 +480,12 @@ export class NaviBrowserAgent {
   /** At least one recorded step succeeded — chat must not claim total failure. */
   get hadProgress() {
     return (this._history || []).some(
-      (h) => h && h.ok === true && h.type && h.type !== 'user_answer'
+      (h) =>
+        h &&
+        h.ok === true &&
+        h.type &&
+        h.type !== 'user_answer' &&
+        countsAsProgress({ ok: true, changed: h.changed }, 0)
     );
   }
 
@@ -949,9 +954,11 @@ export class NaviBrowserAgent {
 
     if (!verdict.analyse) {
       this._debug('analysis_skipped', { reason: verdict.reason });
-      // The previous reading is kept rather than cleared. It describes the same
-      // kind of page, and a stale orientation beats none — `goal_progress` is
-      // recomputed on the device from the live snapshot regardless.
+      // Query/hash changed on the same path — keep orientation stale so
+      // filter/sort steps are not marked done from an old page_state.
+      if (verdict.reason === 'same_page') {
+        this._analysis = null;
+      }
       return;
     }
 
@@ -1057,6 +1064,18 @@ export class NaviBrowserAgent {
       let timer = null;
       let settled = false;
 
+      const mayNavigateEarly = (() => {
+        if (!action) return false;
+        if (action.type === 'navigate' || action.type === 'submit') return true;
+        if (action.type === 'click') {
+          const why = String(action.why || '');
+          if (/href|lien|link|navigat|ouvr|submit|recherch|search/i.test(why)) {
+            return true;
+          }
+        }
+        return false;
+      })();
+
       // A flag rather than an identity check on `_pendingAction`: `handleMessage`
       // nulls that field before calling it, so comparing against it would make
       // the real result the one outcome that never lands.
@@ -1080,7 +1099,7 @@ export class NaviBrowserAgent {
       if (startedAt && this.getCurrentUrl) {
         watcher = setInterval(() => {
           const now = this.getCurrentUrl?.();
-          if (now && now !== startedAt) {
+          if (now && now !== startedAt && mayNavigateEarly) {
             settle({ ok: true, changed: true, error: null, navigated: true });
           }
         }, ACTION_NAV_POLL_MS);
@@ -1198,8 +1217,9 @@ export class NaviBrowserAgent {
    * how much went in; the characters themselves have never left the device and do
    * not start here.
    */
-  _recordStep(action, result, { blocked = null } = {}) {
+  _recordStep(action, result, { blocked = null, snapshot = null } = {}) {
     const typed = action?.type === 'type' ? action.text : action?.value;
+    const searchSubmit = marksSearchSubmitted(action, result, snapshot);
     this._history.push({
       type: action?.type ?? null,
       ref: action?.ref ?? null,
@@ -1208,6 +1228,7 @@ export class NaviBrowserAgent {
       error: result?.error ?? null,
       blocked,
       source: action?.source || null,
+      searchSubmit,
       // DID IT ACTUALLY DO ANYTHING? `ok` only says the call ran. `changed` says
       // the text stuck, or the click moved something — the distinction between
       // "I typed it" and "I typed it and the field reverted", which is precisely
@@ -2188,8 +2209,14 @@ export class NaviBrowserAgent {
 
         action = this._coerceSearchAction(action);
 
+        let guardElements = snapshot.elements || [];
+        if (action.type === 'type' || action.type === 'click' || action.type === 'select') {
+          const fresh = await this._snapshotWhenReady('elements', { quiet: true });
+          if (fresh?.elements?.length) guardElements = fresh.elements;
+        }
+
         const guard = checkAction(action, {
-          elements: snapshot.elements || [],
+          elements: guardElements,
           task: this._task,
           bindings: binding.bound,
         });
@@ -2521,7 +2548,7 @@ export class NaviBrowserAgent {
           this._coveredRefs = this._coveredRefs || new Set();
           this._coveredRefs.add(String(action.ref));
         }
-        this._recordStep(action, result);
+        this._recordStep(action, result, { snapshot });
         // NOT CHARGED HERE. Which counter this belongs to depends on whether
         // the page moved, and that is not known until `evaluateActionResult`
         // below. Charging up front is precisely the bug: a no-op was billed to

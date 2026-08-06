@@ -149,7 +149,7 @@ function parseInput(input) {
 // ── Main Component ─────────────────────────
 
 export default function BrowserScreen() {
-  const { tokens, setContentFontFamily } = useNaviTheme();
+  const { tokens, setContentFontFamily, capabilitiesTick } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
   const { colors, minTouchTarget } = tokens;
   const windowSize = useWindowDimensions();
@@ -246,6 +246,8 @@ export default function BrowserScreen() {
   const [sourceUrl, setSourceUrl] = useState(null);
   /** Last injected adaptation script — re-applied after a full document load. */
   const lastAdaptationScriptRef = useRef(null);
+  /** Adaptation payload for A+/Police re-inject without re-fetching the model. */
+  const lastAdaptPayloadRef = useRef(null);
   const adaptationOnRef = useRef(false);
   useEffect(() => {
     adaptReadTextRef.current = adaptReadText;
@@ -275,10 +277,13 @@ export default function BrowserScreen() {
 
   const openUrl = useCallback((url) => {
     lastAdaptationScriptRef.current = null;
+    lastAdaptPayloadRef.current = null;
     adaptationOnRef.current = false;
     setAdaptationOn(false);
     setSuggestReader(false);
     setAdaptReadText('');
+    setAdaptOverlapPairs(0);
+    setAdaptFontScaleOffset(0);
     setSourceUrl(url);
     setCurrentUrl(url);
   }, []);
@@ -799,6 +804,39 @@ export default function BrowserScreen() {
     );
   }, [tokens, adaptFontFamily, adaptFontScaleOffset, adaptOverlapPairs]);
 
+  // Keep WebView font in sync with profile (mini-games / Compte lab).
+  useEffect(() => {
+    if (tokens.fontFamily && tokens.fontFamily !== 'system') {
+      setAdaptFontFamily(tokens.fontFamily);
+    }
+  }, [tokens.fontFamily, capabilitiesTick]);
+
+  const reinjectAdaptation = useCallback(() => {
+    const payload = lastAdaptPayloadRef.current;
+    if (!payload || !adaptationOnRef.current || !webViewRef.current) return;
+    const presentation = {
+      ...readingPresentation(adaptFontFamily),
+      speak: false,
+      speakOnFocus: false,
+      reduceMotion: true,
+    };
+    const script = buildAdaptationScript(payload.adaptation, payload.adaptTokens, presentation);
+    lastAdaptationScriptRef.current = script;
+    webViewRef.current.injectJavaScript(clearAdaptationJs());
+    webViewRef.current.injectJavaScript(script);
+    webViewRef.current.injectJavaScript(NAVI_AGENT_SCRIPT);
+    adaptLog('reinject_controls', {
+      fontScale: presentation.fontScale,
+      fontFamily: presentation.fontFamily,
+      overlapPairs: adaptOverlapPairs,
+    });
+  }, [readingPresentation, adaptFontFamily, adaptOverlapPairs]);
+
+  useEffect(() => {
+    if (!adaptationOn) return;
+    reinjectAdaptation();
+  }, [adaptFontScaleOffset, adaptFontFamily, adaptOverlapPairs, adaptationOn, reinjectAdaptation]);
+
   const speakAdaptText = useCallback((text) => {
     const spoken = String(text || '').trim();
     if (!spoken) return;
@@ -959,6 +997,7 @@ export default function BrowserScreen() {
     const presentation = {
       ...readingPresentation(profileFont),
       speak: false,
+      speakOnFocus: false,
       reduceMotion: true,
     };
     const adaptTokens = { ...tokens, reduceMotion: true };
@@ -983,6 +1022,7 @@ export default function BrowserScreen() {
       const hides = adaptation?.elementsToHideSelectors || [];
       const script = buildAdaptationScript(adaptation, adaptTokens, presentation);
       lastAdaptationScriptRef.current = script;
+      lastAdaptPayloadRef.current = { adaptation, adaptTokens };
       if (!webViewRef.current) {
         adaptWarn('inject_fail', `${label}: no webViewRef`);
         return false;
@@ -1168,7 +1208,10 @@ export default function BrowserScreen() {
     setSuggestReader(false);
     setAdaptReadText('');
     setAdaptPromptVisible(false);
+    setAdaptOverlapPairs(0);
+    setAdaptFontScaleOffset(0);
     lastAdaptationScriptRef.current = null;
+    lastAdaptPayloadRef.current = null;
     naviVoice.stop?.();
     let cancelled = false;
     adaptationPreferenceFor(currentUrl).then((choice) => {

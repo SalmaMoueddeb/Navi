@@ -330,12 +330,25 @@ function normalizeShoppingFollowUp(text) {
  * Whether a successful action means "search was launched" — planner or heuristic.
  * Used so Wikipedia/directory sessions do not re-bootstrap after a result opens.
  */
-function marksSearchSubmitted(action, result) {
+function marksSearchSubmitted(action, result, snapshot = null) {
   if (!result?.ok || !action) return false;
   if (action.type === 'submit') return true;
   if (action.type !== 'click') return false;
   const why = String(action.why || '');
-  return /lancer la recherche|soumettre|submit|rechercher|search/i.test(why);
+  if (/lancer la recherche|soumettre|submit|rechercher|search/i.test(why)) return true;
+  const target = (snapshot?.elements || []).find(
+    (el) => String(el?.ref) === String(action.ref)
+  );
+  if (!target) return false;
+  const haystack = `${target.label || ''} ${target.name || ''} ${target.type || ''}`;
+  return /recherch|search\b|lancer\s+la\s+recherche/i.test(haystack) || target.type === 'submit';
+}
+
+/**
+ * Shared search-progress signal for the agent loop and sub-goal tracker.
+ */
+function markSearchProgress(action, result, snapshot = null) {
+  return marksSearchSubmitted(action, result, snapshot);
 }
 
 module.exports = {
@@ -347,4 +360,5 @@ module.exports = {
   normalizeShoppingFollowUp,
   isFacetControl,
   marksSearchSubmitted,
+  markSearchProgress,
 };

@@ -111,9 +111,10 @@ export default function NaviMessageBubble({
   const status = task?.status;
   const options = task?.proposed_options || [];
 
-  // A confirmation is only answerable when there is something concrete to say
-  // yes to. Without a site, "Oui, vas-y" would confirm nothing.
-  const showConfirm = status === 'needs_clarification' && !!task?.target_site;
+  // A confirmation is answerable whenever Agent 5 asked for one. Without a
+  // site, the buttons still resolve yes/no — the server carries pending state.
+  const showConfirm = status === 'needs_clarification' && !task?.stale;
+  const confirmSiteLabel = task?.target_site || 'cette action';
   const showVoiceRead = isNavi && message.voiceReadPrompt && message.voiceReadText;
   const showSpeakButton =
     isNavi && !awaitingFirstToken && !message.hideSpeakButton && !message.voiceReadPrompt;
@@ -251,7 +252,7 @@ export default function NaviMessageBubble({
               onPress={() => onConfirm?.(task)}
               accessibilityRole="button"
               accessibilityLabel="Oui, vas-y"
-              accessibilityHint={`Confirme que Navi peut continuer sur ${task.target_site}`}
+              accessibilityHint={`Confirme que Navi peut continuer : ${confirmSiteLabel}`}
             >
               <Ionicons name="checkmark" size={18} color={colors.textOnPrimary} />
               <Text style={s.confirmYesText}>Oui, vas-y</Text>

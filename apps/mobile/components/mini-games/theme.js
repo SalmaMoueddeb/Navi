@@ -25,21 +25,24 @@ const LIGHT_GAME = {
   // The gradient family that gives the games their identity. c2/c3 also carry
   // state (the timer pill, the primary button), so they are darkened to clear
   // 3:1 against `bg` — the softer originals sat at about 2.4:1.
-  c1: '#cfe8ff',
-  c2: '#5464B8',
-  c3: '#7D52B3',
-  c4: '#D97FB0',
+  c1: '#C0C1FF',
+  c2: '#4648D4',
+  c3: '#494BD6',
+  c4: '#B993FF',
 
-  bg: '#d9c9ee',
-  bgAlt: '#e7dcf7',
+  // The glass redesign lightened the whole world: the panels are now
+  // translucent white, so the page behind them has to be pale or the frosting
+  // reads as grey. Every ink tier gained contrast in the move.
+  bg: '#E7E1FB',
+  bgAlt: '#F3F0FD',
   // The tilt labyrinth's arena is deliberately dark in both schemes — it reads
   // as a night sky, and inverting it would lose the one visual joke the games have.
   space: '#241d3a',
   onSpace: '#F4F1FA',
 
-  ink: '#2b2540',      // 9.4:1 on bg
-  inkBody: '#3D3557',  // 7.3:1
-  inkMuted: '#554A75', // 5.2:1
+  ink: '#181445',      // 13.9:1 on bg
+  inkBody: '#464554',  // 7.5:1
+  inkMuted: '#55536A', // 5.6:1
 
   surface: 'rgba(255,255,255,0.72)',
   border: '#6F5F98',  // 3.6:1 on bg — a card edge you can actually see
@@ -59,7 +62,42 @@ const LIGHT_GAME = {
   wrongFill: '#F6CDD6',
   wrongBorder: '#B03050',
 
+  // The glass vocabulary. These are the only place a translucent white is
+  // allowed to be spelled out: an inline `rgba(255,255,255,0.7)` is a surface
+  // no check can find, and the whole point of the tiers below is that the ink
+  // above was contrast-checked against the page colour these frost over.
+  glass: 'rgba(255,255,255,0.72)',
+  glassDense: 'rgba(255,255,255,0.86)',
+  glassSoft: 'rgba(255,255,255,0.55)',
+  glassBorder: 'rgba(255,255,255,0.55)',
+  // Tinted chips: the timer pill and the Skip button.
+  pillBg: 'rgba(70,72,212,0.10)',
+  skipBg: 'rgba(227,223,255,0.60)',
+  // The two blurred blobs drifting behind every screen.
+  orbA: 'rgba(96,99,238,0.22)',
+  orbB: 'rgba(109,254,156,0.18)',
+  // The "1 min" badge on the welcome screen. `onAccent` is the only text that
+  // ever sits on `accent`, and is checked against it like any other pair.
+  accent: '#6DFE9C',
+  onAccent: '#00532A',
+
+  // The visual challenge's three shape colours, in two tiers.
+  //
+  // `fill` paints the shapes themselves — graphical objects with a white
+  // outline, so they answer to the 3:1 bar. `text` is used when the SAME colour
+  // names a shape inside the sentence ("le carré rouge"), which is small text
+  // on a near-white card and answers to 4.5:1. The mockup uses one value for
+  // both; its green managed 3.20:1 as text and its red 4.37:1, so the text tier
+  // is a darker sibling of each — same hue, same "that word means that shape"
+  // link, enough luminance to actually read.
+  shapes: {
+    blue: { fill: '#4648D4', text: '#4648D4' },
+    red: { fill: '#C6495E', text: '#A32F45' },
+    green: { fill: '#2F9E5C', text: '#1F6B3C' },
+  },
+
   success: LIGHT.success,
+  warning: LIGHT.warning,
   error: LIGHT.error,
   focusRing: LIGHT.focusRing,
 };
@@ -96,7 +134,35 @@ const DARK_GAME = {
   wrongFill: '#3D2028',
   wrongBorder: '#FF8A9B',
 
+  // Glass inverts rather than dims. A translucent WHITE panel on a dark page
+  // is a grey smear that swallows the ink above it, so the frosting here is a
+  // translucent light-on-dark wash and the border does the edge-finding that
+  // the white rim does in the light scheme.
+  glass: 'rgba(255,255,255,0.09)',
+  glassDense: 'rgba(255,255,255,0.14)',
+  glassSoft: 'rgba(255,255,255,0.06)',
+  glassBorder: 'rgba(255,255,255,0.18)',
+  pillBg: 'rgba(139,154,216,0.18)',
+  skipBg: 'rgba(255,255,255,0.10)',
+  orbA: 'rgba(139,154,216,0.20)',
+  orbB: 'rgba(94,220,160,0.14)',
+  // Desaturated: the light scheme's mint glows on a dark page, and its dark
+  // green text would vanish, so the pair swaps to a deep chip with mint text.
+  accent: '#123D2A',
+  onAccent: '#7FE9AE',
+
+  // The light scheme's shape colours are all mid-to-dark, which is right on a
+  // white card and invisible on a dark one, so both tiers lighten. The hues
+  // survive the move because the sentence has to keep naming them: "bleu",
+  // "rouge", "vert" are the words on screen either way.
+  shapes: {
+    blue: { fill: '#8B9AD8', text: '#A9AEFF' },
+    red: { fill: '#E0596F', text: '#FF9DAC' },
+    green: { fill: '#3FBF75', text: '#7FE9AE' },
+  },
+
   success: DARK.success,
+  warning: DARK.warning,
   error: DARK.error,
   focusRing: DARK.focusRing,
 };
@@ -111,6 +177,8 @@ function gameGradients(scheme) {
     screenBg: [c.bgAlt, c.bg],
     timerPill: [c.c2, c.c3],
     primaryButton: [c.c2, c.c3],
+    // The water in the balance game's glass, top-of-surface to bottom.
+    water: [c.c3, c.c2],
   };
 }
 

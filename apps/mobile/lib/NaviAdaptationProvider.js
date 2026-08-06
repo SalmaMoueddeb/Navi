@@ -283,6 +283,12 @@ export function NaviAdaptationProvider({ children }) {
       const local = deriveLocalAdaptation(capabilities);
       if (!local) return null;
 
+      try {
+        getSharedNaviUserStateAgent()?.seedCapabilities?.(capabilities);
+      } catch {
+        /* telemetry must not block adaptation */
+      }
+
       const merged = mergeAdaptations(local, null);
       setAdaptation(merged);
       await writeJson(ADAPTATION_KEY, merged);
@@ -360,6 +366,7 @@ export function NaviAdaptationProvider({ children }) {
       refreshProfile,
       setContentFontFamily,
       contentFontFamily,
+      capabilitiesTick,
     }),
     [
       tokens,
@@ -372,6 +379,7 @@ export function NaviAdaptationProvider({ children }) {
       refreshProfile,
       setContentFontFamily,
       contentFontFamily,
+      capabilitiesTick,
     ]
   );
 

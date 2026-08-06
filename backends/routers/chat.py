@@ -34,7 +34,7 @@ import time
 import unicodedata
 from typing import Any, AsyncIterator, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -204,17 +204,34 @@ def _agent5_for(session_key: str):
             if now - last_used > AGENT5_SESSION_TTL_SECONDS:
                 del _agent5_sessions[key]
 
-        # A bound, so an unbounded stream of session ids cannot grow this
-        # without limit. Oldest first: the conversation nobody has touched in
-        # longest is the one least likely to be waiting on a confirmation.
         while len(_agent5_sessions) >= AGENT5_MAX_SESSIONS:
             oldest = min(_agent5_sessions, key=lambda k: _agent5_sessions[k][0])
             del _agent5_sessions[oldest]
 
         entry = _agent5_sessions.get(session_key)
-        agent = entry[1] if entry else Agent5()
+        if entry:
+            agent = entry[1]
+        else:
+            agent = Agent5()
+            user_id, session_id = session_key.split(":", 1)
+            stored = database.load_agent5_session(user_id, session_id)
+            if stored:
+                agent.pending_confirmation = stored.get("pending_confirmation")
+                agent.history = list(stored.get("history") or [])
         _agent5_sessions[session_key] = (now, agent)
         return agent
+
+
+def _persist_agent5(agent, session_key: str) -> None:
+    user_id, session_id = session_key.split(":", 1)
+    database.save_agent5_session(
+        user_id,
+        session_id,
+        {
+            "pending_confirmation": agent.pending_confirmation,
+            "history": list(agent.history or [])[-20:],
+        },
+    )
 
 
 # What the client may tell Agent 5 about the page on screen, and how much of it.
@@ -349,7 +366,8 @@ def _classify_web_intent(
 ) -> Optional[dict]:
     """Agent 5. Only worth running when the message looks like a web request."""
     try:
-        result = _agent5_for(session_key).handle(
+        agent = _agent5_for(session_key)
+        result = agent.handle(
             turn.message,
             profile=profile,
             # Was hardcoded to the default "text", which made the voice branch of
@@ -358,6 +376,7 @@ def _classify_web_intent(
             output_modality="voice" if turn.interaction_mode == "voice" else "text",
             page_context=page_context,
         )
+        _persist_agent5(agent, session_key)
         return result.to_dict() if hasattr(result, "to_dict") else dict(result)
     except Exception as exc:  # noqa: BLE001
         print(f"[chat] Agent 5 unavailable: {exc}")
@@ -458,6 +477,12 @@ def _clamp_nav_denial(
         return reply
     if web_task and web_task.get("status") == "feasible":
         return _confirm_web_task_message(web_task)
+    agent_status = str((page_context or {}).get("agent_status") or "")
+    if agent_status in ("running", "paused", "awaiting_user"):
+        return (
+            "Navi est en train d'agir sur la page ouverte. "
+            "Dites-moi si vous voulez qu'elle continue ou change de direction."
+        )
     if _looks_like_web_task(analysis, turn.message, page_context):
         return (
             "Navi peut ouvrir des sites et agir pour vous. "
@@ -548,6 +573,15 @@ async def _stream_turn(
     if turn.interaction_mode == "voice":
         system_prompt += config.VOICE_SYSTEM_PROMPT_SUFFIX
     system_prompt += session_context_prompt_block(session_context)
+
+    page_context = _sanitize_page_context(turn.page_context)
+    if page_context:
+        agent_status = str(page_context.get("agent_status") or "")
+        if agent_status in ("running", "paused", "awaiting_user"):
+            system_prompt += (
+                "\n\nL'agent navigateur Navi est EN COURS sur la page ouverte. "
+                "Ne dis pas que tu ne peux pas naviguer sur internet ni ouvrir des sites."
+            )
 
     messages = [{"role": "system", "content": system_prompt}]
     for entry in turn.conversation_history[-20:]:
@@ -656,6 +690,29 @@ async def _stream_turn(
             "current_state_saved": bool(analysis),
         },
     )
+
+
+@router.get("/chat/session")
+async def get_chat_session(
+    session_id: Optional[str] = Query(None),
+    user: AuthenticatedUser = Depends(current_user),
+):
+    """Resync Agent 5 pending confirmation after app restart."""
+    sid = session_id or "default"
+    session_key = f"{user.user_id}:{sid}"
+    pending = None
+    stored = database.load_agent5_session(user.user_id, sid)
+    if stored:
+        pending = stored.get("pending_confirmation")
+    with _agent5_lock:
+        entry = _agent5_sessions.get(session_key)
+        if entry and entry[1].pending_confirmation is not None:
+            pending = entry[1].pending_confirmation
+    return {
+        "session_id": sid,
+        "has_pending": pending is not None,
+        "pending_confirmation": pending,
+    }
 
 
 @router.post("/chat")

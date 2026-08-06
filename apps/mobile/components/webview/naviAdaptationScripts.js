@@ -73,8 +73,12 @@ export function resolveReadingSettings(tokens = {}, presentation = {}) {
       : contrastFromTokens(tokens),
     // Adapter = calm page: kill motion even if the OS flag is off.
     reduceMotion: readingMode ? true : !!tokens.reduceMotion,
-    // Voice is part of Adapter — RN speaks after inject when this is true.
-    speak: readingMode ? true : !!presentation.speak,
+    // Respect explicit opt-out (Adapter sets speak: false). Post-inject TTS only
+    // when the caller asked for it; focus-mode tap-to-read uses speakOnFocus.
+    speak: presentation.speak === true,
+    speakOnFocus:
+      presentation.speakOnFocus === true ||
+      (presentation.speak !== false && presentation.focusMode && presentation.focusMode !== 'none'),
   };
 }
 
@@ -191,6 +195,8 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     // reader's finger. Driven by `hesitation_rate` (scroll hesitation = losing
     // your place) or low `reading_comfort`.
     focusMode: presentation.focusMode || 'none',
+    speak: reading.speak,
+    speakOnFocus: reading.speakOnFocus,
     // Someone who zooms cannot use columns: at 200% a two-column layout needs
     // horizontal scrolling for every single line.
     // Opt-IN, not opt-out: `!== false` would linearise every profile that has
@@ -423,7 +429,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
               // NOT ON A LINK. Tapping an anchor means "go there"; hijacking it
               // to read the sentence would break navigation, so those fall
               // through to the page.
-              if (!el.closest || !el.closest('a')) {
+              if (a.speakOnFocus && (!el.closest || !el.closest('a'))) {
                 try {
                   var say = (el.innerText || '').replace(/\\s+/g, ' ').trim();
                   if (say) {
@@ -783,6 +789,13 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         undone: autoUndone,
         keptRatio: Math.round(keptRatio * 100) / 100
       }));
+    }
+
+    // Rolled-back selectors must not return via permanent CSS or SPA re-hide.
+    if (autoUndone.length) {
+      var undoneSet = {};
+      for (var uu = 0; uu < autoUndone.length; uu++) undoneSet[autoUndone[uu]] = true;
+      safeHides = safeHides.filter(function(sel) { return !undoneSet[sel]; });
     }
 
     try {

@@ -24,6 +24,7 @@ const {
   scoreAdaptation,
   undoableSelectors,
   visibleArea,
+  hidesAfterAutoUndo,
 } = require('../calculations/adaptationScore');
 
 let checks = 0;
@@ -120,6 +121,15 @@ check('with no deterministic list, every model hide is undoable', () => {
 
 check('blank and malformed selectors are dropped rather than undone', () => {
   assert.deepStrictEqual(undoableSelectors(['  ', null, 'nav', 42], []), ['nav', '42']);
+});
+
+check('auto-undone selectors are excluded from permanent hides', () => {
+  const out = hidesAfterAutoUndo(['.bad', '.good', '.bad2'], ['.bad', '.bad2']);
+  assert.deepStrictEqual(out, ['.good']);
+});
+
+check('no auto-undo keeps all hides', () => {
+  assert.deepStrictEqual(hidesAfterAutoUndo(['a', 'b'], []), ['a', 'b']);
 });
 
 // --- garbage ------------------------------------------------------------------

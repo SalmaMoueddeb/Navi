@@ -71,23 +71,20 @@ function looksLikeSearchUrl(url) {
   return SEARCH_URL_RE.test(String(url || ''));
 }
 
+const { marksSearchSubmitted } = require('./shoppingHeuristics');
+
 /**
  * Did the history successfully submit a search?
  *
- * Deliberately loose about HOW: a `submit`, a click on a search button, or a
- * `type` followed by anything that moved the page all count. Requiring a
- * specific action type is how the shopping heuristic's untagged actions would
- * fall through the crack.
+ * Requires an explicit submit or a click on a search control — not any click
+ * after typing, which falsely completed search on pages that already had query
+ * params in the URL.
  */
 function searchWasSubmitted(history) {
   const entries = Array.isArray(history) ? history : [];
-  let typed = false;
   for (const entry of entries) {
     if (!entry || entry.ok !== true) continue;
-    if (entry.type === 'type') typed = true;
-    if (entry.type === 'submit') return true;
-    // A click after typing is the search button, on every site that has one.
-    if (entry.type === 'click' && typed) return true;
+    if (entry.type === 'submit' || entry.searchSubmit === true) return true;
   }
   return false;
 }
@@ -129,10 +126,10 @@ function isStepComplete(goal, context) {
     case 'search': {
       if (!submitted) return false;
       if (looksLikeSearchUrl(afterUrl)) return true;
-      const moved = pagePath(beforeUrl) !== pagePath(afterUrl) || queryPart(afterUrl);
+      const pathMoved = pagePath(beforeUrl) !== pagePath(afterUrl);
+      const queryMoved = queryPart(beforeUrl) !== queryPart(afterUrl);
+      const moved = pathMoved || queryMoved;
       if (state) return state === 'results' || state === 'article';
-      // No Agent 6: page moved after submit means the search took effect — even
-      // when the destination is an article URL (Wikipedia) rather than a search URL.
       return !!moved;
     }
 

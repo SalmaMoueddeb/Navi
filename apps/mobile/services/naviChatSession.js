@@ -35,8 +35,10 @@ import { getNaviContextManager } from '@/services/NaviContextManager';
 import { productsFromResultSample } from '@/services/calculations/productFilters';
 import { buildDigest } from '@/services/calculations/resultDigest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { naviRequest } from '@/lib/naviApi';
 
 const STORAGE_KEY = '@navi_chat_messages';
+const SESSION_STORAGE_KEY = '@navi_chat_session_id';
 
 let service = null;
 let messages = [];
@@ -56,6 +58,37 @@ AsyncStorage.getItem(STORAGE_KEY).then((data) => {
     }
   }
 });
+
+AsyncStorage.getItem(SESSION_STORAGE_KEY)
+  .then((sid) => {
+    if (sid) getSharedChatbotService().sessionId = sid;
+  })
+  .then(() => resyncAgent5Session())
+  .catch(() => {});
+
+/** Drop stale confirmation chips when the server has no pending_confirmation. */
+export async function resyncAgent5Session() {
+  const service = getSharedChatbotService();
+  const sid = service.sessionId;
+  if (!sid) return;
+  try {
+    const data = await naviRequest(
+      `/api/v1/chat/session?session_id=${encodeURIComponent(sid)}`
+    );
+    if (data?.has_pending) return;
+    let changed = false;
+    const next = messages.map((m) => {
+      if (m.webTask?.status === 'needs_clarification') {
+        changed = true;
+        return { ...m, webTask: { ...m.webTask, status: 'stale', stale: true } };
+      }
+      return m;
+    });
+    if (changed) setMessages(next);
+  } catch {
+    // Offline — keep local UI; user can still type.
+  }
+}
 
 /** Matches chat replies that falsely claim Navi cannot browse. */
 const NAV_DENIAL_RE =
@@ -311,6 +344,11 @@ export async function sendChatMessage(
     });
 
     if (!response) return null;
+
+    if (response.sessionId) {
+      getSharedChatbotService().sessionId = response.sessionId;
+      AsyncStorage.setItem(SESSION_STORAGE_KEY, response.sessionId).catch(() => {});
+    }
 
     if (response.isError) {
       updateMessage(replyIndex, { text: response.errorMessage });

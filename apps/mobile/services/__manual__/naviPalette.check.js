@@ -86,6 +86,24 @@ const SURFACES = ['background', 'surface', 'surfaceAlt'];
 {
   const { gameTheme } = require('../../components/mini-games/theme');
 
+  /**
+   * Flatten an `rgba(r,g,b,a)` layer over an opaque hex backdrop.
+   *
+   * THIS IS THE WHOLE REASON THE GLASS TOKENS EXIST. A translucent surface has
+   * no colour of its own, so `contrastRatio` cannot be handed one — and that is
+   * exactly the hole the header of the mini-games palette describes, where text
+   * was muted with `opacity: 0.5` and no check could see it. Compositing first
+   * turns the surface back into something checkable.
+   */
+  function composite(rgba, backdropHex) {
+    const parts = /rgba?\(([^)]+)\)/.exec(rgba);
+    assert.ok(parts, `composite() expected an rgba() string, got ${rgba}`);
+    const [r, g, b, a = 1] = parts[1].split(',').map((n) => Number(n.trim()));
+    const back = [1, 3, 5].map((i) => parseInt(backdropHex.substr(i, 2), 16));
+    const mixed = [r, g, b].map((c, i) => Math.round(c * a + back[i] * (1 - a)));
+    return `#${mixed.map((c) => c.toString(16).padStart(2, '0')).join('')}`;
+  }
+
   ['light', 'dark'].forEach((scheme) => {
     const game = gameTheme(scheme);
 
@@ -103,6 +121,37 @@ const SURFACES = ['background', 'surface', 'surfaceAlt'];
     // foreground has to be checked against it rather than against `bg`.
     const onSpace = contrastRatio(game.onSpace, game.space);
     assert.ok(onSpace >= AA_TEXT, `mini-games ${scheme}: onSpace is ${onSpace.toFixed(2)}:1`);
+
+    // Same rule for the welcome badge: `accent` is an opaque chip, so the only
+    // thing its label's legibility depends on is `onAccent` against it. The
+    // light scheme's mint would swallow light text and the dark scheme's chip
+    // would swallow dark text, which is exactly why the pair swaps by scheme
+    // rather than the fill alone being darkened.
+    const onAccent = contrastRatio(game.onAccent, game.accent);
+    assert.ok(onAccent >= AA_TEXT, `mini-games ${scheme}: onAccent is ${onAccent.toFixed(2)}:1`);
+
+    // The visual challenge's shape colours, against the glass panel they are
+    // actually drawn on rather than against `bg`. `glass` is translucent, so
+    // the real backdrop is the composite — checking against `bg` would flatter
+    // the light scheme and fail the dark one for the wrong reason.
+    //
+    // The two tiers answer to different bars ON PURPOSE: a shape is a graphical
+    // object (3:1), the same colour naming that shape inside the sentence is
+    // small text (4.5:1). Collapsing them to one value is what put a 3.20:1
+    // green in the mockup.
+    const glassSurface = composite(game.glass, game.bg);
+    Object.entries(game.shapes).forEach(([tone, pair]) => {
+      const fill = contrastRatio(pair.fill, glassSurface);
+      assert.ok(
+        fill >= AA_LARGE,
+        `mini-games ${scheme}: shapes.${tone}.fill is ${fill.toFixed(2)}:1 on glass, needs ${AA_LARGE}:1`
+      );
+      const text = contrastRatio(pair.text, glassSurface);
+      assert.ok(
+        text >= AA_TEXT,
+        `mini-games ${scheme}: shapes.${tone}.text is ${text.toFixed(2)}:1 on glass, needs ${AA_TEXT}:1`
+      );
+    });
 
     // Borders and the gradient stops that carry state must clear the UI bar.
     ['border', 'c2', 'c3'].forEach((key) => {

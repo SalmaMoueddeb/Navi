@@ -5,13 +5,34 @@ const {
   buildCompleteEnvelope,
   aggregateSession,
 } = require('../MiniGamesResultsService');
-const { MINI_GAMES } = require('../miniGamesConfig');
+const { CHALLENGES, MINI_GAMES } = require('../miniGamesConfig');
 
 assert.strictEqual(MINI_GAMES.length, 4);
 assert.deepStrictEqual(
   MINI_GAMES.map((g) => g.id),
   ['follow-path', 'reading-challenge', 'pattern-detective', 'tilt-labyrinth']
 );
+
+// --- every game is reachable from exactly one challenge ----------------------
+// The redesign put three challenges on screen in front of four envelopes, and
+// the orchestrator fills an envelope only when the challenge that owns it says
+// so. A game id missing from `CHALLENGES` therefore does not crash: it quietly
+// reports as SKIPPED in every session forever, and the capability it feeds
+// simply stops being measured. That is the failure this assertion exists to
+// make loud, because nothing else downstream can tell "nobody played it" from
+// "nobody was ever asked to".
+{
+  const routed = CHALLENGES.flatMap((c) => c.games);
+  assert.deepStrictEqual(
+    [...routed].sort(),
+    MINI_GAMES.map((g) => g.id).sort(),
+    'every MINI_GAMES id must be claimed by exactly one challenge'
+  );
+  assert.strictEqual(new Set(routed).size, routed.length, 'a game id is claimed by more than one challenge');
+  CHALLENGES.forEach((c) => {
+    assert.ok(c.id && c.name && Array.isArray(c.games) && c.games.length > 0, `challenge ${c.id} is malformed`);
+  });
+}
 
 const skip = buildSkipEnvelope('follow-path', 'Suis le chemin', 1234);
 assert.strictEqual(skip.completed, false);

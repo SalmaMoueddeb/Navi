@@ -143,7 +143,7 @@ export async function submitUserTurn(
     try {
       const { correctUtterance } = require('@/services/voice/correctUtterance');
       const { agentDebug } = require('@/services/calculations/naviAgentDebug');
-      const pageUrl = String(host.getCurrentUrl?.() || '').slice(0, 120);
+      const pageUrl = String(host?.getCurrentUrl?.() || '').slice(0, 120);
       const correction = await correctUtterance(trimmed, {
         context: pageUrl ? { page_url: pageUrl } : { step: 'app' },
         timeoutMs: 4000,

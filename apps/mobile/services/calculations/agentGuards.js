@@ -73,6 +73,7 @@ const KNOWN_SITE_ALIASES = {
   amazon: 'amazon.com',
   decathlon: 'decathlon.com',
   boulanger: 'boulanger.com',
+  mytek: 'mytek.tn',
 };
 
 /**
@@ -367,6 +368,13 @@ function admitTask(agent5Output) {
           ? agent5Output.success_criteria.trim().slice(0, 300)
           : null,
       subGoals: normalizeSubGoals(agent5Output.sub_goals),
+      proposedOptions: Array.isArray(agent5Output.proposed_options)
+        ? agent5Output.proposed_options.slice(0, 8)
+        : [],
+      messageForUser:
+        typeof agent5Output.message_for_user === 'string'
+          ? agent5Output.message_for_user.trim().slice(0, 500)
+          : null,
     },
   };
 }
@@ -592,6 +600,7 @@ module.exports = {
   normalizeText,
   normalizeIdentifier,
   KNOWN_TASK_TYPES,
+  KNOWN_SITE_ALIASES,
   ACTIONABLE_INTENTS,
   MIN_CONFIDENCE,
   MAX_USER_VALUES,

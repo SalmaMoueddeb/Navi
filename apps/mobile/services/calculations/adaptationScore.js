@@ -143,6 +143,15 @@ function suggestReaderFromSignals({ overlapPairs = 0, keptRatio = null } = {}) {
   };
 }
 
+/** Permanent hides after auto-undo must exclude rolled-back selectors. */
+function hidesAfterAutoUndo(hides, autoUndone) {
+  const list = Array.isArray(hides) ? hides : [];
+  const undone = Array.isArray(autoUndone) ? autoUndone : [];
+  if (!undone.length) return list.slice();
+  const block = new Set(undone.map(String));
+  return list.filter((sel) => sel && !block.has(String(sel)));
+}
+
 module.exports = {
   MIN_KEPT_RATIO,
   OVERLAP_SUGGEST_THRESHOLD,
@@ -151,4 +160,5 @@ module.exports = {
   visibleArea,
   countOverlapPairs,
   suggestReaderFromSignals,
+  hidesAfterAutoUndo,
 };

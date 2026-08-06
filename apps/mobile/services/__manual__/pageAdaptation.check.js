@@ -304,11 +304,12 @@ check('payload carries known clutter for SPA re-hide', () => {
   assert.ok(script.includes('spa_rehide') || script.includes('spaRehide'), 'rehide log');
 });
 
-check('resolveReadingSettings floors + always motion-off + speak', () => {
+check('resolveReadingSettings floors + always motion-off + speak opt-in', () => {
   const r = resolveReadingSettings({ fontScale: 1 }, {});
   assert.strictEqual(r.fontScale, READING_FLOOR_SCALE);
   assert.strictEqual(r.reduceMotion, true, 'Adapter kills animations');
-  assert.strictEqual(r.speak, true, 'Adapter enables voice');
+  assert.strictEqual(r.speak, false, 'speak is opt-in');
+  assert.strictEqual(resolveReadingSettings({ fontScale: 1 }, { speak: true }).speak, true);
   assert.ok(countAdaptationRules({}, { fontScale: 1 }) >= 6);
 });
 

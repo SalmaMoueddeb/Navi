@@ -1,9 +1,8 @@
-import { LinearGradient } from 'expo-linear-gradient';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, PanResponder, StyleSheet, Text, View } from 'react-native';
-import Svg, { Circle, Defs, LinearGradient as SvgLinearGradient, Path, Polyline, Stop } from 'react-native-svg';
+import Svg, { Circle, Path, Polyline } from 'react-native-svg';
 import { computeFollowPathMetrics, sampleGuidePath } from './calculations/followPathCalculations';
-import { Footer, IntroArt, MetricRow, PrimaryButton, ResultsPanel, ScreenBackground, TopBar } from './GameChrome';
+import { Footer, GlassCard, Medallion, PrimaryButton, ScreenBackground, TopBar } from './GameChrome';
 import { COLORS } from './theme';
 
 const VB_W = 284;
@@ -30,6 +29,23 @@ function makeTransform({ width, height }) {
   return { scale, offsetX: (width - VB_W * scale) / 2, offsetY: (height - VB_H * scale) / 2 };
 }
 
+/**
+ * NAVI — "Suis le chemin".
+ *
+ * THE GEOMETRY IS DELIBERATELY NOT THE MOCKUP'S. The glass redesign draws this
+ * curve in a 300×300 box with its own control points; this keeps the 284×320
+ * curve it already had. `MAX_TOLERATED_DEVIATION` in the calculations module is
+ * calibrated in those units — rescaling the curve would change the deviation a
+ * given wobble produces, and so would quietly move every `motor_precision`
+ * reading relative to the sessions already recorded against it. The curve is
+ * the same S-bend either way; only the box it is drawn in differs, and the box
+ * is invisible.
+ *
+ * What DID change is everything above the geometry: the glass arena, the wide
+ * soft track under the dashes, and the loss of the results screen — the run now
+ * flows straight into the next challenge, because a screen that reported
+ * "Précision du tracé 0.62" was grading the player on the measurement.
+ */
 export default function FollowPathGame({ onFinish }) {
   const mountTimeRef = useRef(Date.now());
   const [arenaSize, setArenaSize] = useState(null);
@@ -38,8 +54,7 @@ export default function FollowPathGame({ onFinish }) {
   // the user tries to pass, which biases the very thing being measured — and
   // tells someone who is struggling that they are failing. The footer shows
   // checkpoint progress instead: orientation, not a grade.
-  const [phase, setPhase] = useState('intro'); // 'intro' | 'play' | 'results'
-  const [result, setResult] = useState(null);
+  const [phase, setPhase] = useState('intro'); // 'intro' | 'play'
   const [trail, setTrail] = useState('');
   const [visited, setVisited] = useState([]);
   const [offTrack, setOffTrack] = useState(false);
@@ -107,7 +122,7 @@ export default function FollowPathGame({ onFinish }) {
 
   function handleSkip() {
     clearInterval(timerRef.current);
-    onFinish({ completed: false, skipped: true, duration: Date.now() - mountTimeRef.current, data: {} });
+    onFinish({ 'follow-path': { completed: false, skipped: true, duration: Date.now() - mountTimeRef.current, data: {} } });
   }
 
   function finishRound() {
@@ -119,13 +134,14 @@ export default function FollowPathGame({ onFinish }) {
       angleDeltas: angleDeltas.current,
       correctionsCount: correctionsCount.current,
     });
-    setResult({ metrics, elapsed: (Date.now() - startTs.current) / 1000 });
-    setPhase('results');
-  }
-
-  function handleContinue() {
-    const data = { ...result.metrics, sensorType: 'touch' };
-    onFinish({ completed: true, skipped: false, duration: Date.now() - mountTimeRef.current, data });
+    onFinish({
+      'follow-path': {
+        completed: true,
+        skipped: false,
+        duration: Date.now() - mountTimeRef.current,
+        data: { ...metrics, sensorType: 'touch' },
+      },
+    });
   }
 
   const panResponder = useMemo(
@@ -220,7 +236,7 @@ export default function FollowPathGame({ onFinish }) {
       <ScreenBackground>
         <TopBar label="Suis le chemin" timerText="0.0s" onSkip={handleSkip} />
         <View style={s.introWrap}>
-          <IntroArt source={require('../../assets/images/path.svg')} kind="svg" size={160} />
+          <Medallion icon="route" />
           <Text style={s.introText}>
             Pose ton doigt sur le point de départ et suis la ligne jusqu’à l’arrivée, en passant par tous les repères.
           </Text>
@@ -230,115 +246,100 @@ export default function FollowPathGame({ onFinish }) {
     );
   }
 
-  if (phase === 'results' && result) {
-    const { metrics, elapsed } = result;
-    let note;
-    if (metrics.dragPrecision > 0.75 && metrics.correctionsCount <= 2) {
-      note = 'Tracé stable et précis — les cibles tactiles par défaut devraient bien fonctionner.';
-    } else if (metrics.dragPrecision < 0.5 || metrics.correctionsCount >= 6) {
-      note = 'La déviation et les corrections suggèrent que la précision fine est plus difficile ici.';
-    } else {
-      note = 'Un peu de dérive détectée — des cibles légèrement plus grandes peuvent aider.';
-    }
-    return (
-      <ScreenBackground>
-        <TopBar label="Suis le chemin" timerText={`${elapsed.toFixed(1)}s`} />
-        <ResultsPanel note={note}>
-          <MetricRow label="Précision du tracé" value={metrics.dragPrecision.toFixed(2)} />
-          <MetricRow label="Corrections" value={String(metrics.correctionsCount)} />
-          <MetricRow label="Fluidité" value={metrics.movementSmoothness.toFixed(2)} />
-          <PrimaryButton onPress={handleContinue}>Continuer</PrimaryButton>
-        </ResultsPanel>
-      </ScreenBackground>
-    );
-  }
-
   return (
     <ScreenBackground>
       <TopBar label="Suis le chemin" timerText={elapsedText} onSkip={handleSkip} />
-      <View
-        style={s.arena}
-        onLayout={(e) => setArenaSize({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}
-        {...panResponder.panHandlers}
-      >
-        <Svg width="100%" height="100%" viewBox={`0 0 ${VB_W} ${VB_H}`} style={StyleSheet.absoluteFill} pointerEvents="none">
-          <Defs>
-            <SvgLinearGradient id="pathGrad" x1="0" y1="0" x2="1" y2="1">
-              <Stop offset="0%" stopColor={COLORS.c3} />
-              <Stop offset="100%" stopColor={COLORS.c4} />
-            </SvgLinearGradient>
-          </Defs>
 
-          <Path d={GUIDE_D} stroke="url(#pathGrad)" strokeWidth={6} fill="none" strokeLinecap="round" strokeDasharray="2 14" />
+      <View style={s.playWrap}>
+        <GlassCard style={s.hintBar}>
+          <Text style={s.hintText}>Fais glisser le point le long de la ligne sans t’arrêter.</Text>
+        </GlassCard>
 
-          {trail ? (
-            <Polyline
-              points={trail}
-              fill="none"
-              stroke={offTrack ? COLORS.offTrack : COLORS.c2}
-              strokeWidth={3}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              opacity={0.75}
+        <GlassCard style={s.arena}>
+          <View
+            style={StyleSheet.absoluteFill}
+            onLayout={(e) => setArenaSize({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}
+            {...panResponder.panHandlers}
+          >
+            <Svg width="100%" height="100%" viewBox={`0 0 ${VB_W} ${VB_H}`} style={StyleSheet.absoluteFill} pointerEvents="none">
+              {/* The wide soft backing reads as a road; the dashes on top say
+                  "follow this", and together they survive being half-covered by
+                  a finger in a way a single thin line does not. */}
+              <Path d={GUIDE_D} stroke={COLORS.c1} strokeWidth={20} fill="none" strokeLinecap="round" opacity={0.45} />
+              <Path d={GUIDE_D} stroke={COLORS.c3} strokeWidth={6} fill="none" strokeLinecap="round" strokeDasharray="1 16" />
+
+              {trail ? (
+                <Polyline
+                  points={trail}
+                  fill="none"
+                  stroke={offTrack ? COLORS.offTrack : COLORS.c2}
+                  strokeWidth={4}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  opacity={0.8}
+                />
+              ) : null}
+
+              {checkpoints.map((cp, i) => (
+                <Circle
+                  key={i}
+                  cx={cp.x}
+                  cy={cp.y}
+                  r={visited.includes(i) ? 6 : 4.5}
+                  fill={visited.includes(i) ? COLORS.c2 : COLORS.glassDense}
+                  stroke={COLORS.c2}
+                  strokeWidth={visited.includes(i) ? 0 : 1.5}
+                />
+              ))}
+
+              <Circle cx={START.x} cy={START.y} r={9} fill={COLORS.c3} />
+              <Circle cx={FINISH.x} cy={FINISH.y} r={9} fill={COLORS.ink} />
+              <Circle cx={FINISH.x} cy={FINISH.y} r={16} fill="none" stroke={COLORS.ink} strokeWidth={2} opacity={0.3} />
+            </Svg>
+
+            <Animated.View
+              pointerEvents="none"
+              style={[s.runner, { transform: runnerPos.getTranslateTransform() }, offTrack ? s.runnerOff : s.runnerOn]}
             />
-          ) : null}
 
-          {checkpoints.map((cp, i) => (
-            <Circle
-              key={i}
-              cx={cp.x}
-              cy={cp.y}
-              r={visited.includes(i) ? 6 : 4.5}
-              fill={visited.includes(i) ? COLORS.c2 : 'rgba(255,255,255,0.85)'}
-              stroke={COLORS.c3}
-              strokeWidth={visited.includes(i) ? 0 : 1.5}
-            />
-          ))}
-
-          <Circle cx={START.x} cy={START.y} r={9} fill={COLORS.c3} />
-          <Circle cx={FINISH.x} cy={FINISH.y} r={9} fill={COLORS.c2} />
-          <Circle cx={FINISH.x} cy={FINISH.y} r={16} fill="none" stroke={COLORS.c2} strokeWidth={2} opacity={0.35} />
-        </Svg>
-
-        <Animated.View
-          pointerEvents="none"
-          style={[s.runner, { transform: runnerPos.getTranslateTransform() }, offTrack && s.runnerOff]}
-        >
-          <LinearGradient
-            colors={offTrack ? [COLORS.offTrackSoft, COLORS.offTrack] : [COLORS.c2, COLORS.c3, COLORS.c4]}
-            style={s.runnerFill}
-          />
-        </Animated.View>
-
-        <View style={s.hintBar} pointerEvents="none">
-          <Text style={s.hintText}>{hint}</Text>
-        </View>
+            <View style={s.hintFoot} pointerEvents="none">
+              <Text style={s.hintFootText}>{hint}</Text>
+            </View>
+          </View>
+        </GlassCard>
       </View>
+
       <Footer
-        label={offTrack ? 'Hors ligne' : 'Sur le chemin'}
-        value={`${visited.length}/${checkpoints.length}`}
+        label="Statut"
+        value={`${offTrack ? 'Hors ligne' : 'Sur le chemin'} · ${visited.length}/${checkpoints.length}`}
+        dotColor={offTrack ? COLORS.offTrack : COLORS.c2}
       />
     </ScreenBackground>
   );
 }
 
 const s = StyleSheet.create({
-  arena: { flex: 1, marginHorizontal: 20, borderRadius: 22, overflow: 'hidden', backgroundColor: 'rgba(255,255,255,0.34)' },
+  playWrap: { flex: 1, paddingHorizontal: 20, paddingBottom: 14, gap: 12 },
+  hintBar: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 999 },
+  hintText: { textAlign: 'center', fontSize: 13, fontWeight: '500', color: COLORS.inkBody },
+  arena: { flex: 1, borderRadius: 36, overflow: 'hidden' },
   runner: {
     position: 'absolute',
     width: RUNNER_R * 2,
     height: RUNNER_R * 2,
     borderRadius: RUNNER_R,
+    borderWidth: 3,
+    borderColor: '#fff',
     shadowColor: COLORS.trackShadow,
-    shadowOpacity: 0.35,
+    shadowOpacity: 0.4,
     shadowRadius: 8,
     shadowOffset: { width: 0, height: 4 },
     elevation: 5,
   },
-  runnerOff: { shadowColor: COLORS.offTrack, shadowOpacity: 0.55 },
-  runnerFill: { flex: 1, borderRadius: RUNNER_R },
-  hintBar: { position: 'absolute', bottom: 10, left: 12, right: 12 },
-  hintText: { textAlign: 'center', fontSize: 11.5, color: COLORS.inkMuted, lineHeight: 16 },
-  introWrap: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 18, paddingHorizontal: 24 },
-  introText: { textAlign: 'center', fontSize: 13, color: COLORS.inkMuted, lineHeight: 19 },
+  runnerOn: { backgroundColor: COLORS.c2 },
+  runnerOff: { backgroundColor: COLORS.offTrack, shadowColor: COLORS.offTrack, shadowOpacity: 0.55 },
+  hintFoot: { position: 'absolute', bottom: 10, left: 12, right: 12 },
+  hintFootText: { textAlign: 'center', fontSize: 11.5, color: COLORS.inkBody, lineHeight: 16 },
+  introWrap: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 18, paddingHorizontal: 28 },
+  introText: { textAlign: 'center', fontSize: 14, fontWeight: '500', color: COLORS.inkBody, lineHeight: 21 },
 });

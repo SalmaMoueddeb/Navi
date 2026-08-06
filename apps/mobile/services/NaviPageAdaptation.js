@@ -179,11 +179,16 @@ export async function adaptPage(snapshot, opts = {}) {
 
   const cached = await readCache(origin, hash);
   if (cached) {
+    const modelForMerge =
+      clutterMap.length === 0
+        ? { ...cached, elementsToHideSelectors: [] }
+        : cached;
     return {
       ok: true,
-      adaptation: mergePageHides(local.elementsToHideSelectors, cached),
+      adaptation: mergePageHides(local.elementsToHideSelectors, modelForMerge),
       fromCache: true,
       local,
+      mapEmpty: clutterMap.length === 0,
     };
   }
 
@@ -196,6 +201,8 @@ export async function adaptPage(snapshot, opts = {}) {
         url: prepared.url || '',
         html: prepared.html,
         clutter_map: clutterMap.slice(0, 40),
+        capabilities: (opts.capabilities || []).slice(0, 20),
+        tokens: opts.tokens || {},
       },
       timeoutMs: 20000,
     });
