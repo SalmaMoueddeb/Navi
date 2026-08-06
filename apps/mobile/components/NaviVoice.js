@@ -56,6 +56,20 @@ const SILENCE_MS = 2800;
 const NO_SPEECH_TIMEOUT_MS = 10000;
 const POST_TTS_GRACE_MS = 800;
 const CONVO_IDLE_EXITS = 2;
+/**
+ * How long the platform endpointer waits before calling a turn finished.
+ *
+ * Deliberately far below `SILENCE_MS`. That 2.8s is the backstop for when the
+ * recogniser never endpoints at all, and waiting it out after every sentence is
+ * long enough that the mic reads as stuck. The OS endpointer is better at this
+ * than a flat timer — it can tell a breath from a full stop — so it gets a
+ * tighter budget and the timer only catches what it misses.
+ */
+const ENDPOINT_SILENCE_MS = 1200;
+/** Voxtral records to a hard cap, so it gets a tighter budget than the OS
+ *  recogniser, which ends by itself the moment the user stops talking. */
+const VOXTRAL_MAX_MS = 15000;
+const VOXTRAL_SILENCE_MS = 1500;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -69,15 +83,19 @@ class NaviVoiceService {
     this.onSpeakEnd = null;
 
     this._mode = null;
-    this._engine = null; // 'whisper' | 'rn-voice' | 'expo'
+    this._engine = null; // 'whisper' | 'rn-voice' | 'expo' | 'voxtral'
     this._subscriptions = [];
     this._wakeCallback = null;
     this._wakeWanted = false;
     this._wakeAcceptDirectAuth = false;
     this._dictation = null;
+    this._voxtral = null;
     this._bgEnabled = true;
     this._conversation = null;
     this._suppressWakeResume = false;
+    this._wakeResumeTimer = null;
+    this._turnId = 0;
+    this._listenAbortId = 0;
 
     rnVoiceEngine.setSpeakingGate(() => this.isSpeaking);
     whisperEngine.setSpeakingGate(() => this.isSpeaking);
@@ -317,7 +335,12 @@ class NaviVoiceService {
   _scheduleWakeResume() {
     if (this._suppressWakeResume || this._conversation?.active) return;
     if (!this._wakeWanted) return;
-    setTimeout(() => {
+    // One pending resume at a time. Cancelling a turn walks through both
+    // `settle` and `cancelDictation`, and two overlapping restarts leave Android
+    // reporting a busy recogniser that then wakes for nothing.
+    if (this._wakeResumeTimer) clearTimeout(this._wakeResumeTimer);
+    this._wakeResumeTimer = setTimeout(() => {
+      this._wakeResumeTimer = null;
       if (this._wakeWanted && !this._mode && !this._conversation?.active) {
         this.startWakeWordListener(this._wakeCallback);
       }
@@ -451,11 +474,14 @@ class NaviVoiceService {
     onPartial,
     onFinal,
     onError,
+    onStart,
     onDevice = false,
     secret = false,
-    silenceMs = SILENCE_MS,
-    noSpeechTimeoutMs = NO_SPEECH_TIMEOUT_MS,
-    dictationTimeoutMs = DICTATION_TIMEOUT_MS,
+    // No defaults here on purpose: the fallbacks live below, so that an omitted
+    // value stays distinguishable from one a caller deliberately asked for.
+    silenceMs,
+    noSpeechTimeoutMs,
+    dictationTimeoutMs,
   } = {}) {
     if (!ExpoSpeechRecognitionModule) {
       onError?.('unavailable');
@@ -471,6 +497,10 @@ class NaviVoiceService {
     const silence = Math.max(800, Number(silenceMs) || SILENCE_MS);
     const noSpeech = Math.max(2000, Number(noSpeechTimeoutMs) || NO_SPEECH_TIMEOUT_MS);
     const hardCap = Math.max(noSpeech, Number(dictationTimeoutMs) || DICTATION_TIMEOUT_MS);
+    // A caller that named its own silence had a reason — the password step wants
+    // 5s so letter-by-letter dictation is not cut in half. Everyone else gets
+    // the responsive default rather than the generous backstop.
+    const endpointSilence = Number(silenceMs) > 0 ? silence : ENDPOINT_SILENCE_MS;
 
     const session = {
       transcript: '',
@@ -479,6 +509,7 @@ class NaviVoiceService {
       silence: null,
       noSpeech: null,
       heardSpeech: false,
+      settle: null,
     };
     this._dictation = session;
 
@@ -508,19 +539,43 @@ class NaviVoiceService {
       }, silence);
     };
 
+    const markSpeech = () => {
+      if (session.heardSpeech) return;
+      session.heardSpeech = true;
+      if (session.noSpeech) {
+        clearTimeout(session.noSpeech);
+        session.noSpeech = null;
+      }
+      // Speech detected cancels the no-speech timer, so something else has to
+      // bound the turn. Arming here covers the case where the recogniser hears
+      // the user but never produces a transcript — otherwise the only way out
+      // is the 18s hard cap, with the mic wide open the whole time.
+      armSilence();
+    };
+
     try {
+      // The mic is not actually open until the recogniser says so. Telling the
+      // user "je t'écoute" before that costs them the first word of every turn,
+      // because permission checks and tearing down the wake session are async.
+      this._subscriptions.push(
+        ExpoSpeechRecognitionModule.addListener('start', () => {
+          if (!session.settled) onStart?.();
+        })
+      );
+
+      // Partials can lag seconds behind on Android. Without this the no-speech
+      // timer settles the turn empty while the user is mid-sentence, which is
+      // exactly what "Navi isn't listening" feels like from the outside.
+      this._subscriptions.push(
+        ExpoSpeechRecognitionModule.addListener('speechstart', markSpeech)
+      );
+
       this._subscriptions.push(
         ExpoSpeechRecognitionModule.addListener('result', (event) => {
           const transcript = event?.results?.[0]?.transcript || '';
           if (transcript) {
             session.transcript = transcript;
-            if (!session.heardSpeech) {
-              session.heardSpeech = true;
-              if (session.noSpeech) {
-                clearTimeout(session.noSpeech);
-                session.noSpeech = null;
-              }
-            }
+            markSpeech();
           }
           if (event?.isFinal && session.heardSpeech) {
             settle(session.transcript);
@@ -559,10 +614,24 @@ class NaviVoiceService {
       ExpoSpeechRecognitionModule.start({
         lang: LANG,
         interimResults: true,
+        // `false` is what makes the recogniser end the session itself when the
+        // user stops talking — the auto-stop. Our timers below are the backstop
+        // for when the platform endpointer never fires.
         continuous: false,
         // Password / secrets: no punctuation so "1, 2, 3" does not break PINs.
         addsPunctuation: !onDevice && !secret,
         requiresOnDeviceRecognition: !!onDevice,
+        // Android's default endpointer cuts in well under a second, which turns
+        // a normal pause mid-sentence into a submitted half-question. The
+        // minimum length stops it declaring "no speech" before the user has had
+        // a chance to start.
+        androidIntentOptions: {
+          EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS: endpointSilence,
+          EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS: Math.round(
+            endpointSilence / 2
+          ),
+          EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS: 1000,
+        },
       });
       this._mode = 'dictation';
       this._engine = 'expo';
@@ -575,10 +644,66 @@ class NaviVoiceService {
     }
   }
 
+  /**
+   * Record the whole utterance, upload it, get text back.
+   *
+   * Batch STT buys contextual biasing (spelled-out emails, "med.tn") at the cost
+   * of every signal that tells a user they are being heard: no live transcript,
+   * no platform endpointer, and a network round trip before anything appears.
+   * That is a fair trade on a "dictate your email" step and a bad one in the
+   * conversation loop, which is why only the caller decides.
+   *
+   * @returns {Promise<'delivered'|'cancelled'|'skipped'|'unavailable'>} `skipped`
+   *   means it ran and heard nothing; `unavailable` means it never ran at all.
+   */
+  async _tryVoxtralDictation({ finish, silenceMs, noSpeechTimeoutMs, dictationTimeoutMs } = {}) {
+    let control = null;
+    let text = '';
+    try {
+      const {
+        createVoiceControl,
+        isVoxtralRecordingAvailable,
+        voxtralDictate,
+      } = require('@/services/voice/voxtralTranscribe');
+      if (!isVoxtralRecordingAvailable()) return 'unavailable';
+
+      control = createVoiceControl();
+      this._voxtral = control;
+      this._mode = 'dictation';
+      this._engine = 'voxtral';
+
+      text = await voxtralDictate({
+        control,
+        purpose: 'utterance',
+        maxMs: Math.min(Number(dictationTimeoutMs) || DICTATION_TIMEOUT_MS, VOXTRAL_MAX_MS),
+        silenceMs: Number(silenceMs) || VOXTRAL_SILENCE_MS,
+        noSpeechMs: Number(noSpeechTimeoutMs) || NO_SPEECH_TIMEOUT_MS,
+      });
+    } catch (err) {
+      console.warn('[voice] voxtral dictation failed:', err?.message || err);
+      text = '';
+    }
+
+    if (!control) return 'unavailable';
+    // `cancelDictation` clears `_voxtral`, and may already have handed the mic
+    // to a newer session — that one owns the state now, so do not touch it.
+    if (this._voxtral !== control) return 'cancelled';
+
+    this._voxtral = null;
+    this._mode = null;
+    this._engine = null;
+
+    if (control.cancelled) return 'cancelled';
+    if (!text) return 'skipped';
+    finish(text, 'voxtral');
+    return 'delivered';
+  }
+
   async startDictation({
     onPartial,
     onFinal,
     onError,
+    onStart,
     onDevice = false,
     secret = false,
     preferVoxtral = false,
@@ -590,42 +715,32 @@ class NaviVoiceService {
     await this.stop();
     await this._pauseWakeEngines();
 
+    // A cancelled engine can still deliver one last callback after the mic has
+    // been handed to the next turn. Tag the turn so a straggler reports its text
+    // but never clears the live session's state out from under it.
+    const turn = ++this._turnId;
     const finish = (text, engine) => {
-      this._mode = null;
-      this._engine = null;
+      if (this._turnId === turn) {
+        this._mode = null;
+        this._engine = null;
+      }
       onFinal?.(String(text || '').trim());
       this._scheduleWakeResume();
       void engine;
     };
 
+    const budget = { silenceMs, noSpeechTimeoutMs, dictationTimeoutMs };
+
     // Voxtral batch for non-secret turns only — never password audio.
     if (preferVoxtral && !secret && !onDevice) {
-      try {
-        const {
-          isVoxtralRecordingAvailable,
-          voxtralDictate,
-        } = require('@/services/voice/voxtralTranscribe');
-        if (isVoxtralRecordingAvailable()) {
-          this._mode = 'dictation';
-          this._engine = 'voxtral';
-          const text = await voxtralDictate({
-            purpose: 'utterance',
-            maxMs: Math.min(Number(dictationTimeoutMs) || 18000, 15000),
-            silenceMs: Number(silenceMs) || 1800,
-            onPartial: onPartial || undefined,
-          });
-          if (text) {
-            finish(text, 'voxtral');
-            return true;
-          }
-          this._mode = null;
-          this._engine = null;
-        }
-      } catch (err) {
-        console.warn('[voice] voxtral dictation failed:', err?.message || err);
-        this._mode = null;
-        this._engine = null;
-      }
+      // Batch has no "starting" event to wait for; the mic is live as soon as
+      // the recorder is prepared, which is inside the call below.
+      onStart?.();
+      const outcome = await this._tryVoxtralDictation({ finish, ...budget });
+      if (outcome === 'delivered') return true;
+      // A cancelled turn must not fall through: reopening the mic one line after
+      // the user pressed stop is the single most confusing thing voice can do.
+      if (outcome === 'cancelled') return false;
     }
 
     // Prefer Expo dictation (more reliable in this Expo app). RN Voice fallback.
@@ -634,11 +749,10 @@ class NaviVoiceService {
         onPartial,
         onFinal: (text) => finish(text, 'expo'),
         onError,
+        onStart,
         onDevice,
         secret,
-        silenceMs,
-        noSpeechTimeoutMs,
-        dictationTimeoutMs,
+        ...budget,
       });
       if (ok) return true;
     }
@@ -654,21 +768,36 @@ class NaviVoiceService {
           this._engine = null;
           onError?.(code);
         },
-        silenceMs,
-        noSpeechTimeoutMs,
-        dictationTimeoutMs,
+        onStart,
+        ...budget,
       });
       if (ok) return true;
       this._mode = null;
       this._engine = null;
     }
 
+    // Last resort — Expo Go and anywhere else without a native recogniser. Worse
+    // to talk to, but it is the difference between degraded voice and none.
+    if (!preferVoxtral && !secret && !onDevice) {
+      onStart?.();
+      const outcome = await this._tryVoxtralDictation({ finish, ...budget });
+      if (outcome === 'delivered') return true;
+      // Ran but heard nothing: an empty turn, not a broken mic. Reporting
+      // 'unavailable' here would tell the user to go install the app.
+      if (outcome === 'cancelled' || outcome === 'skipped') return false;
+    }
+
     onError?.('unavailable');
     return false;
   }
 
+  /** End the current utterance and deliver whatever was heard. */
   stopDictation() {
     if (this._mode !== 'dictation') return;
+    if (this._engine === 'voxtral') {
+      this._voxtral?.stop();
+      return;
+    }
     if (this._engine === 'rn-voice') {
       rnVoiceEngine.stopDictation();
       return;
@@ -682,23 +811,51 @@ class NaviVoiceService {
     }
   }
 
+  /** Drop the current utterance without delivering it. */
   cancelDictation() {
     if (this._mode !== 'dictation') return;
-    if (this._engine === 'rn-voice') {
+    const engine = this._engine;
+    this._turnId += 1;
+
+    if (engine === 'voxtral') {
+      this._voxtral?.cancel();
+      this._voxtral = null;
+    } else if (engine === 'rn-voice') {
       rnVoiceEngine.cancelDictation();
-      this._mode = null;
-      this._engine = null;
-      this._scheduleWakeResume();
-      return;
+    } else {
+      const session = this._dictation;
+      this._teardownExpo();
+      // Resolve the turn rather than abandoning it: `_listenOneTurn` only ever
+      // settles through `onFinal`/`onError`, so a silent abort leaves the
+      // conversation loop awaiting a promise that can never resolve.
+      session?.settle?.('');
     }
-    const session = this._dictation;
-    if (session) session.settled = true;
-    this._teardownExpo();
+
+    // Every engine, every path. A `_mode` stuck on 'dictation' makes every later
+    // startDictation() early-return false, and a mic that quietly refuses to
+    // open again is indistinguishable from one that broke.
+    this._dictation = null;
+    this._mode = null;
+    this._engine = null;
     this._scheduleWakeResume();
+  }
+
+  /**
+   * Stop listening now, and stay stopped.
+   *
+   * `speakThenListen` retries a turn it heard nothing on — by design, because a
+   * user who hesitated should not have to tap again. Cancelling only the
+   * dictation therefore reopens the mic a moment later, so a "stop" button wired
+   * to `cancelDictation` alone looks broken. This tells the retry loop too.
+   */
+  abortListening() {
+    this._listenAbortId += 1;
+    this.cancelDictation();
   }
 
   async _listenOneTurn({
     onPartial,
+    onStart,
     onDevice = false,
     secret = false,
     preferVoxtral = false,
@@ -715,6 +872,7 @@ class NaviVoiceService {
         noSpeechTimeoutMs,
         dictationTimeoutMs,
         onPartial: onPartial || undefined,
+        onStart: onStart || undefined,
         onFinal: (text) => resolve(String(text || '').trim()),
         onError: () => resolve(''),
       }).then((started) => {
@@ -734,6 +892,7 @@ class NaviVoiceService {
     secret = false,
     preferVoxtral = false,
     onPartial = null,
+    onStart = null,
     emptyPrompt = "Je n'ai rien entendu. Réessayez.",
     quietEmptyRetries = 1,
     silenceMs,
@@ -749,6 +908,9 @@ class NaviVoiceService {
       await sleep(120);
     }
 
+    const guard = this._listenAbortId;
+    const aborted = () => guard !== this._listenAbortId;
+
     try {
       if (say) await this.speak(say);
       await sleep(POST_TTS_GRACE_MS);
@@ -758,8 +920,11 @@ class NaviVoiceService {
       let quietLeft = Math.max(0, Number(quietEmptyRetries) || 0);
 
       while (attempts < maxAttempts) {
+        if (aborted()) return { text: '', ok: false, reason: 'cancelled' };
+
         const heard = await this._listenOneTurn({
           onPartial,
+          onStart,
           onDevice,
           secret,
           preferVoxtral,
@@ -767,6 +932,7 @@ class NaviVoiceService {
           noSpeechTimeoutMs,
           dictationTimeoutMs,
         });
+        if (aborted()) return { text: '', ok: false, reason: 'cancelled' };
         if (heard) return { text: heard, ok: true };
 
         if (quietLeft > 0) {
@@ -893,12 +1059,18 @@ class NaviVoiceService {
       }
       if (!this._conversation?.active) break;
 
-      conv.listening = true;
-      conv.onListeningChange?.(true);
-
+      // Streaming only, deliberately. The conversation loop is the one place
+      // where the user is looking at the screen waiting to see themselves heard,
+      // and batch STT shows nothing at all until the upload comes back — the mic
+      // reads as dead for the whole utterance. `correctUtterance` in the root
+      // layout already repairs what the OS recogniser mishears.
       const text = await this._listenOneTurn({
         onPartial: conv.onPartial || undefined,
-        preferVoxtral: true,
+        onStart: () => {
+          if (!this._conversation?.active) return;
+          conv.listening = true;
+          conv.onListeningChange?.(true);
+        },
       });
 
       if (!this._conversation?.active) break;

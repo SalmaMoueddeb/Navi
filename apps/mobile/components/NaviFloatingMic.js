@@ -40,6 +40,10 @@ export default function NaviFloatingMic({
   enableConversation = true,
 }) {
   const [isListening, setIsListening] = useState(false);
+  // Opening the mic is async — permissions, then tearing down the wake session.
+  // Claiming "je t'écoute" before the recogniser is actually live is how the
+  // first word of a sentence goes missing and the app looks deaf.
+  const [micReady, setMicReady] = useState(false);
   const [inConversation, setInConversation] = useState(false);
   const [heard, setHeard] = useState('');
   const [notice, setNotice] = useState(null);
@@ -108,6 +112,7 @@ export default function NaviFloatingMic({
   const deliverOnce = useCallback(
     (text, { allowEmpty = false } = {}) => {
       setIsListening(false);
+      setMicReady(false);
       const trimmed = (text || '').trim();
       if (!trimmed && !allowEmpty) {
         setHeard('');
@@ -135,13 +140,17 @@ export default function NaviFloatingMic({
       seedUtterance,
       announce: false,
       onPartial: setHeard,
+      // Only fires once the recogniser is genuinely open, so the overlay never
+      // claims to be listening during the gap between turns.
       onListeningChange: (listening) => {
         setIsListening(listening);
+        setMicReady(listening);
         if (!listening) setHeard('');
       },
       onIdleExit: () => {
         setInConversation(false);
         setIsListening(false);
+        setMicReady(false);
         setHeard('');
       },
       onUtterance: async (text) => {
@@ -161,12 +170,18 @@ export default function NaviFloatingMic({
     markVoicePreferred();
     setHeard('');
     setNotice(null);
+    // Overlay up straight away — a tap needs an acknowledgement, and the scrim
+    // is what makes the session cancellable — but `micReady` keeps it honest
+    // about whether the mic is open yet.
+    setMicReady(false);
     setIsListening(true);
     const started = await naviVoice.startDictation({
       onPartial: setHeard,
+      onStart: () => setMicReady(true),
       onFinal: (text) => deliverOnce(text),
       onError: (code) => {
         setIsListening(false);
+        setMicReady(false);
         setHeard('');
         flash(
           code === 'unavailable'
@@ -226,25 +241,32 @@ export default function NaviFloatingMic({
     }
   }, [enableConversation]);
 
+  const stopEverything = useCallback(async () => {
+    await naviVoice.exitConversation({ resumeWake: true });
+    naviVoice.cancelDictation();
+    setInConversation(false);
+    setIsListening(false);
+    setMicReady(false);
+    setHeard('');
+    flash('Écoute arrêtée');
+  }, [flash]);
+
   const handlePress = useCallback(async () => {
-    if (naviVoice.isListening) {
-      naviVoice.stopDictation();
+    // While the mic is live this has exactly one meaning: stop. The conversation
+    // check has to come first — during a listening turn `isListening` is also
+    // true, and ending only that turn let the loop reopen the mic half a second
+    // later, which reads as the tap having done nothing at all.
+    if (naviVoice.inConversation || naviVoice.isListening) {
+      await stopEverything();
       return;
     }
     if (enableConversationRef.current) {
-      if (naviVoice.inConversation) {
-        await naviVoice.exitConversation({ resumeWake: true });
-        setInConversation(false);
-        setIsListening(false);
-        flash('Écoute arrêtée');
-        return;
-      }
       // Empty seed → host speaks « Oui ? », then conversation listens.
       await openConversation({ seedUtterance: '' });
       return;
     }
     await oneShotListen();
-  }, [openConversation, oneShotListen, flash]);
+  }, [openConversation, oneShotListen, stopEverything]);
 
   const pressRef = useRef(handlePress);
   pressRef.current = handlePress;
@@ -298,7 +320,7 @@ export default function NaviFloatingMic({
       <NaviListeningOverlay
         visible={isListening}
         transcript={heard}
-        hint={notice || 'Je t’écoute…'}
+        hint={notice || (micReady ? 'Je t’écoute…' : 'Un instant…')}
         onCancel={() => pressRef.current()}
       />
 
@@ -334,7 +356,7 @@ export default function NaviFloatingMic({
           accessibilityRole="button"
           accessibilityLabel={
             isListening
-              ? 'Navi écoute — appuyez pour terminer'
+              ? 'Navi écoute — appuyez pour arrêter'
               : inConversation
                 ? 'Arrêter la conversation vocale'
                 : 'Parler à Navi'
