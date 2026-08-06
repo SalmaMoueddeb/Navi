@@ -17,11 +17,7 @@ import {
   Dimensions,
 } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-<<<<<<< Updated upstream
-=======
-import { NaviFonts } from '@/constants/naviFonts';
 import { useVoiceStatus } from '@/hooks/useVoiceStatus';
->>>>>>> Stashed changes
 import NaviListeningOverlay from './ui/NaviListeningOverlay';
 import NaviOrb from './ui/NaviOrb';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
@@ -436,13 +432,11 @@ export default function NaviFloatingMic({
 }
 
 function makeStyles(t) {
-<<<<<<< Updated upstream
-  const { colors: c, surfaces: sf, font, minTouchTarget, fonts: f } = t;
-  const size = Math.max(56, minTouchTarget);
-=======
-  const { colors: c, font } = t;
+  // `fonts` comes from the theme now rather than the static `NaviFonts` map, so
+  // a profile that swaps in OpenDyslexic reaches the bubble's hint text too.
+  // `surfaces` is gone with the wrapper shadow — the orb casts its own.
+  const { colors: c, font, fonts: f } = t;
   const size = bubbleSize(t);
->>>>>>> Stashed changes
 
   return StyleSheet.create({
     container: {

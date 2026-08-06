@@ -388,6 +388,9 @@ function ThinkingAurora({ sphere, orb, scale, enabled, uid }) {
   const spin = useRef(new Animated.Value(0)).current;
   const canvas = sphere * 1.56;
   const blur = 9 * scale;
+  // The spec's `conic-gradient(from 180deg …)`. Defaulted so a theme that omits
+  // it still draws the spec's orientation rather than starting at 3 o'clock.
+  const auroraFrom = orb.auroraFrom ?? 180;
 
   useEffect(() => {
     if (!enabled) return undefined;
@@ -413,9 +416,13 @@ function ThinkingAurora({ sphere, orb, scale, enabled, uid }) {
 
     return Array.from({ length: AURORA_SEGMENTS }, (_, i) => {
       const conicMid = (i + 0.5) * step;
-      // CSS conic 0° points up and runs clockwise; SVG 0° points right. The
-      // spec's `from 180deg` rotates the start to 6 o'clock: -90 + 180 = +90.
-      const mid = conicMid + 90;
+      // CSS conic 0° points up and runs clockwise; SVG 0° points right, hence
+      // the −90. The spec's `from 180deg` then rotates the start to 6 o'clock,
+      // and it is READ FROM THE PALETTE rather than folded into a literal +90:
+      // `auroraFrom` was declared in both themes and used by nothing, so the
+      // one value the spec calls out by name was the one value that could not
+      // actually be changed.
+      const mid = conicMid - 90 + auroraFrom;
       const a0 = ((mid - half) * Math.PI) / 180;
       const a1 = ((mid + half) * Math.PI) / 180;
       return {
@@ -426,7 +433,7 @@ function ThinkingAurora({ sphere, orb, scale, enabled, uid }) {
           `A ${r} ${r} 0 0 1 ${r + r * Math.cos(a1)} ${r + r * Math.sin(a1)} Z`,
       };
     });
-  }, [canvas, orb.aurora]);
+  }, [canvas, orb.aurora, auroraFrom]);
 
   if (!enabled) return null;
 

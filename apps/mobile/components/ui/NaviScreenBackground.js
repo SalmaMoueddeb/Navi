@@ -93,19 +93,21 @@ const DEFAULT_BOX = { width: 390, height: 844 };
 const BLOBS = [
   {
     colorKey: 'glowPurple',
-    w: 1.15, h: 0.68,
+    w: 1.55, h: 0.92,
     rect: { x0: -0.10, x1: 1.10, y0: -0.06, y1: 1.06 },
     start: 0, dir: 1, period: 38000,
   },
   {
     colorKey: 'glowBlue',
-    w: 1.1, h: 0.64,
+    // Sunk a little so it reads as depth behind the purple rather than as sky.
+    shade: 0.78,
+    w: 1.5, h: 0.88,
     rect: { x0: -0.08, x1: 1.08, y0: -0.05, y1: 1.05 },
     start: 2, dir: 1, period: 46000,
   },
   {
     colorKey: 'glowPink',
-    w: 1.2, h: 0.62,
+    w: 1.6, h: 0.86,
     rect: { x0: -0.12, x1: 1.12, y0: -0.07, y1: 1.07 },
     start: 1, dir: -1, period: 54000,
   },
@@ -165,6 +167,32 @@ function perimeterPath(box, spec) {
  * `stopOpacity`, or the blob renders at full strength and the ground looks
  * painted rather than lit. Anything already opaque passes straight through.
  */
+/**
+ * Multiply a hex toward black. `1` leaves it alone, `0` is black.
+ *
+ * The blue token is the landing blue at `#1877F2`, which is a bright, slightly
+ * cyan blue — spread across half a screen it reads as sky rather than as depth,
+ * and it was the one glow that flattened the other two. Shading it keeps it the
+ * SAME hue (every channel is scaled by the same factor, so nothing rotates on
+ * the colour wheel) and simply sinks it, which is what lets the purple sit in
+ * front of it.
+ */
+function shade(hex, amount) {
+  const clean = String(hex || '').replace('#', '');
+  if (clean.length !== 6) return hex;
+  return (
+    '#' +
+    [0, 2, 4]
+      .map((i) => {
+        const channel = parseInt(clean.slice(i, i + 2), 16);
+        return Math.max(0, Math.min(255, Math.round(channel * amount)))
+          .toString(16)
+          .padStart(2, '0');
+      })
+      .join('')
+  );
+}
+
 function splitColor(value) {
   const match = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*(?:,\s*([\d.]+)\s*)?\)$/i.exec(
     String(value || '')
@@ -210,6 +238,7 @@ function Blob({ spec, box, tint, animate, uid }) {
   const height = box.height * spec.h;
   const { color, opacity } = splitColor(tint);
   const peak = Math.min(GLOW_CEILING, opacity * GLOW_GAIN);
+  const hue = spec.shade ? shade(color, spec.shade) : color;
 
   // react-native-svg resolves `url(#id)` against a document-wide table, so two
   // backgrounds mounted at once would make the second adopt the first's tints.
@@ -235,9 +264,9 @@ function Blob({ spec, box, tint, animate, uid }) {
       <Svg width={width} height={height}>
         <Defs>
           <RadialGradient id={id} cx="50%" cy="50%" rx="50%" ry="50%">
-            <Stop offset="0" stopColor={color} stopOpacity={peak} />
-            <Stop offset="0.45" stopColor={color} stopOpacity={peak * 0.62} />
-            <Stop offset="1" stopColor={color} stopOpacity="0" />
+            <Stop offset="0" stopColor={hue} stopOpacity={peak} />
+            <Stop offset="0.45" stopColor={hue} stopOpacity={peak * 0.62} />
+            <Stop offset="1" stopColor={hue} stopOpacity="0" />
           </RadialGradient>
         </Defs>
         <Ellipse

@@ -58,12 +58,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useMemo } from 'react';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-<<<<<<< Updated upstream
-import { buildNaviType } from '@/constants/naviFonts';
-=======
 import { useVoiceStatus } from '@/hooks/useVoiceStatus';
-import { NaviType } from '@/constants/naviFonts';
->>>>>>> Stashed changes
+import { buildNaviType } from '@/constants/naviFonts';
 import GlassCard from './GlassCard';
 import NaviOrb from './NaviOrb';
 
@@ -119,13 +115,9 @@ function TabDot({ active }) {
 export default function NaviTabBar({ state, descriptors, navigation, onMicPress }) {
   const insets = useSafeAreaInsets();
   const { tokens } = useNaviTheme();
-<<<<<<< Updated upstream
-  const { surfaces, minTouchTarget } = tokens;
-  const naviType = useMemo(() => buildNaviType(tokens.fonts), [tokens.fonts]);
-=======
   const { colors, surfaces, minTouchTarget, font } = tokens;
+  const naviType = useMemo(() => buildNaviType(tokens.fonts), [tokens.fonts]);
   const voice = useVoiceStatus();
->>>>>>> Stashed changes
 
   const height = Math.max(72, minTouchTarget + 28);
 
@@ -181,7 +173,7 @@ export default function NaviTabBar({ state, descriptors, navigation, onMicPress 
         )}
         <Text
           numberOfLines={1}
-          style={[active ? NaviType.tabActive : NaviType.tab, { color: colour }]}
+          style={[active ? naviType.tabActive : naviType.tab, { color: colour }]}
         >
           {label}
         </Text>
@@ -228,22 +220,6 @@ export default function NaviTabBar({ state, descriptors, navigation, onMicPress 
                 },
               ]}
             >
-<<<<<<< Updated upstream
-              <TabDot active={active} />
-              <Text
-                numberOfLines={1}
-                style={[
-                  active ? naviType.tabActive : naviType.tab,
-                  { color: active ? surfaces.tabActive : surfaces.tabInactive },
-                ]}
-              >
-                {label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </GlassCard>
-=======
               <Ionicons
                 name="stop"
                 size={Math.round(micSize * 0.28)}
@@ -292,7 +268,6 @@ export default function NaviTabBar({ state, descriptors, navigation, onMicPress 
           {tabs.slice(split)}
         </GlassCard>
       </View>
->>>>>>> Stashed changes
     </View>
   );
 }
