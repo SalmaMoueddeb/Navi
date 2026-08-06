@@ -81,7 +81,7 @@ Actions possibles :
   {"type":"click","ref":"<ref>","why":"<raison courte en français>"}
   {"type":"type","ref":"<ref>","text":"<valeur>","why":"..."}
   {"type":"select","ref":"<ref>","value":"<valeur>","why":"..."}
-  {"type":"scroll","why":"..."}
+  {"type":"scroll","direction":"up|down","why":"..."}
   {"type":"scrollTo","ref":"<ref>","why":"..."}
   {"type":"openAndPick","ref":"<ref>","value":"<valeur>","why":"..."}
   {"type":"submit","ref":"<ref>","why":"..."}
@@ -993,6 +993,60 @@ def _clamp_confidence(raw: Any) -> float:
     return max(0.0, min(1.0, value))
 
 
+def _action_fingerprint(action: dict) -> tuple:
+    """Identity for repeat detection — type, ref, and typed text."""
+    return (
+        str(action.get("type") or ""),
+        str(action.get("ref") or ""),
+        str(action.get("text") or ""),
+    )
+
+
+def _refuse_repeat(
+    action: dict,
+    history: Optional[list[dict]],
+    admitted: dict[str, Any],
+) -> Optional[dict]:
+    """
+    Block proposing an action identical to one that already succeeded.
+
+    The device has repeatDetection too; this keeps the model from seeing the
+    same suggestion in the first place.
+    """
+    if not isinstance(action, dict):
+        return None
+    kind = action.get("type")
+    if kind in ("ask", "done", "wait", "error", None):
+        return None
+
+    fingerprint = _action_fingerprint(action)
+    for raw in history or []:
+        past = _normalize_history_entry(raw if isinstance(raw, dict) else {})
+        if not past or not past.get("ok"):
+            continue
+        nested = raw.get("action") if isinstance(raw, dict) else {}
+        past_action = {**past, **(nested if isinstance(nested, dict) else {})}
+        if _action_fingerprint(past_action) != fingerprint:
+            continue
+
+        sub_goals = admitted.get("sub_goals") or []
+        all_done = bool(sub_goals) and all(
+            isinstance(g, dict) and g.get("done") for g in sub_goals
+        )
+        if all_done:
+            return {
+                "type": "done",
+                "why": "Cette action a déjà réussi et toutes les étapes sont finies.",
+                "detail": "repeat_of_successful_action",
+            }
+        return {
+            "type": "wait",
+            "why": "Cette action a déjà réussi — j'attends la mise à jour de la page.",
+            "detail": "repeat_of_successful_action",
+        }
+    return None
+
+
 def _sanitize_shape(
     action: dict,
     admitted: dict[str, Any],
@@ -1014,12 +1068,26 @@ def _sanitize_shape(
             "why": f"action non reconnue: {action_type!r}",
         }
 
-    if action_type in ("ask", "done", "wait", "scroll"):
+    if action_type in ("ask", "done", "wait"):
         return {
             "type": action_type,
             "question": action.get("question"),
             "why": action.get("why"),
         }
+
+    if action_type == "scroll":
+        result: dict[str, Any] = {
+            "type": "scroll",
+            "question": action.get("question"),
+            "why": action.get("why"),
+        }
+        direction = str(action.get("direction") or "").strip().lower()
+        if direction in ("up", "down"):
+            result["direction"] = direction
+        amount = action.get("amount")
+        if isinstance(amount, (int, float)):
+            result["amount"] = amount
+        return result
 
     if action_type == "navigate":
         return {"type": "navigate", "url": action.get("url"), "why": action.get("why")}
@@ -1068,6 +1136,7 @@ def _sanitize(
     admitted: dict[str, Any],
     elements: list[dict],
     field_bindings: Optional[list[dict]] = None,
+    history: Optional[list[dict]] = None,
 ) -> dict:
     """
     `_sanitize_shape`, with the confidence carried through every branch.
@@ -1084,7 +1153,12 @@ def _sanitize(
     step we invented because we could not use theirs.
     """
     requested = action.get("type") if isinstance(action, dict) else None
-    result = _sanitize_shape(action, admitted, elements, field_bindings)
+
+    refused = _refuse_repeat(action, history, admitted)
+    if refused is not None:
+        result = refused
+    else:
+        result = _sanitize_shape(action, admitted, elements, field_bindings)
 
     confidence = _clamp_confidence(
         action.get("confidence") if isinstance(action, dict) else None
@@ -1260,6 +1334,7 @@ def plan_next_action(
         mistral=mistral_plan,
         skip_text_only=bool(force_screenshot),
         errors=tier_errors,
+        order=llm_chain.order_for("agent8"),
     )
 
     if parsed is None:
@@ -1279,7 +1354,7 @@ def plan_next_action(
             "task": admitted,
         }
 
-    action = _sanitize(parsed, admitted, elements, field_bindings)
+    action = _sanitize(parsed, admitted, elements, field_bindings, history=history)
     action["task"] = admitted
     action["provider"] = provider
     if force_screenshot:

@@ -306,11 +306,7 @@ export default function NaviChatDock({
       : STATUS_COPY[agentState.status] || STATUS_COPY.running
     : null;
   const statusColor = meta ? toneColor(meta.tone, colors) : colors.primary;
-  const showStepCounter =
-    agentActive &&
-    (agentState.status === 'running' || agentState.status === 'paused') &&
-    typeof agentState.steps === 'number' &&
-    agentState.stepBudget;
+  const showStepCounter = false;
 
   const pendingQuestion = agentState?.question || agentState?.message || '';
   const showBinaryChips =

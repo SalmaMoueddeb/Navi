@@ -51,14 +51,32 @@ function tidyLabel(raw) {
   return label.length > MAX_LABEL ? `${label.slice(0, MAX_LABEL - 1)}…` : label;
 }
 
+/** What each sub-goal action sounds like when spoken to the user. */
+const SUB_GOAL_NARRATION = {
+  navigate: 'Je vais sur le site',
+  search: 'Je cherche',
+  filter: 'Je filtre les résultats',
+  sort: 'Je trie les résultats',
+  open_result: "J'ouvre le résultat",
+  fill: 'Je remplis le formulaire',
+  read: 'Je lis la page',
+};
+
 /**
  * One line describing the action in progress.
  *
  * @param {object} action   the planned action
  * @param {Array}  elements the snapshot elements, to resolve the ref to a label
+ * @param {object|null} subGoal current sub-goal from the task
  * @returns {string} never empty — an unknown verb still says something true
  */
-function narrateAction(action, elements = []) {
+function narrateAction(action, elements = [], subGoal = null) {
+  if (subGoal && subGoal.action && SUB_GOAL_NARRATION[subGoal.action]) {
+    const what = String(subGoal.what || '').trim();
+    if (what) return `${SUB_GOAL_NARRATION[subGoal.action]} : ${what}`;
+    return `${SUB_GOAL_NARRATION[subGoal.action]}…`;
+  }
+
   if (!action || !action.type) return 'Navi réfléchit…';
 
   const target = action.ref
@@ -82,8 +100,8 @@ function narrateAction(action, elements = []) {
  * steps only means anything while steps are still being taken; on a terminal
  * state it is at best noise and at worst alarming.
  */
-function shouldShowSteps(status) {
-  return status === 'running' || status === 'paused';
+function shouldShowSteps(_status) {
+  return false;
 }
 
 /**

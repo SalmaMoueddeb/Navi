@@ -603,6 +603,25 @@ def _derive_sub_goals(user_text: str) -> list[dict]:
     return goals if len(goals) >= 2 else []
 
 
+def _dedupe_sub_goals(sub_goals: list) -> list:
+    """Drop duplicate steps the model invented (same action + similar wording)."""
+    if not isinstance(sub_goals, list):
+        return []
+    seen: set[tuple[str, str]] = set()
+    out: list[dict] = []
+    for raw in sub_goals:
+        if not isinstance(raw, dict):
+            continue
+        action = str(raw.get("action") or "").strip().lower()
+        what = str(raw.get("what") or "").strip().lower()[:120]
+        key = (action, what)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({**raw, "order": len(out) + 1, "done": raw.get("done") is True})
+    return out
+
+
 def _ensure_goal_fields(result: dict, user_text: str) -> dict:
     """
     Carry the user's own words, and the steps in them, onto the classification.
@@ -634,6 +653,8 @@ def _ensure_goal_fields(result: dict, user_text: str) -> dict:
         derived = _derive_sub_goals(text)
         if derived:
             result["sub_goals"] = derived
+    elif result.get("sub_goals"):
+        result["sub_goals"] = _dedupe_sub_goals(result["sub_goals"])
 
     return result
 
@@ -1931,29 +1952,31 @@ class Agent5:
             try:
                 import llm_chain
 
-                parsed, provider_used = llm_chain.complete_json(
-                    SYSTEM_PROMPT_JSON,
-                    self._context_user_prompt(
-                        user_text, profile, output_modality, page_context, max_chars=6000
-                    ),
-                    agent="agent5",
-                    tag="[agent5]",
-                    max_tokens=1200,
-                    order=(
-                        "openrouter_flash",
-                        "openrouter_kimi",
-                    ),
+                user_prompt = self._context_user_prompt(
+                    user_text, profile, output_modality, page_context, max_chars=6000
                 )
-                if parsed is not None:
-                    status = str(parsed.get("status") or "").strip()
+                chain_errors: list = []
+                for provider in llm_chain.order_for("agent5"):
+                    candidate, provider_used = llm_chain.complete_json(
+                        SYSTEM_PROMPT_JSON,
+                        user_prompt,
+                        agent="agent5",
+                        tag="[agent5]",
+                        max_tokens=1200,
+                        order=(provider,),
+                        errors=chain_errors,
+                    )
+                    if candidate is None:
+                        continue
+                    status = str(candidate.get("status") or "").strip()
                     if status and status in VALID_STATUS:
+                        parsed = candidate
                         print("[agent5] provider", {"provider": provider_used})
-                    else:
-                        print(
-                            f"[agent5] {provider_used} incomplete JSON "
-                            f"(status={status!r}), trying Mistral"
-                        )
-                        parsed = None
+                        break
+                    print(
+                        f"[agent5] {provider_used} incomplete JSON "
+                        f"(status={status!r}), trying next tier"
+                    )
             except Exception as chain_exc:  # noqa: BLE001
                 logger.warning(
                     "Agent 5 OpenRouter cascade failed, trying Mistral: %s",

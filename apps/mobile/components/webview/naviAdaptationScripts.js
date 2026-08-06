@@ -21,8 +21,9 @@ export const ADAPTATION_STYLE_ID = 'navi-adaptation';
  */
 export const READING_FLOOR_SCALE = 1.15;
 
-const DYSLEXIA_FONT_STACK =
-  '"Comic Sans MS", "Chalkboard SE", "Atkinson Hyperlegible", Arial, sans-serif';
+import { FONT_STACKS } from '@/constants/accessibleFonts';
+
+const LEGACY_DYSLEXIA_FONT_STACK = FONT_STACKS.dyslexia;
 
 /** Resolve contrast from theme tokens (`highContrast`) or legacy `contrast`. */
 export function contrastFromTokens(tokens = {}) {
@@ -154,6 +155,11 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     known = [];
   }
 
+  const fontKey = ['dyslexia', 'atkinson'].includes(presentation.fontFamily)
+    ? presentation.fontFamily
+    : 'system';
+  const readingFontStack = FONT_STACKS[fontKey] || FONT_STACKS.system;
+
   const payload = JSON.stringify({
     css: String(adaptation?.cssOverrides || ''),
     hides: Array.isArray(adaptation?.elementsToHideSelectors)
@@ -173,12 +179,10 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     contrast: reading.contrast,
     reduceMotion: reading.reduceMotion,
     readingMode: reading.readingMode,
-    dyslexiaFont: DYSLEXIA_FONT_STACK,
-    // FONT AS A CHOICE. The dyslexia stack used to be applied to everyone in
-    // reading mode. It is a strong preference, not a universal improvement —
-    // many readers find those letterforms harder — so it now follows the
-    // profile (`presentationFor`) instead of being imposed.
-    useDyslexiaFont: presentation.fontFamily === 'dyslexia',
+    dyslexiaFont: readingFontStack,
+    useDyslexiaFont: fontKey !== 'system',
+    readingFontStack,
+    fontFamily: fontKey,
     // KEEPING THE READER'S PLACE. Dims everything except the block under the
     // reader's finger. Driven by `hesitation_rate` (scroll hesitation = losing
     // your place) or low `reading_comfort`.
@@ -590,7 +594,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       if (body) {
         setImportant(body, 'background', bg);
         setImportant(body, 'background-color', bg);
-        if (a.useDyslexiaFont) setImportant(body, 'font-family', a.dyslexiaFont);
+        if (a.useDyslexiaFont) setImportant(body, 'font-family', a.readingFontStack || a.dyslexiaFont);
         setImportant(body, 'padding-top', '2.75rem');
         if (high) setImportant(body, 'filter', 'none');
       }
@@ -617,7 +621,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         setImportant(col, 'background-color', bg);
         setImportant(col, 'color', fg);
         setImportant(col, 'overflow', 'visible');
-        if (a.useDyslexiaFont) setImportant(col, 'font-family', a.dyslexiaFont);
+        if (a.useDyslexiaFont) setImportant(col, 'font-family', a.readingFontStack || a.dyslexiaFont);
         setImportant(col, 'line-height', String(a.lineHeight));
         setImportant(col, 'letter-spacing', '0.02em');
 
@@ -634,11 +638,31 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
 
         var links = col.querySelectorAll('a');
         for (var li = 0; li < links.length && li < 200; li++) {
-          setImportant(links[li], 'color', link);
-          setImportant(links[li], 'text-decoration', 'underline');
-          if (high) setImportant(links[li], 'font-weight', '700');
+          /* link colours applied globally via stylesheet below */
         }
       }
+
+      // Decorative images outside reading roots — hide, keep content images.
+      try {
+        var imgs = document.querySelectorAll('img');
+        for (var im = 0; im < imgs.length && im < 400; im++) {
+          var img = imgs[im];
+          if (!img || !img.getBoundingClientRect) continue;
+          var rect = img.getBoundingClientRect();
+          var alt = (img.getAttribute('alt') || '').trim();
+          var inRoot = false;
+          for (var ri = 0; ri < columns.length; ri++) {
+            if (columns[ri].contains(img)) { inRoot = true; break; }
+          }
+          var tiny = rect.width > 0 && rect.height > 0 && rect.width < 64 && rect.height < 64;
+          if ((!alt && !inRoot) || tiny) {
+            setImportant(img, 'visibility', 'hidden');
+            setImportant(img, 'max-height', '1px');
+            setImportant(img, 'max-width', '1px');
+            setImportant(img, 'overflow', 'hidden');
+          }
+        }
+      } catch (imgErr) {}
     } else if (a.fontScale && a.fontScale !== 1) {
       setImportant(document.documentElement, 'font-size', Math.round(a.fontScale * 100) + '%');
     }
@@ -808,14 +832,14 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           );
         }
         cssChunks.push(
-          'main a, main a:visited, [role="main"] a, [role="main"] a:visited, ' +
-          'article:not(main article):not([role="main"] article):not(article article) a, ' +
-          'article:not(main article):not([role="main"] article):not(article article) a:visited { color: ' +
-          link + ' !important; text-decoration: underline !important; }'
+          'a, a:visited { color: ' + link + ' !important; text-decoration: underline !important; }'
         );
       }
       if (a.reduceMotion) {
-        cssChunks.push('*, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }');
+        cssChunks.push(
+          '*, *::before, *::after { animation: none !important; animation-play-state: paused !important; transition: none !important; scroll-behavior: auto !important; }'
+        );
+        cssChunks.push('video, marquee { animation-play-state: paused !important; }');
       }
       // Permanent CSS hides — CMP banners that reappear later match without JS churn.
       if (safeHides.length) {

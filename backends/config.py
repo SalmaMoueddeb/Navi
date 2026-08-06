@@ -70,7 +70,7 @@ _AGENT_GROQ_MODEL_ENV = {
 # empty/auto = Groq when key present; "mistral" forces Mistral chat stream.
 CHAT_PROVIDER = os.getenv("CHAT_PROVIDER", "").strip().lower()
 AGENT5_USE_GROQ = os.getenv("AGENT5_USE_GROQ", "0")
-AGENT6_USE_GROQ = os.getenv("AGENT6_USE_GROQ", "0")
+AGENT6_USE_GROQ = os.getenv("AGENT6_USE_GROQ", "1")
 try:
     GROQ_MAX_CONCURRENCY = max(1, int(os.getenv("GROQ_MAX_CONCURRENCY", "1") or "1"))
 except (TypeError, ValueError):
@@ -198,6 +198,8 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL") or "gemma4:31b-cloud"
 
 # OpenRouter — Gemini 2.5 Flash + Kimi 2.6 for all agent cascades.
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_API_KEY_V2 = os.getenv("OPENROUTER_API_KEY_V2")
+OPENROUTER_API_KEY_V3 = os.getenv("OPENROUTER_API_KEY_V3")
 OPENROUTER_BASE_URL = os.getenv(
     "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
 )
@@ -216,6 +218,16 @@ OPENROUTER_APP_TITLE = os.getenv("OPENROUTER_APP_TITLE", "Navi")
 AGENT5_USE_OPENROUTER = os.getenv("AGENT5_USE_OPENROUTER", "1")
 AGENT6_USE_OPENROUTER = os.getenv("AGENT6_USE_OPENROUTER", "1")
 AGENT8_USE_OPENROUTER = os.getenv("AGENT8_USE_OPENROUTER", "1")
+_AGENT_OPENROUTER_KEY_ENV = {
+    "agent5": "AGENT5_OPENROUTER_KEY",
+    "agent6": "AGENT6_OPENROUTER_KEY",
+    "agent8": "AGENT8_OPENROUTER_KEY",
+}
+_AGENT_OPENROUTER_MODEL_ENV = {
+    "agent5": "AGENT5_MODEL_OPENROUTER",
+    "agent6": "AGENT6_MODEL_OPENROUTER",
+    "agent8": "AGENT8_MODEL_OPENROUTER",
+}
 # Page adapter: keep cssOverrides empty unless explicitly enabling whitelist.
 ADAPT_ALLOW_CSS_WHITELIST = os.getenv("ADAPT_ALLOW_CSS_WHITELIST", "0")
 # Firecrawl interact for crawl_hints only — off by default (credits).
@@ -223,14 +235,50 @@ FIRECRAWL_USE_INTERACT = os.getenv("FIRECRAWL_USE_INTERACT", "0")
 
 
 def get_openrouter_key(client: str | None = None) -> str | None:
-    """OpenRouter API key. Never log the return value."""
+    """OpenRouter API key (primary). Never log the return value."""
+    keys = openrouter_keys(client=client)
+    return keys[0][1] if keys else None
+
+
+def openrouter_keys(
+    client: str | None = None, agent: str | None = None
+) -> list[tuple[str, str]]:
+    """OpenRouter keys, best first, with this agent's assigned one leading."""
     from navi_client import get_navi_client
 
     who = (client or get_navi_client() or "mobile").lower()
-    mobile = os.getenv("OPENROUTER_API_KEY") or OPENROUTER_API_KEY
+
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(label: str, raw: str | None) -> None:
+        value = (raw or "").strip()
+        if value and value not in seen:
+            seen.add(value)
+            out.append((label, value))
+
     if who == "extension":
-        return os.getenv("EXT_OPENROUTER_API_KEY") or mobile
-    return mobile
+        add("ext", os.getenv("EXT_OPENROUTER_API_KEY"))
+
+    add("v3", os.getenv("OPENROUTER_API_KEY_V3") or OPENROUTER_API_KEY_V3)
+    add("v2", os.getenv("OPENROUTER_API_KEY_V2") or OPENROUTER_API_KEY_V2)
+    add("primary", os.getenv("OPENROUTER_API_KEY") or OPENROUTER_API_KEY)
+
+    return _preferred_first(out, _assigned_label(_AGENT_OPENROUTER_KEY_ENV, agent))
+
+
+def openrouter_model_for(agent: str | None = None) -> str:
+    """Per-agent OpenRouter model, falling back to flash."""
+    var = _AGENT_OPENROUTER_MODEL_ENV.get(str(agent or "").lower())
+    if var:
+        override = (os.getenv(var) or "").strip()
+        if override:
+            return override
+    return (
+        os.getenv("OPENROUTER_MODEL_FLASH")
+        or OPENROUTER_MODEL_FLASH
+        or "google/gemini-2.5-flash"
+    ).strip()
 
 
 def get_nvidia_key(client: str | None = None) -> str | None:

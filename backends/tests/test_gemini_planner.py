@@ -62,7 +62,19 @@ def _no_providers(monkeypatch):
     monkeypatch.setattr(config, "MISTRAL_API_KEY", None, raising=False)
 
 
+def _disable_openrouter(monkeypatch):
+    try:
+        import openrouter_client
+
+        monkeypatch.setattr(
+            openrouter_client, "openrouter_configured_for", lambda _a: False
+        )
+    except ImportError:
+        pass
+
+
 def test_gemini_path_returns_sanitized_action(monkeypatch):
+    _disable_openrouter(monkeypatch)
     monkeypatch.setattr(
         "gemini_client.gemini_configured", lambda: True, raising=False
     )
@@ -89,6 +101,7 @@ def test_gemini_path_returns_sanitized_action(monkeypatch):
 
 
 def test_gemini_failure_falls_back_to_mistral(monkeypatch):
+    _disable_openrouter(monkeypatch)
     import gemini_client
 
     monkeypatch.setattr(gemini_client, "gemini_configured", lambda: True)

@@ -23,7 +23,7 @@ const { deriveLocalAdaptation } = require('./localAdaptation');
  *   speak: boolean,
  *   minTouchTarget: number,
  *   reduceMotion: boolean,
- *   fontFamily: 'system'|'dyslexia',
+ *   fontFamily: 'system'|'dyslexia'|'atkinson',
  *   focusMode: 'none'|'line'|'sentence',
  *   linearize: boolean,
  *   theme: 'paper'|'highContrast',
@@ -68,9 +68,11 @@ function presentationFor(tokens = {}) {
   // find those letterforms harder, and imposing them on a profile that never
   // asked is the same mistake as leaving a 10px page alone. It is applied when
   // reading is measurably hard, and offered otherwise.
-  const fontFamily = readingComfort !== null && readingComfort < 0.5
-    ? 'dyslexia'
-    : 'system';
+  const fontChoice = ['system', 'dyslexia', 'atkinson'].includes(t.fontFamily)
+    ? t.fontFamily
+    : null;
+  const fontFamily = fontChoice
+    || (readingComfort !== null && readingComfort < 0.5 ? 'dyslexia' : 'system');
 
   // --- FOCUS: keep the reader's place --------------------------------------
   //

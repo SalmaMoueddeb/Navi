@@ -37,7 +37,7 @@ import {
 
 import { READING } from '@/constants/naviPalette';
 
-const DYSLEXIA_STACK = 'Comic Sans MS';
+import { resolveNativeFontFamily } from '@/constants/accessibleFonts';
 
 const KIND_LABEL = {
   heading: 'Titre',
@@ -177,7 +177,7 @@ export default function ScanBlockView({
 function makeStyles(presentation = {}, palette) {
   const base = 17 * (presentation.fontScale || 1);
   const line = presentation.lineHeight || 1.6;
-  const family = presentation.fontFamily === 'dyslexia' ? DYSLEXIA_STACK : undefined;
+  const family = resolveNativeFontFamily(presentation.fontFamily);
   const tap = Math.max(44, presentation.minTouchTarget || 44);
 
   return StyleSheet.create({

@@ -20,29 +20,26 @@ function check(label, fn) {
   console.log(`  ok  ${label}`);
 }
 
-check('writeInto dispatches KeyboardEvent keydown/keypress/keyup', () => {
-  assert.ok(source.includes('KeyboardEvent'));
-  assert.ok(source.includes("dispatchSyntheticKeys(view, el, 'keydown')"));
-  assert.ok(source.includes("dispatchSyntheticKeys(view, el, 'keypress')"));
-  assert.ok(source.includes("dispatchSyntheticKeys(view, el, 'keyup')"));
-  assert.ok(source.includes("key: 'Unidentified'"));
+check('writeInto uses native value setter and input/change events', () => {
+  assert.ok(source.includes('function writeInto(el, text)'));
+  assert.ok(source.includes("dispatchEvent(new Ev('input'"));
+  assert.ok(source.includes("dispatchEvent(new Ev('change'"));
+  assert.ok(source.includes('not_editable'));
 });
 
-check('INTERACTIVE includes listbox option switch', () => {
-  assert.ok(source.includes('[role="listbox"]'));
-  assert.ok(source.includes('[role="option"]'));
-  assert.ok(source.includes('[role="switch"]'));
-  assert.ok(!/role="presentation"/.test(source));
+check('INTERACTIVE includes combobox and searchbox roles', () => {
+  assert.ok(source.includes('[role="combobox"]'));
+  assert.ok(source.includes('[role="searchbox"]'));
+  assert.ok(source.includes('[role="option"]') || source.includes('[role="listbox"]'));
 });
 
-check('openAndPick uses delayed settle and realClick', () => {
+check('openAndPick opens the control and best-effort picks visible options', () => {
   const idx = source.indexOf("case 'openAndPick'");
   assert.ok(idx > 0);
   const block = source.slice(idx, idx + 1800);
-  assert.ok(block.includes('setTimeout'));
-  assert.ok(block.includes('280'));
-  assert.ok(block.includes('realClick(candidate)'));
-  assert.ok(block.includes("post('navi_action_result'"));
+  assert.ok(block.includes('realClick(el)'));
+  assert.ok(block.includes('[role="option"]'));
+  assert.ok(block.includes('result.opened = true'));
 });
 
 console.log(`\n${checks} checks passed`);

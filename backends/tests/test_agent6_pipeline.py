@@ -96,15 +96,18 @@ def test_sanitize_unknown_site_type_becomes_other():
     assert out["site_type"] == "other"
 
 
-def test_gemini_success(monkeypatch):
-    fake = MagicMock()
-    fake.gemini_configured_for.return_value = True
-    fake.complete_json.return_value = {
-        "site_type": "e-commerce",
-        "page_summary": "Boutique électro",
-        "accessibility_notes": ["Contraste ok"],
-    }
-    monkeypatch.setitem(sys.modules, "gemini_client", fake)
+def test_openrouter_success(monkeypatch):
+    fake_chain = MagicMock()
+    fake_chain.order_for.return_value = ("gemini", "groq", "openrouter")
+    fake_chain.complete_json.return_value = (
+        {
+            "site_type": "e-commerce",
+            "page_summary": "Boutique électro",
+            "accessibility_notes": ["Contraste ok"],
+        },
+        "gemini",
+    )
+    monkeypatch.setitem(sys.modules, "llm_chain", fake_chain)
 
     def boom(*_a, **_k):
         raise AssertionError("Mistral should not run")
@@ -115,14 +118,14 @@ def test_gemini_success(monkeypatch):
     assert result.site_type == "e-commerce"
     assert "Boutique" in result.page_summary
     assert result.structure.headings == ["Nos produits"]
-    fake.complete_json.assert_called_once()
+    fake_chain.complete_json.assert_called_once()
 
 
-def test_gemini_fail_falls_back_to_mistral(monkeypatch):
-    fake = MagicMock()
-    fake.gemini_configured_for.return_value = True
-    fake.complete_json.side_effect = RuntimeError("down")
-    monkeypatch.setitem(sys.modules, "gemini_client", fake)
+def test_openrouter_fail_falls_back_to_mistral(monkeypatch):
+    fake_chain = MagicMock()
+    fake_chain.order_for.return_value = ("gemini", "groq", "openrouter")
+    fake_chain.complete_json.return_value = (None, "none")
+    monkeypatch.setitem(sys.modules, "llm_chain", fake_chain)
 
     monkeypatch.setattr(
         analyzer,
@@ -142,10 +145,10 @@ def test_gemini_fail_falls_back_to_mistral(monkeypatch):
 
 
 def test_both_llm_fail_safe_fallback(monkeypatch):
-    fake = MagicMock()
-    fake.gemini_configured_for.return_value = True
-    fake.complete_json.side_effect = RuntimeError("down")
-    monkeypatch.setitem(sys.modules, "gemini_client", fake)
+    fake_chain = MagicMock()
+    fake_chain.order_for.return_value = ("gemini", "groq", "openrouter")
+    fake_chain.complete_json.return_value = (None, "none")
+    monkeypatch.setitem(sys.modules, "llm_chain", fake_chain)
     monkeypatch.setattr(
         analyzer,
         "_call_mistral_analysis",

@@ -1041,13 +1041,18 @@ const NAVI_AGENT_BODY = `
             break;
           }
 
-          case 'scroll':
-            window.scrollBy({
-              top: typeof action.amount === 'number' ? action.amount : (window.innerHeight * 0.8),
-              behavior: 'smooth'
-            });
+          case 'scroll': {
+            const direction = String(action.direction || 'down').toLowerCase();
+            const delta = typeof action.amount === 'number'
+              ? action.amount
+              : (window.innerHeight * 0.8);
+            const top = direction === 'up' ? -delta : delta;
+            const beforeY = window.scrollY || 0;
+            window.scrollBy({ top, behavior: 'instant' });
             result.ok = true;
+            result.changed = Math.abs((window.scrollY || 0) - beforeY) > 4;
             break;
+          }
 
           case 'scrollTo':
             // instant, not smooth. The agent re-snapshots immediately after

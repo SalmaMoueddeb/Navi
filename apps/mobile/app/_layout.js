@@ -44,6 +44,18 @@ import {
   Sora_700Bold,
 } from '@expo-google-fonts/sora';
 
+let accessibleFontAssets = {};
+try {
+  accessibleFontAssets = {
+    OpenDyslexic_Regular: require('@fontsource/opendyslexic/files/opendyslexic-latin-400-normal.woff'),
+    OpenDyslexic_Bold: require('@fontsource/opendyslexic/files/opendyslexic-latin-700-normal.woff'),
+    AtkinsonHyperlegible_Regular: require('@fontsource/atkinson-hyperlegible/files/atkinson-hyperlegible-latin-400-normal.woff'),
+    AtkinsonHyperlegible_Bold: require('@fontsource/atkinson-hyperlegible/files/atkinson-hyperlegible-latin-700-normal.woff'),
+  };
+} catch {
+  accessibleFontAssets = {};
+}
+
 // A hung Supabase/network call used to leave a black spinner forever — and wake
 // words never start because the mic only mounts after login.
 SplashScreen.preventAutoHideAsync().catch(() => {});
@@ -429,6 +441,7 @@ export default function RootLayout() {
     Manrope_600SemiBold,
     Manrope_700Bold,
     Manrope_800ExtraBold,
+    ...accessibleFontAssets,
   });
 
   if (!fontsLoaded) return null;

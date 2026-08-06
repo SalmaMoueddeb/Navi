@@ -97,10 +97,7 @@ export default function NaviActionNarration({ agentState, meta, statusColor }) {
 
   if (!agentState) return null;
 
-  const showStepCounter =
-    (agentState.status === 'running' || agentState.status === 'paused') &&
-    typeof agentState.steps === 'number' &&
-    agentState.stepBudget;
+  const showStepCounter = false;
 
   const actionIcon = agentState.currentActionType
     ? getActionIcon(agentState.currentActionType)
@@ -114,8 +111,8 @@ export default function NaviActionNarration({ agentState, meta, statusColor }) {
    * Navi is. Budgets bigger than SEGMENT_CAP are bucketed into that many
    * segments so the row never turns into a row of slivers.
    */
-  const segmentCount = showStepCounter ? Math.min(agentState.stepBudget, SEGMENT_CAP) : 0;
-  const segmentsFilled = Math.round(ratio * segmentCount);
+  const segmentCount = 0;
+  const segmentsFilled = 0;
 
   return (
     <View style={s.container}>

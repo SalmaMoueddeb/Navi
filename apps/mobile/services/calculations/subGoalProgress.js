@@ -131,8 +131,9 @@ function isStepComplete(goal, context) {
       // failed submit that re-rendered the same form.
       const moved = pagePath(beforeUrl) !== pagePath(afterUrl) || queryPart(afterUrl);
       if (state) return state === 'results' || state === 'article';
-      // No Agent 6: a search URL is the best evidence left. Not `true`.
-      return !!moved && looksLikeSearchUrl(afterUrl);
+      // No Agent 6: page moved after submit means the search took effect — even
+      // when the destination is an article URL (Wikipedia) rather than a search URL.
+      return !!moved;
     }
 
     case 'open_result': {
@@ -148,8 +149,7 @@ function isStepComplete(goal, context) {
 
     case 'filter':
     case 'sort': {
-      // Narrowing changes the query string or the number of things on screen;
-      // it usually does not change the path.
+      if (state === 'results' || state === 'article') return true;
       if (queryPart(beforeUrl) !== queryPart(afterUrl)) return true;
       const before = Number(context.beforeElementCount);
       const after = Number(context.afterElementCount);

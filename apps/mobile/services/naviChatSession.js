@@ -33,6 +33,7 @@ import { agentDebug } from '@/services/calculations/naviAgentDebug';
 import { frenchTaskLabel } from '@/services/calculations/taskLabels';
 import { getNaviContextManager } from '@/services/NaviContextManager';
 import { productsFromResultSample } from '@/services/calculations/productFilters';
+import { buildDigest } from '@/services/calculations/resultDigest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const STORAGE_KEY = '@navi_chat_messages';
@@ -354,7 +355,7 @@ export async function sendChatMessage(
  * report ("j'ai cherché des billets sur…") reads to `_looks_like_web_task` like
  * a fresh web request.
  */
-export function reportAgentOutcome(result, { task = null, pageContext = null } = {}) {
+export function reportAgentOutcome(result, { task = null, pageContext = null, analysis = null } = {}) {
   if (!result) return;
 
   const site = task?.target_site || '';
@@ -398,6 +399,16 @@ export function reportAgentOutcome(result, { task = null, pageContext = null } =
           typeof item === 'string' ? { title: item } : item
         );
 
+  const digest =
+    result.status === 'done'
+      ? buildDigest({
+          pageSummary: analysis?.page_summary || pageContext?.page_summary,
+          resultItems: result.goalProgress?.result_items,
+          task,
+          pageContext,
+        })
+      : '';
+
   const text = transcriptFor(result.status, {
     site,
     message: result.message,
@@ -406,6 +417,7 @@ export function reportAgentOutcome(result, { task = null, pageContext = null } =
     // Names the one step that was left, so "je n'ai pas pu aller plus loin"
     // says what "plus loin" would have been.
     subGoals: result.subGoals || task?.sub_goals || null,
+    digest,
   });
   if (!text) return;
 

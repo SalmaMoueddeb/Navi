@@ -448,6 +448,7 @@ export class NaviBrowserAgent {
       });
 
       this._task.subGoals = subGoals;
+      this._currentSubGoal = current || null;
 
       if (changed) {
         this._debug('sub_goal', {
@@ -2230,7 +2231,11 @@ export class NaviBrowserAgent {
                   // Re-assign guard path — use a labeled continue pattern via
                   // performing inline then continue loop.
                   this._currentActionType = action.type || null;
-                  this._currentAction = narrateAction(action, snapshot.elements || []);
+                  this._currentAction = narrateAction(
+                    action,
+                    snapshot.elements || [],
+                    this._currentSubGoal
+                  );
                   const result = await this._performAction(action);
                   this._recordStep(action, result);
                   // The corrected field is the action the user asked for, on the
@@ -2437,7 +2442,11 @@ export class NaviBrowserAgent {
         }
 
         this._currentActionType = action.type || null;
-        this._currentAction = narrateAction(action, snapshot.elements || []);
+        this._currentAction = narrateAction(
+          action,
+          snapshot.elements || [],
+          this._currentSubGoal
+        );
         this._setStatus('running', this._currentAction);
         // How likely is this to work? Logged, and used to decide a recovery —
         // NEVER to stop and ask permission. The semi-autonomous contract is that

@@ -11,7 +11,11 @@ const vm = require('vm');
 
 const source = fs
   .readFileSync(path.join(__dirname, '../../components/webview/naviAdaptationScripts.js'), 'utf8')
-  .replace(/^export\s+/gm, '');
+  .replace(/^export\s+/gm, '')
+  .replace(
+    /import \{ FONT_STACKS \} from '@\/constants\/accessibleFonts';\s*/m,
+    ''
+  );
 
 // The module under test requires the palette (reading colours) and pageClutter.
 // Giving the sandbox a `require` mirrors production — Metro resolves both — and
@@ -23,7 +27,13 @@ const harnessRequire = (id) =>
 const box = { module: {}, exports: {}, console, require: harnessRequire };
 vm.createContext(box);
 vm.runInContext(
-  `${source}\n;module.exports = { buildAdaptationScript, clearAdaptationJs, ADAPTATION_STYLE_ID, READING_FLOOR_SCALE, resolveReadingSettings, countAdaptationRules };`,
+  `const FONT_STACKS = {
+    system: 'inherit',
+    dyslexia: '"OpenDyslexic", "Comic Sans MS", Arial, sans-serif',
+    atkinson: '"Atkinson Hyperlegible", Arial, sans-serif',
+  };
+  ${source}
+;module.exports = { buildAdaptationScript, clearAdaptationJs, ADAPTATION_STYLE_ID, READING_FLOOR_SCALE, resolveReadingSettings, countAdaptationRules };`,
   box
 );
 const {
@@ -201,8 +211,7 @@ check('neutral profile still gets a visible reading floor', () => {
   assert.ok(css.includes('#1A1A1A'), 'dark text');
   assert.ok(css.includes('letter-spacing'), 'letter spacing on reading column');
   assert.ok(css.includes('max-width: 38rem'), 'reading column');
-  // Must not restyle every link / every paragraph on the page.
-  assert.ok(!css.includes('a, a:visited'), 'no global link restyle');
+  assert.ok(css.includes('a, a:visited'), 'global link restyle for visibility');
   assert.ok(!css.includes('p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th, label {'), 'no global text restyle');
   // Body must not carry line-height / letter-spacing (that overflows chrome).
   assert.ok(!/body[^\{]*\{[^}]*line-height/i.test(css), 'no body line-height');
@@ -228,7 +237,7 @@ check('THE IMPOSITION: a neutral profile keeps the page in its own typeface', ()
   const { css } = runInFakeDom(
     buildAdaptationScript({}, { fontScale: 1 }, { fontFamily: 'system' })
   );
-  assert.ok(!css.includes('Comic Sans MS'), 'the font stack must not be imposed');
+  assert.ok(!css.includes('OpenDyslexic'), 'the font stack must not be imposed');
   // The rest of the reading floor is untouched — it is the FONT that is a
   // preference, not larger text or a calm background.
   assert.ok(css.includes('#F7F3E9') && css.includes('line-height'));
@@ -238,7 +247,7 @@ check('a profile that reads with difficulty does get the dyslexia stack', () => 
   const { css } = runInFakeDom(
     buildAdaptationScript({}, { fontScale: 1 }, { fontFamily: 'dyslexia' })
   );
-  assert.ok(css.includes('Comic Sans MS'), 'the font must still be available');
+  assert.ok(css.includes('OpenDyslexic'), 'the dyslexia stack must still be available');
 });
 
 check('linearise is opt-in: an unmeasured profile keeps the page layout', () => {

@@ -21,7 +21,14 @@ DEFAULT_MAX_TOKENS = 1200
 # Text-only tiers that never receive the screenshot.
 TEXT_ONLY_PROVIDERS = frozenset({"openrouter_kimi", "nvidia", "ollama"})
 
-# Planner + Agent5 path.
+# Per-agent provider order (plan §B). Ends at mistral — no nvidia/ollama after.
+ORDER_FOR: dict[str, tuple[str, ...]] = {
+    "agent8": ("openrouter", "gemini", "mistral"),
+    "agent5": ("gemini", "openrouter", "mistral"),
+    "agent6": ("gemini", "groq", "openrouter"),
+}
+
+# Fallback when `order_for` has no entry.
 DEFAULT_ORDER = (
     "openrouter_flash",
     "openrouter_kimi",
@@ -30,14 +37,13 @@ DEFAULT_ORDER = (
     "ollama",
 )
 
-# Page adapter — same OpenRouter head, then Mistral large via agent6 model.
-ADAPTATION_ORDER = (
-    "openrouter_flash",
-    "openrouter_kimi",
-    "mistral",
-    "nvidia",
-    "ollama",
-)
+# Page adapter — same as agent6 analysis chain.
+ADAPTATION_ORDER = ORDER_FOR["agent6"]
+
+
+def order_for(agent: str) -> tuple[str, ...]:
+    """Provider cascade for one agent slot."""
+    return ORDER_FOR.get((agent or "").lower(), DEFAULT_ORDER)
 
 
 def _extract_json(raw: Any) -> Optional[dict]:
@@ -93,6 +99,48 @@ def _default_mistral(
     )
     raw = response.choices[0].message.content if response.choices else ""
     return _extract_json(raw)
+
+
+def _try_openrouter_unified(
+    *,
+    system: str,
+    user: str,
+    agent: str,
+    tag: str,
+    max_tokens: int,
+    images_b64: Optional[list[str]],
+    errors: Optional[list],
+) -> Optional[dict]:
+    """Single OpenRouter tier — model resolved per agent."""
+    try:
+        import openrouter_client
+    except ImportError:
+        print(f"{tag} openrouter skipped (not installed)")
+        return None
+    if not openrouter_client.openrouter_configured_for(agent):
+        print(f"{tag} openrouter skipped (not configured)")
+        return None
+    model_fn = getattr(config, "openrouter_model_for", None)
+    model = (
+        model_fn(agent)
+        if callable(model_fn)
+        else openrouter_client.openrouter_model_flash()
+    )
+    try:
+        return openrouter_client.complete_json(
+            system,
+            user,
+            max_tokens=max_tokens,
+            agent=agent,
+            model=model,
+            images_b64=images_b64,
+        )
+    except Exception as exc:  # noqa: BLE001
+        if errors is not None:
+            errors.append(exc)
+        print(f"[llm_chain] openrouter failed: {type(exc).__name__}: {exc}")
+        print(f"{tag} openrouter failed, trying next: {type(exc).__name__}: {exc}")
+        return None
 
 
 def _try_openrouter(
@@ -204,19 +252,57 @@ def complete_json(
                 if provider == "openrouter"
                 else provider
             )
-            parsed = _try_openrouter(
-                which=which,
-                system=system,
-                user=user,
-                agent=agent,
-                tag=tag,
-                max_tokens=max_tokens,
-                images_b64=images_b64,
-                errors=errors,
-            )
+            if provider == "openrouter":
+                parsed = _try_openrouter_unified(
+                    system=system,
+                    user=user,
+                    agent=agent,
+                    tag=tag,
+                    max_tokens=max_tokens,
+                    images_b64=images_b64,
+                    errors=errors,
+                )
+            else:
+                parsed = _try_openrouter(
+                    which=which,
+                    system=system,
+                    user=user,
+                    agent=agent,
+                    tag=tag,
+                    max_tokens=max_tokens,
+                    images_b64=images_b64,
+                    errors=errors,
+                )
+
+        elif provider == "groq":
+            try:
+                import groq_client
+
+                if groq_client.groq_cooling_down():
+                    print(
+                        f"{tag} groq skipped "
+                        f"(every key cooling down after rate limit)"
+                    )
+                    continue
+                if not groq_client.groq_configured_for(agent):
+                    continue
+                parsed = groq_client.complete_json(
+                    system,
+                    user,
+                    max_tokens=max_tokens,
+                    agent=agent,
+                )
+            except ImportError:
+                continue
+            except Exception as exc:  # noqa: BLE001
+                if errors is not None:
+                    errors.append(exc)
+                print(f"[llm_chain] groq failed: {type(exc).__name__}: {exc}")
+                print(f"{tag} groq failed, trying next: {type(exc).__name__}: {exc}")
+                continue
 
         elif provider == "gemini":
-            # Legacy rung — skipped unless someone still lists it. Prefer Flash.
+            # Full-tier Gemini (not legacy-only).
             try:
                 import gemini_client
 

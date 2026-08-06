@@ -40,6 +40,7 @@ import {
   READER_EXTRACT_SCRIPT,
   CLUTTER_MAP_SCRIPT,
 } from '@/components/webview/naviInjectedScripts';
+import { FONT_LABELS } from '@/constants/accessibleFonts';
 import { BRAND_COLORS } from '@/constants/brandColors';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { analyzePage } from '@/services/NaviPageAnalysis';
@@ -185,6 +186,8 @@ export default function BrowserScreen() {
   // say "Adapter" or "Rétablir" instead of the user guessing which it will do.
   const [isAdapting, setIsAdapting] = useState(false);
   const [adaptationOn, setAdaptationOn] = useState(false);
+  const [adaptFontFamily, setAdaptFontFamily] = useState('system');
+  const [adaptFontScaleOffset, setAdaptFontScaleOffset] = useState(0);
   // Offer Reader when inject detects overlap / lost content — never auto-open.
   const [suggestReader, setSuggestReader] = useState(false);
   /** Text the "Lire" button speaks after Adapter (summary or fallback). */
@@ -803,8 +806,14 @@ export default function BrowserScreen() {
    */
   const readingPresentation = useCallback(() => {
     const caps = getSharedNaviUserStateAgent()?.getLastCapabilities?.() || [];
-    return presentationFor({ ...tokens, capabilities: caps });
-  }, [tokens]);
+    const base = presentationFor({ ...tokens, capabilities: caps, fontFamily: adaptFontFamily });
+    const scale = Math.min(2, Math.max(1, (base.fontScale || 1) + adaptFontScaleOffset * 0.1));
+    return {
+      ...base,
+      fontFamily: adaptFontFamily !== 'system' ? adaptFontFamily : base.fontFamily,
+      fontScale: scale,
+    };
+  }, [tokens, adaptFontFamily, adaptFontScaleOffset]);
 
   const speakAdaptText = useCallback((text) => {
     const spoken = String(text || '').trim();
@@ -1173,6 +1182,7 @@ export default function BrowserScreen() {
         reportAgentOutcome(result, {
           task: agent5Output,
           pageContext: agent.getPageContext?.() || null,
+          analysis: agent._analysis || null,
         }),
       getNavigationError: () => navigationError.current,
       clearNavigationError: () => {
@@ -1216,6 +1226,7 @@ export default function BrowserScreen() {
     reportAgentOutcome(result, {
       task: agent5Output,
       pageContext: agent.getPageContext?.() || null,
+      analysis: agent._analysis || null,
     });
   }, [colors.primary]);
 
@@ -1486,6 +1497,38 @@ export default function BrowserScreen() {
               {adaptationOn ? 'Rétablir' : 'Adapter'}
             </Text>
           </TouchableOpacity>
+
+          {adaptationOn ? (
+            <View style={s.adaptControls}>
+              <TouchableOpacity
+                onPress={() => setAdaptFontScaleOffset((v) => Math.max(-3, v - 1))}
+                style={s.adaptControlBtn}
+                accessibilityLabel="Réduire le texte"
+              >
+                <Text style={s.adaptControlText}>A−</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setAdaptFontScaleOffset((v) => Math.min(10, v + 1))}
+                style={s.adaptControlBtn}
+                accessibilityLabel="Agrandir le texte"
+              >
+                <Text style={s.adaptControlText}>A+</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => {
+                  const order = ['system', 'dyslexia', 'atkinson'];
+                  const idx = order.indexOf(adaptFontFamily);
+                  setAdaptFontFamily(order[(idx + 1) % order.length]);
+                }}
+                style={s.adaptControlBtnWide}
+                accessibilityLabel="Changer la police"
+              >
+                <Text style={s.adaptControlText} numberOfLines={1}>
+                  {FONT_LABELS[adaptFontFamily] || 'Police'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
 
           {suggestReader && adaptationOn && !readerDoc ? (
             <TouchableOpacity
@@ -2053,6 +2096,35 @@ function makeStyles(t) {
       fontSize: font(13),
       fontWeight: '700',
       color: c.textOnPrimary,
+    },
+    adaptControls: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      marginLeft: 4,
+    },
+    adaptControlBtn: {
+      minWidth: 36,
+      minHeight: 32,
+      paddingHorizontal: 8,
+      borderRadius: 8,
+      backgroundColor: c.surfaceAlt,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    adaptControlBtnWide: {
+      minHeight: 32,
+      paddingHorizontal: 8,
+      borderRadius: 8,
+      backgroundColor: c.surfaceAlt,
+      alignItems: 'center',
+      justifyContent: 'center',
+      maxWidth: 110,
+    },
+    adaptControlText: {
+      fontSize: font(12),
+      fontWeight: '700',
+      color: c.textPrimary,
     },
     suggestReaderBtn: {
       flexDirection: 'row',
