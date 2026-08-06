@@ -1,8 +1,8 @@
 """
 Optional site crawl hints for sparse DOM / new hostname.
 
-Firecrawl map (if keyed) + Gemini summary. Never blocks > ~2s of wall intent —
-callers should race with a timeout. No HTML/secrets returned to the client.
+Firecrawl map (+ scrape if poor) + OpenRouter Flash summary.
+Never blocks long — timeouts ~2s. No HTML/secrets to the client.
 """
 
 from __future__ import annotations
@@ -45,12 +45,17 @@ def should_fetch_hints(
         return False
     if force_new_site:
         return True
-    return element_count <= 4
+    return element_count <= 8
+
+
+def _firecrawl_key() -> Optional[str]:
+    getter = getattr(config, "get_firecrawl_api_key", None)
+    key = getter() if callable(getter) else getattr(config, "FIRECRAWL_API_KEY", None)
+    return key if key and str(key).strip() else None
 
 
 def _firecrawl_map(url: str, limit: int = 12) -> list[str]:
-    getter = getattr(config, "get_firecrawl_api_key", None)
-    key = getter() if callable(getter) else config.FIRECRAWL_API_KEY
+    key = _firecrawl_key()
     if not key:
         return []
     try:
@@ -83,31 +88,45 @@ def _firecrawl_map(url: str, limit: int = 12) -> list[str]:
         return []
 
 
-def _summarize_with_gemini(host: str, links: list[str], title: str = "") -> dict[str, Any]:
-    import gemini_client
-
-    if not gemini_client.gemini_configured():
-        return {
-            "notes": f"Site {host} — peu d'éléments interactifs visibles.",
-            "main_flows": ["recherche"],
-            "search_selectors_guess": ["input[type=search]", "search"],
-        }
-
-    link_blob = "\n".join(f"- {u}" for u in links[:12]) or "(aucune URL mappée)"
-    user = (
-        f"Hostname: {host}\nTitre page: {title or '?'}\n"
-        f"URLs connues:\n{link_blob}\n"
-        "Indique comment un utilisateur cherche un produit/service."
-    )
+def _firecrawl_scrape_markdown(url: str, max_chars: int = 1200) -> str:
+    """Short markdown excerpt when map is thin. Best-effort, never raises."""
+    key = _firecrawl_key()
+    if not key:
+        return ""
     try:
-        raw = gemini_client.complete_text(_HINT_SYSTEM, user, max_tokens=350)
+        import httpx
+    except ImportError:
+        return ""
+    endpoint = "https://api.firecrawl.dev/v1/scrape"
+    try:
+        with httpx.Client(timeout=2.0) as client:
+            res = client.post(
+                endpoint,
+                headers={"Authorization": f"Bearer {key}"},
+                json={
+                    "url": url if "://" in url else f"https://{url}",
+                    "formats": ["markdown"],
+                    "onlyMainContent": True,
+                },
+            )
+            if res.status_code >= 400:
+                return ""
+            data = res.json() or {}
+            body = data.get("data") or data
+            md = ""
+            if isinstance(body, dict):
+                md = str(body.get("markdown") or body.get("content") or "")
+            return re.sub(r"\s+", " ", md).strip()[:max_chars]
     except Exception:  # noqa: BLE001
-        return {
-            "notes": f"Site {host}.",
-            "main_flows": ["recherche"],
-            "search_selectors_guess": ["search", "recherche"],
-        }
+        return ""
 
+
+def _flag_interact() -> bool:
+    raw = str(getattr(config, "FIRECRAWL_USE_INTERACT", "0") or "0").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _parse_hint_json(raw: str, host: str) -> dict[str, Any]:
     start = raw.find("{")
     end = raw.rfind("}")
     if start >= 0 and end > start:
@@ -124,9 +143,47 @@ def _summarize_with_gemini(host: str, links: list[str], title: str = "") -> dict
         except json.JSONDecodeError:
             pass
     return {
-        "notes": re.sub(r"\s+", " ", raw)[:400],
+        "notes": re.sub(r"\s+", " ", raw)[:400] if raw else f"Site {host}.",
         "main_flows": ["recherche"],
         "search_selectors_guess": ["search"],
+    }
+
+
+def _summarize_hints(
+    host: str,
+    links: list[str],
+    title: str = "",
+    scrape_excerpt: str = "",
+) -> dict[str, Any]:
+    link_blob = "\n".join(f"- {u}" for u in links[:12]) or "(aucune URL mappée)"
+    scrape_bit = (
+        f"\nExtrait page:\n{scrape_excerpt[:800]}\n" if scrape_excerpt else ""
+    )
+    user = (
+        f"Hostname: {host}\nTitre page: {title or '?'}\n"
+        f"URLs connues:\n{link_blob}\n"
+        f"{scrape_bit}"
+        "Indique comment un utilisateur cherche un produit/service."
+    )
+    try:
+        import openrouter_client
+
+        if openrouter_client.openrouter_configured_for("agent8"):
+            raw = openrouter_client.complete_text(
+                _HINT_SYSTEM,
+                user,
+                max_tokens=350,
+                agent="agent8",
+                model=openrouter_client.openrouter_model_flash(),
+            )
+            return _parse_hint_json(raw, host)
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "notes": f"Site {host} — peu d'éléments interactifs visibles.",
+        "main_flows": ["recherche"],
+        "search_selectors_guess": ["input[type=search]", "search"],
     }
 
 
@@ -154,7 +211,14 @@ def get_crawl_hints(
 
     base = page_url if "://" in page_url else f"https://{page_url}"
     links = _firecrawl_map(base)
-    hints = _summarize_with_gemini(host, links, title=title)
+    scrape_excerpt = ""
+    if len(links) < 3:
+        scrape_excerpt = _firecrawl_scrape_markdown(base)
+    # Interact gated — reserved for future sparse-DOM enrichment; off by default.
+    if _flag_interact() and element_count == 0 and not scrape_excerpt:
+        scrape_excerpt = _firecrawl_scrape_markdown(base)
+
+    hints = _summarize_hints(host, links, title=title, scrape_excerpt=scrape_excerpt)
     hints["host"] = host
     _HOST_CACHE[host] = hints
     return hints

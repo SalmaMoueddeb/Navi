@@ -17,6 +17,10 @@ supabase>=2.0.0
 playwright>=1.40.0
 beautifulsoup4>=4.12.2
 
+# --- Scanner (PDF raster, pure wheels — no Poppler) ---
+pypdfium2>=4.30.0
+Pillow>=10.0.0
+
 # --- Testing ---
 pytest>=8.0.0
 httpx>=0.25.0

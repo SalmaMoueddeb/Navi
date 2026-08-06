@@ -571,7 +571,7 @@ const NAVI_AGENT_BODY = `
     try {
       t = t.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     } catch (e) {}
-    return t.replace(/\s+/g, ' ').trim();
+    return t.replace(/\\s+/g, ' ').trim();
   }
 
   var CONSENT_NEVER = /parametr|personnalis|gerer|manage|refus|reject|decline|en savoir plus|learn more|more info|politique|policy|privacy|options|preferences|settings|choix/;
@@ -872,6 +872,25 @@ const NAVI_AGENT_BODY = `
             if (onTop && onTop !== el && !el.contains(onTop) && !onTop.contains(el)) {
               result.error = 'covered';
               result.coveredBy = (onTop.tagName || '').toLowerCase();
+              try {
+                var coverRef = onTop.getAttribute && onTop.getAttribute(REF_ATTR);
+                if (coverRef) result.coveredByRef = String(coverRef);
+                var coverId = onTop.id ? String(onTop.id).slice(0, 40) : '';
+                var coverCls = '';
+                if (onTop.className && typeof onTop.className === 'string') {
+                  coverCls = onTop.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).join('.');
+                }
+                result.coveredBySelector = (
+                  result.coveredBy +
+                  (coverId ? '#' + coverId : '') +
+                  (coverCls ? '.' + coverCls : '')
+                ).slice(0, 80);
+                var coverText = (onTop.innerText || onTop.textContent || '')
+                  .replace(/\\s+/g, ' ')
+                  .trim()
+                  .slice(0, 60);
+                if (coverText) result.coveredByText = coverText;
+              } catch (coverErr) {}
               break;
             }
 
@@ -1081,7 +1100,7 @@ const NAVI_AGENT_BODY = `
         // this string is concatenated into a style attribute inside a page we do
         // not control, so anything outside hex/rgb/named-colour characters could
         // close the declaration and add its own.
-        var outline = /^[#a-zA-Z0-9(),.\s%]{1,32}$/.test(String(color || ''))
+        var outline = /^[#a-zA-Z0-9(),.\\s%]{1,32}$/.test(String(color || ''))
           ? String(color)
           : 'rebeccapurple';
         var r = el.getBoundingClientRect();

@@ -296,6 +296,12 @@ class PlanRequest(BaseModel):
     crawl_hints: Optional[dict[str, Any]] = None
     # True when this plan is the first on a freshly opened target_site.
     force_crawl_hints: bool = False
+    # Recovery: skip Groq/Ollama/NVIDIA so a blind text plan is not retried —
+    # Gemini (if up) or Mistral with screenshot answers instead.
+    force_screenshot: bool = False
+    # Refs that already failed with `covered` on this URL — planner must not
+    # re-propose them.
+    avoid_refs: list[str] = Field(default_factory=list, max_length=40)
 
     @field_validator("user_input", mode="before")
     @classmethod
@@ -303,6 +309,20 @@ class PlanRequest(BaseModel):
         if value is None or value == "":
             return None
         return _clip(value, 500, "") or None
+
+    @field_validator("avoid_refs", mode="before")
+    @classmethod
+    def _avoid_refs(cls, value: Any) -> list[str]:
+        if not value:
+            return []
+        if not isinstance(value, list):
+            return []
+        out: list[str] = []
+        for item in value[:40]:
+            text = str(item or "").strip()[:80]
+            if text:
+                out.append(text)
+        return out
 
     @field_validator("screenshot", mode="before")
     @classmethod
@@ -377,6 +397,8 @@ async def plan_step(
             screenshot=payload.screenshot,
             conversation=payload.conversation,
             crawl_hints=crawl_hints,
+            force_screenshot=bool(payload.force_screenshot),
+            avoid_refs=list(payload.avoid_refs or []),
         )
     except browser_planner.PlanRefused as refused:
         # 200, not 4xx. The client asked a reasonable question and got a real

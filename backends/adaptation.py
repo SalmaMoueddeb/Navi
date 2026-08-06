@@ -270,11 +270,16 @@ def build_suggestions(proposed: dict, active: Optional[dict] = None) -> list[dic
     return suggestions
 
 
-def maybe_propose_adaptation(
-    user_id: str,
-    page_extract: Optional[dict] = None,
-) -> Optional[dict]:
-    """Called after capabilities change. Returns the proposal raised, if any."""
+def maybe_propose_adaptation(user_id: str) -> Optional[dict]:
+    """
+    Called after capabilities change. Returns the proposal raised, if any.
+
+    CHROME ONLY — font scale, touch targets, contrast, motion. Rewriting the
+    PAGE is `page_adapter.adapt_page()`, reached explicitly through
+    `POST /web/adapt` when the user presses Adapter. This function used to do
+    both, and the page half had weaker guards than the endpoint; see the note
+    where it was removed below.
+    """
     profile = database.fetch_profile(user_id) or {}
     preferences = profile.get("preferences") or {}
     mode = preferences.get("adaptationMode", "ask")
@@ -304,14 +309,20 @@ def maybe_propose_adaptation(
         if not _materially_different(pending, proposed):
             return pending
 
-    # Optional Groq page layer — needs a page_extract from the client tab.
-    page_adaptation: dict = {}
-    try:
-        from adaptation_agent import enrich_page_adaptation
-
-        page_adaptation = enrich_page_adaptation(user_id, proposed, page_extract) or {}
-    except Exception as exc:  # noqa: BLE001
-        print(f"[adaptation] page enrich skipped: {type(exc).__name__}: {exc}")
+    # THE SECOND ADAPTATION PIPELINE USED TO LIVE HERE, and it was the weaker of
+    # the two. `adaptation_agent.enrich_page_adaptation` had no clutter map, so
+    # nothing checked that a hide selector corresponded to anything on the page;
+    # its forbidden list held 11 tags against `page_adapter`'s 36 (no `div`,
+    # `span`, `section`, `img`, `table`, `*`, `:root`); and its CSS filter caught
+    # `expression(` but neither `@import` nor `javascript:`.
+    #
+    # It was only ever reachable from the Chrome extension — `page_extract` is
+    # sent by `apps/extension/contents/auto-detect.ts` and by nothing in
+    # `apps/mobile`, so on mobile the function returned `{}` on its first line.
+    # Two pipelines with two different safety guarantees, one of them unused by
+    # the product this repo is now about.
+    #
+    # `POST /web/adapt` → `page_adapter.adapt_page()` is the single path.
 
     proposal = {
         **proposed,
@@ -320,13 +331,9 @@ def maybe_propose_adaptation(
         "suggestions": build_suggestions(proposed, active),
         "status": "pending",
     }
-    if page_adaptation:
-        proposal["page_adaptation"] = page_adaptation
 
     if mode == "auto":
         executed = {k: v for k, v in proposed.items()}
-        if page_adaptation:
-            executed["page_adaptation"] = page_adaptation
         database.save_accepted_adaptation(user_id, executed)
         return None
 

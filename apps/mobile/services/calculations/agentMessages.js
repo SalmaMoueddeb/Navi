@@ -175,19 +175,32 @@ function progressAttemptMessage(attempt, attemptMax, hint) {
 
 /**
  * Manual handoff / stall ask — reason + optional field + recovery.
- * @param {{ reason?: string, fieldLabel?: string|null }} [opts]
+ * @param {{ reason?: string, fieldLabel?: string|null, lastActionType?: string|null }} [opts]
  */
-function stallAskMessage({ reason = 'repeat', fieldLabel = null } = {}) {
+function stallAskMessage({
+  reason = 'repeat',
+  fieldLabel = null,
+  lastActionType = null,
+} = {}) {
   let head =
     'Navi a besoin de vous : la même action ne fait pas avancer la page.';
-  if (reason === 'stuck') {
+  if (reason === 'covered') {
+    head =
+      'Navi a besoin de vous : un élément masque le bouton ou le lien. Fermez la pub ou le bandeau cookies, puis dites Continuer.';
+  } else if (reason === 'stuck') {
     head = 'Navi a besoin de vous : la recherche ne progresse plus.';
   } else if (reason === 'empty_page') {
     head = 'Navi a besoin de vous : aucun bouton n’est visible sur cette page.';
   }
-  const field = fieldLabel
-    ? ` Remplissez « ${String(fieldLabel).slice(0, 40)} » sur la page.`
-    : '';
+  // Only name a field when the stall was about filling one — never after a
+  // covered click (that used to invent « Remplissez Chercher »).
+  const mayNameField =
+    reason !== 'covered' &&
+    (lastActionType === 'type' || lastActionType === 'select' || lastActionType === 'openAndPick');
+  const field =
+    mayNameField && fieldLabel
+      ? ` Remplissez « ${String(fieldLabel).slice(0, 40)} » sur la page.`
+      : '';
   const recovery =
     ' Dites Continuer ou Réessaie autrement quand vous êtes prêt.';
   return `${head}${field}${recovery}`;

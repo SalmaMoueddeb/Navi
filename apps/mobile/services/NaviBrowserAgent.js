@@ -335,12 +335,22 @@ export class NaviBrowserAgent {
     this._actionAttempts = new Map();
     // Set by a recovery; read once by the next plan's screenshot decision.
     this._forceVisionNextPlan = false;
+    // Last planner tier (gemini/groq/ollama/nvidia/mistral) — used to force a
+    // vision retry after a blind text-only plan fails to move the page.
+    this._lastPlanProvider = null;
+    this._forceScreenshotPlan = false;
+    this._forceVisionRetryCount = 0;
     this._scrollRecoveryCount = 0;
     // Empty stamp retries (CMP / SPA) — reset on URL change or non-empty snapshot.
     this._emptyRetryUrl = null;
     this._emptyRetries = 0;
     this._emptyVisionPlanned = false;
     this._emptyAskedUser = false;
+    // Refs that failed with `covered` this URL — never re-execute until navigate.
+    this._coveredRefs = new Set();
+    this._coveredRefsUrl = null;
+    this._coveredNavigateTried = false;
+    this._clutterOnlyTriedUrl = null;
     this._currentAction = null;
     this._currentActionType = null;
     // True while `_runLoop` is executing, whether or not it is parked on a
@@ -1182,6 +1192,13 @@ export class NaviBrowserAgent {
       // the loop the planner could not see itself in. `false` and `undefined`
       // are different: undefined means the action does not report it.
       changed: typeof result?.changed === 'boolean' ? result.changed : null,
+      // Covered clicks: tell the planner WHAT is on top so it does not re-pick
+      // the same ref (history used to say only `covered`).
+      coveredBy: result?.coveredBy || null,
+      coveredBySelector: result?.coveredBySelector || null,
+      coveredByText: result?.coveredByText
+        ? String(result.coveredByText).slice(0, 60)
+        : null,
     });
 
     // Search / shopping progress flags (history never stores typed characters).
@@ -1444,10 +1461,18 @@ export class NaviBrowserAgent {
     this._actionAttempts = new Map();
     // Set by a recovery; read once by the next plan's screenshot decision.
     this._forceVisionNextPlan = false;
+    this._lastPlanProvider = null;
+    this._forceScreenshotPlan = false;
+    this._forceVisionRetryCount = 0;
     this._emptyRetryUrl = null;
     this._emptyRetries = 0;
     this._emptyVisionPlanned = false;
     this._emptyAskedUser = false;
+    // Refs that failed with `covered` this URL — never re-execute until navigate.
+    this._coveredRefs = new Set();
+    this._coveredRefsUrl = null;
+    this._coveredNavigateTried = false;
+    this._clutterOnlyTriedUrl = null;
     this._releaseBusy = claimBusy('browser-agent');
 
     // « va sur X » with no parameters: open the site and stop. Continuing into
@@ -1597,6 +1622,30 @@ export class NaviBrowserAgent {
           this._setStatus('running', 'Navi attend que la page s’ouvre…');
           await sleep(SETTLE_MS);
           continue;
+        }
+
+        // Covered-ref blacklist is per URL: a new page gets a clean slate.
+        if (pageUrl !== this._coveredRefsUrl) {
+          this._coveredRefs = new Set();
+          this._coveredRefsUrl = pageUrl;
+          this._coveredNavigateTried = false;
+        }
+
+        // Groupe 4: hide known CMP chrome once per URL without full Adapter
+        // (reading floor). Full Adapter stays disabled while agentBusy.
+        if (pageUrl !== this._clutterOnlyTriedUrl) {
+          this._clutterOnlyTriedUrl = pageUrl;
+          try {
+            const {
+              buildClutterOnlyScript,
+            } = require('@/components/webview/naviAdaptationScripts');
+            this.inject?.(buildClutterOnlyScript());
+            this._debug('clutter_only_inject', { url: pageUrl.slice(0, 120) });
+          } catch (err) {
+            this._debug('clutter_only_skip', {
+              error: String(err?.message || err).slice(0, 80),
+            });
+          }
         }
 
         // A WALL, BEFORE ANY PLANNING. Checked here rather than after a plan
@@ -1842,6 +1891,22 @@ export class NaviBrowserAgent {
           await this._settleAnalysis();
           if (this._stopped) break;
 
+          // Blind text-only plan failed to progress: one vision retry.
+          const textOnlyProviders = new Set(['groq', 'ollama', 'nvidia']);
+          if (
+            repeatStreak > 0 &&
+            textOnlyProviders.has(this._lastPlanProvider) &&
+            this._forceVisionRetryCount < 1
+          ) {
+            this._forceVisionNextPlan = true;
+            this._forceScreenshotPlan = true;
+            this._forceVisionRetryCount += 1;
+            telemetryTrack('force_vision_retry', {
+              previousProvider: this._lastPlanProvider,
+              reason: 'repeat_after_text_plan',
+            });
+          }
+
           try {
             plan = await naviRequest('/api/v1/browser/plan', {
               method: 'POST',
@@ -1880,12 +1945,30 @@ export class NaviBrowserAgent {
                 screenshot: await this._screenshotIfAmbiguous(snapshot, repeatStreak),
                 conversation: this._conversationTurns || [],
                 force_crawl_hints: !!this._forceCrawlHints,
+                force_screenshot: !!this._forceScreenshotPlan,
+                avoid_refs: [...(this._coveredRefs || [])].slice(0, 40),
               },
               maxRetries: 1,
               timeoutMs: naviConfig.planTimeoutMs || 45000,
             });
+            const forceShot = this._forceScreenshotPlan;
+            this._forceScreenshotPlan = false;
             this._pendingUserInput = null;
             this._forceCrawlHints = false;
+            const actionProvider = plan?.action?.provider || null;
+            if (actionProvider) this._lastPlanProvider = actionProvider;
+            if (this._metrics && actionProvider) {
+              this._metrics.lastPlanProvider = actionProvider;
+              if (forceShot) {
+                this._metrics.forceVisionRetries =
+                  (this._metrics.forceVisionRetries || 0) + 1;
+              }
+            }
+            telemetryTrack('plan_provider', {
+              provider: actionProvider,
+              force_screenshot: !!forceShot,
+              force_vision_retry: !!forceShot,
+            });
           } catch (error) {
             const isTimeout =
               error?.message?.includes('Timeout') || error?.message === 'Timeout';
@@ -2046,8 +2129,17 @@ export class NaviBrowserAgent {
           const fieldLabel =
             (binding.bound || []).find((b) => b.key === 'query' || b.key === 'produit')
               ?.label || null;
+          const lastHist = this._history[this._history.length - 1];
+          const stallReason =
+            lastHist?.error === 'covered' || lastHist?.blocked === 'covered_ref'
+              ? 'covered'
+              : 'repeat';
           const answer = await this._askUser(
-            stallAskMessage({ reason: 'repeat', fieldLabel })
+            stallAskMessage({
+              reason: stallReason,
+              fieldLabel,
+              lastActionType: lastHist?.type || action?.type || null,
+            })
           );
           if (answer == null) break;
           if (this._metrics) {
@@ -2323,6 +2415,27 @@ export class NaviBrowserAgent {
 
         this._consecutiveWaits = 0;
 
+        // Never re-execute a ref that already failed with `covered` on this URL.
+        // The planner may still propose it; skip without clicking and re-plan.
+        if (
+          action.ref &&
+          this._coveredRefs?.has(String(action.ref)) &&
+          (action.type === 'click' ||
+            action.type === 'type' ||
+            action.type === 'submit' ||
+            action.type === 'select' ||
+            action.type === 'openAndPick' ||
+            action.type === 'scrollTo')
+        ) {
+          this._debug('avoid_covered_ref', { ref: action.ref, type: action.type });
+          this._recordStep(action, { ok: false, error: 'stale_ref' }, {
+            blocked: 'covered_ref',
+          });
+          this._chargeStep('recovery');
+          this._forceVisionNextPlan = true;
+          continue;
+        }
+
         this._currentActionType = action.type || null;
         this._currentAction = narrateAction(action, snapshot.elements || []);
         this._setStatus('running', this._currentAction);
@@ -2356,6 +2469,10 @@ export class NaviBrowserAgent {
         }
 
         const result = await this._performAction(action);
+        if (result?.error === 'covered' && action.ref) {
+          this._coveredRefs = this._coveredRefs || new Set();
+          this._coveredRefs.add(String(action.ref));
+        }
         this._recordStep(action, result);
         // NOT CHARGED HERE. Which counter this belongs to depends on whether
         // the page moved, and that is not known until `evaluateActionResult`
@@ -2439,10 +2556,16 @@ export class NaviBrowserAgent {
         }
 
         if (postEval.recovery?.needsStrategy) {
+          const targetEl = (snapshot.elements || []).find(
+            (el) => String(el?.ref) === String(action?.ref)
+          );
           const recovery = suggestRecovery(action, result, afterSnapshot || snapshot, {
             history: this._history,
             attemptCount,
             guardReason: guard.reason || null,
+            targetHref: targetEl?.href || null,
+            pageUrl: snapshot.url || pageUrl,
+            coveredNavigateTried: !!this._coveredNavigateTried,
           });
 
           this._debug('recovery', {
@@ -2460,7 +2583,49 @@ export class NaviBrowserAgent {
             // widget that ignores synthetic events. A picture can show that; a
             // longer element list cannot.
             this._forceVisionNextPlan = true;
+            // If the last plan came from a text-only tier, also skip those
+            // tiers on the retry so we do not get another blind plan.
+            const textOnly = ['groq', 'ollama', 'nvidia'].includes(
+              this._lastPlanProvider
+            );
+            if (textOnly && this._forceVisionRetryCount < 1) {
+              this._forceScreenshotPlan = true;
+              this._forceVisionRetryCount += 1;
+              telemetryTrack('force_vision_retry', {
+                previousProvider: this._lastPlanProvider,
+                reason: 'use_vision_after_text_plan',
+              });
+            }
             unchangedStreak = 0;
+            continue;
+          }
+
+          if (recovery?.strategy === 'dismiss_overlay') {
+            this._debug('recovery_dismiss_overlay', {
+              coveredBy: result?.coveredBySelector || result?.coveredBy || null,
+            });
+            const consentResult = await this._performAction({ type: 'acceptConsent' });
+            this._recordStep({ type: 'acceptConsent', source: 'covered_recovery' }, consentResult);
+            this._chargeStep('recovery');
+            unchangedStreak = 0;
+            continue;
+          }
+
+          if (recovery?.strategy === 'navigate_href' && recovery.url) {
+            this._coveredNavigateTried = true;
+            this._debug('recovery_navigate_href', {
+              url: String(recovery.url).slice(0, 120),
+            });
+            this.navigate?.(recovery.url);
+            this._recordStep(
+              { type: 'navigate', url: recovery.url, source: 'covered_recovery' },
+              { ok: true, changed: true }
+            );
+            this._chargeStep('recovery');
+            unchangedStreak = 0;
+            this._analysis = null;
+            this._analysisUrl = null;
+            await sleep(SETTLE_MS * 2);
             continue;
           }
 
@@ -2469,9 +2634,18 @@ export class NaviBrowserAgent {
             continue;
           }
 
-          if (recovery?.strategy === 'ask_user_wrong_field' ||
-              recovery?.strategy === 'ask_user_repeat') {
-            const answer = await this._askUser(recovery.question);
+          if (
+            recovery?.strategy === 'ask_user_wrong_field' ||
+            recovery?.strategy === 'ask_user_repeat' ||
+            recovery?.strategy === 'ask_user_covered'
+          ) {
+            const answer = await this._askUser(
+              recovery.question ||
+                stallAskMessage({
+                  reason: recovery.strategy === 'ask_user_covered' ? 'covered' : 'repeat',
+                  lastActionType: action?.type || null,
+                })
+            );
             if (answer == null) break;
             this._actionAttempts.clear();
             unchangedStreak = 0;

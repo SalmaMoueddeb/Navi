@@ -40,9 +40,10 @@ class CapabilitySync(BaseModel):
     # Present on sessions queued before sign-in. Ignored for identity — that
     # always comes from the token — but kept so logs can show a claim happened.
     userId: Optional[str] = None
-    # Optional host-page excerpt from the extension so Agent 4 can enrich
-    # page_adaptation (cssOverrides / hide selectors) for the current site.
-    page_extract: Optional[dict[str, Any]] = None
+    # `page_extract` used to live here: an excerpt of the host page, sent only
+    # by the Chrome extension, feeding a SECOND page-adaptation pipeline whose
+    # hide-selector guards were weaker than the endpoint's. Rewriting a page is
+    # `POST /web/adapt` now, and only that. This route is about capabilities.
 
 
 class MiniGameEnvelope(BaseModel):
@@ -76,7 +77,6 @@ def _persist(
     source: str,
     key: Optional[str],
     evidence: Optional[tuple[str, dict]] = None,
-    page_extract: Optional[dict] = None,
 ) -> dict:
     """
     Shared tail: write the capabilities, merge the evidence, then consider
@@ -102,7 +102,7 @@ def _persist(
         evidence_source, evidence_data = evidence
         profiling.update_profile_from_evidence(user.user_id, evidence_source, evidence_data)
 
-    proposal = maybe_propose_adaptation(user.user_id, page_extract=page_extract)
+    proposal = maybe_propose_adaptation(user.user_id)
 
     response = {
         **result,
@@ -125,7 +125,6 @@ async def sync_capabilities(
         payload.source,
         idempotency_key,
         evidence=("user_state", {"capabilities": rows}),
-        page_extract=payload.page_extract,
     )
 
 

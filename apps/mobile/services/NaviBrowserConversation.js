@@ -54,6 +54,7 @@ import {
 } from '@/services/naviChatSession';
 import { prefersVoice } from '@/services/naviVoiceSession';
 import { offerTask } from '@/services/naviTaskHandoff';
+import { isAdaptVoiceCommand, isExplainVoiceCommand } from '@/services/voice/phrases';
 import naviVoice from '@/components/NaviVoice';
 
 // The live browser screen, or null when the Navigator tab is not mounted.
@@ -173,6 +174,58 @@ export async function submitUserTurn(
   }
 
   try {
+    // « adapter » / « rétablir » — same action as the Adapter button, no Agent 5.
+    const adaptCmd = trimmed && !image ? isAdaptVoiceCommand(trimmed) : null;
+    if (adaptCmd && host?.adaptPage) {
+      setInteractionMode(interactionMode);
+      appendMessage({ role: 'user', text: trimmed });
+      const alreadyOn = !!host.isAdaptationOn?.();
+      let reply;
+      if (adaptCmd === 'adapt' && alreadyOn) {
+        reply = 'La page est déjà adaptée.';
+      } else if (adaptCmd === 'restore' && !alreadyOn) {
+        reply = 'La page n’est pas adaptée.';
+      } else {
+        try {
+          await host.adaptPage(adaptCmd === 'adapt' ? 'voice_adapt' : 'voice_restore');
+        } catch {
+          /* host logs failures */
+        }
+        reply =
+          adaptCmd === 'adapt' ? 'J’adapte la page.' : 'Page rétablie.';
+      }
+      appendMessage({ role: 'navi', text: reply });
+      if (shouldSpeak) {
+        await naviVoice.chatResponse(reply);
+      }
+      return { route: 'adapt_voice', command: adaptCmd };
+    }
+
+    // « Explique-moi » — re-speak the adapted summary (BOFiP demo step 4).
+    if (trimmed && !image && isExplainVoiceCommand(trimmed) && host?.explainAdaptedPage) {
+      setInteractionMode(interactionMode);
+      appendMessage({ role: 'user', text: trimmed });
+      let reply =
+        'Adaptez d’abord la page, puis redemandez une explication simple.';
+      try {
+        const outcome = await host.explainAdaptedPage();
+        if (outcome?.ok === false) {
+          reply =
+            outcome.message ||
+            'Adaptez d’abord la page, puis redemandez une explication simple.';
+        } else {
+          reply = outcome?.message || 'Voici une explication plus simple.';
+        }
+      } catch {
+        reply = 'Je n’ai pas pu reformuler cette page pour le moment.';
+      }
+      appendMessage({ role: 'navi', text: reply });
+      if (shouldSpeak) {
+        await naviVoice.chatResponse(reply);
+      }
+      return { route: 'explain_voice' };
+    }
+
     const agent = host?.getAgent?.() || null;
     const currentSite = agent?.state?.task?.targetSite || agent?._task?.targetSite || null;
     const currentUrl = host?.getCurrentUrl?.() || null;

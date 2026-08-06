@@ -458,6 +458,76 @@ export function looksUnfinished(text) {
   return /[,;:]\s*$/.test(String(text || '').trim());
 }
 
+/** Phrases that mean "run Adapter" (apply reading mode). */
+export const ADAPT_VOICE_PHRASES = [
+  'adapter',
+  'adapte',
+  'adapte la page',
+  'adapter la page',
+  'adapte cette page',
+  'adapter cette page',
+  'mode lecture',
+];
+
+/** Phrases that mean "re-speak / simplify the adapted page summary". */
+export const EXPLAIN_VOICE_PHRASES = [
+  'explique',
+  'explique moi',
+  'explique-moi',
+  'explique moi ca',
+  'explique-moi ca',
+  'explique moi simplement',
+  'explique-moi simplement',
+  'explique simplement',
+  'resume',
+  'resume moi',
+  'resume simplement',
+  'resume la page',
+  'resumer',
+  'resumer moi',
+  'resumer simplement',
+  'resumer la page',
+  'fais un resume',
+  'fais moi un resume',
+  'en langage simple',
+  'plus simplement',
+];
+
+/** Phrases that mean "undo Adapter". */
+export const RESTORE_VOICE_PHRASES = [
+  'retablir',
+  'retablir la page',
+  'annule l adaptation',
+  'annuler l adaptation',
+  'page normale',
+  'remettre la page',
+];
+
+/**
+ * Voice shortcuts for the page-adaptation control (Adapter / Rétablir).
+ *
+ * Whole-utterance only — « adapter le panier » must still reach Agent 5.
+ *
+ * @returns {'adapt'|'restore'|null}
+ */
+export function isAdaptVoiceCommand(text) {
+  const normalized = normalize(text);
+  if (!normalized) return null;
+  if (matchesWholeUtterance(normalized, ADAPT_VOICE_PHRASES)) return 'adapt';
+  if (matchesWholeUtterance(normalized, RESTORE_VOICE_PHRASES)) return 'restore';
+  return null;
+}
+
+/**
+ * « Explique-moi » / « résume simplement » — re-speak adapted summary.
+ * @returns {boolean}
+ */
+export function isExplainVoiceCommand(text) {
+  const normalized = normalize(text);
+  if (!normalized) return false;
+  return matchesWholeUtterance(normalized, EXPLAIN_VOICE_PHRASES);
+}
+
 export function randomExitMessage() {
   return EXIT_MESSAGES[Math.floor(Math.random() * EXIT_MESSAGES.length)];
 }

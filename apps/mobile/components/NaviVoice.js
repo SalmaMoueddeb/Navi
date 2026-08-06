@@ -26,6 +26,7 @@ import {
   stripWakePhrase,
 } from '@/services/voice/phrases';
 import { getVoicePreferences } from '@/services/voice/voicePreferences';
+import { emitVoice } from '@/services/voice/voiceEvents';
 import rnVoiceEngine from '@/services/voice/rnVoiceEngine';
 import whisperEngine from '@/services/voice/whisperEngine';
 
@@ -100,6 +101,51 @@ class NaviVoiceService {
     }
   }
 
+  // --- state, announced once, to everybody -----------------------------------
+  //
+  // The `onXxx` slots are still called so nothing that already sets one breaks,
+  // but no COMPONENT writes them any more: two subscribers sharing one slot is
+  // what left the mic stuck on « J'écoute ». They subscribe to the bus instead
+  // (`services/voice/voiceEvents`), where unsubscribing cannot detach anyone
+  // else. See `services/__manual__/voiceEvents.check.js`.
+  //
+  // The listen/speak edges resolve to a state here rather than in each
+  // subscriber, so the chip and the docked mic cannot disagree about what the
+  // end of a turn means.
+
+  _voiceSpeakStart() {
+    this.onSpeakStart?.();
+    emitVoice('speaking');
+  }
+
+  _voiceSpeakEnd() {
+    this.onSpeakEnd?.();
+    if (this.isListening) emitVoice('listening');
+    else if (this.inConversation) emitVoice('thinking');
+    else emitVoice('idle');
+  }
+
+  _voiceListenStart() {
+    this.onListenStart?.();
+    emitVoice('listening');
+  }
+
+  _voiceListenEnd() {
+    this.onListenEnd?.();
+    // Still in a conversation → the pause before the next turn is `thinking`,
+    // never `idle`: idle reads as "it stopped listening to me" and is exactly
+    // when someone repeats themselves. Session over → standby, and « J'écoute »
+    // must not survive it.
+    if (this.isSpeaking) emitVoice('speaking');
+    else if (this.inConversation) emitVoice('thinking');
+    else emitVoice('idle');
+  }
+
+  _voiceIdle() {
+    this.onIdle?.();
+    emitVoice('idle');
+  }
+
   get isAvailable() {
     return !!(
       ExpoSpeechRecognitionModule ||
@@ -133,12 +179,12 @@ class NaviVoiceService {
     await this.stop();
 
     this.isSpeaking = true;
-    this.onSpeakStart?.();
+    this._voiceSpeakStart();
 
     return new Promise((resolve) => {
       const finish = () => {
         this.isSpeaking = false;
-        this.onSpeakEnd?.();
+        this._voiceSpeakEnd();
         resolve();
       };
 
@@ -147,7 +193,7 @@ class NaviVoiceService {
         ...options,
         onStart: () => {
           this.isSpeaking = true;
-          this.onSpeakStart?.();
+          this._voiceSpeakStart();
         },
         onDone: finish,
         onError: finish,
@@ -160,7 +206,7 @@ class NaviVoiceService {
     if (this.isSpeaking) {
       await Speech.stop();
       this.isSpeaking = false;
-      this.onSpeakEnd?.();
+      this._voiceSpeakEnd();
     }
   }
 
@@ -508,7 +554,7 @@ class NaviVoiceService {
       this._engine = null;
       // Must fire HERE: clearing `_mode` before `finish()` used to skip
       // onListenEnd, so the UI stayed on « J'écoute » forever.
-      if (wasListening) this.onListenEnd?.();
+      if (wasListening) this._voiceListenEnd();
       onFinal?.(String(text || '').trim());
     };
     session.settle = settle;
@@ -582,7 +628,7 @@ class NaviVoiceService {
         requiresOnDeviceRecognition: !!onDevice,
       });
       this._mode = 'dictation';
-      this.onListenStart?.();
+      this._voiceListenStart();
       this._engine = 'expo';
       return true;
     } catch (err) {
@@ -612,7 +658,7 @@ class NaviVoiceService {
       const wasListening = this._mode === 'dictation';
       this._mode = null;
       this._engine = null;
-      if (wasListening) this.onListenEnd?.();
+      if (wasListening) this._voiceListenEnd();
       onFinal?.(String(text || '').trim());
       this._scheduleWakeResume();
       void engine;
@@ -627,7 +673,7 @@ class NaviVoiceService {
         } = require('@/services/voice/voxtralTranscribe');
         if (isVoxtralRecordingAvailable()) {
           this._mode = 'dictation';
-      this.onListenStart?.();
+      this._voiceListenStart();
           this._engine = 'voxtral';
           const text = await voxtralDictate({
             purpose: 'utterance',
@@ -666,7 +712,7 @@ class NaviVoiceService {
 
     if (rnVoiceEngine.available && !onDevice) {
       this._mode = 'dictation';
-      this.onListenStart?.();
+      this._voiceListenStart();
       this._engine = 'rn-voice';
       const ok = await rnVoiceEngine.startDictation({
         onPartial,
@@ -706,7 +752,7 @@ class NaviVoiceService {
     } catch {
       session?.settle?.(session.transcript || '');
       this._teardownExpo();
-      this.onListenEnd?.();
+      this._voiceListenEnd();
     }
   }
 
@@ -717,7 +763,7 @@ class NaviVoiceService {
       rnVoiceEngine.cancelDictation();
       this._mode = null;
       this._engine = null;
-      if (wasListening) this.onListenEnd?.();
+      if (wasListening) this._voiceListenEnd();
       this._scheduleWakeResume();
       return;
     }
@@ -725,7 +771,7 @@ class NaviVoiceService {
       this._mode = null;
       this._engine = null;
       // Resolve any awaiting `_listenOneTurn` via onFinal path if still open.
-      if (wasListening) this.onListenEnd?.();
+      if (wasListening) this._voiceListenEnd();
       this._scheduleWakeResume();
       return;
     }
@@ -739,7 +785,7 @@ class NaviVoiceService {
     this._teardownExpo();
     // `_teardownExpo` clears mode without going through `finish()` — emit the
     // listen edge so UI leaves "J'écoute" instead of staying stuck.
-    if (wasListening) this.onListenEnd?.();
+    if (wasListening) this._voiceListenEnd();
     this._scheduleWakeResume();
   }
 
@@ -919,7 +965,7 @@ class NaviVoiceService {
   async exitConversation({ resumeWake = true } = {}) {
     const conv = this._conversation;
     if (!conv) {
-      this.onIdle?.();
+      this._voiceIdle();
       return;
     }
     const onIdleExit = conv.onIdleExit;
@@ -930,7 +976,7 @@ class NaviVoiceService {
     this._suppressWakeResume = false;
     this.cancelDictation();
     // Standby — not "thinking". Listeners (tab bar / chip) must leave J'écoute.
-    this.onIdle?.();
+    this._voiceIdle();
     onIdleExit?.();
     if (resumeWake && this._wakeWanted) {
       this._scheduleWakeResume();

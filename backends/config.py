@@ -37,17 +37,40 @@ AGENT5_MODEL = os.getenv("AGENT5_MODEL") or os.getenv(
 )
 CHAT_MODEL = os.getenv("CHAT_MODEL", "mistral-large-latest")
 
-# --- Groq Cloud (chat + Agents 5/6 quality path) --------------------------
+# --- Groq Cloud (legacy; removed from all agent/chat cascades) ------------
 #
-# OpenAI-compatible API. When GROQ_API_KEY is set, chat streams via Groq
-# (Llama 3.3 70B) and Agents 5/6 use Groq between Gemini and Mistral.
-# Agent 8 stays on Gemini/Mistral (vision + planner).
+# Keys may still be present in .env but are unused by DEFAULT_ORDER /
+# ADAPTATION_ORDER / Agent5 / Agent6 / chat. Kept so old tooling does not break.
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_API_KEY_V2 = os.getenv("GROQ_API_KEY_V2")
+GROQ_API_KEY_V3 = os.getenv("GROQ_API_KEY_V3")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+
+# Groq limits TOKENS PER MINUTE per organisation, and the log is a wall of it:
+#
+#   Rate limit reached for model `qwen/qwen3.6-27b` ... (TPM):
+#   Limit 8000, Used 5657, Requested 5785
+#
+# One 9k-character planner prompt is most of a minute's budget on its own, so
+# three agents sharing one key and one model cannot all be served. Splitting BOTH
+# — a key per agent, a model per agent — is what buys headroom: different keys
+# are different organisations, and different models have separate TPM pools even
+# within one.
+_AGENT_GROQ_KEY_ENV = {
+    "agent5": "AGENT5_GROQ_KEY",
+    "agent6": "AGENT6_GROQ_KEY",
+    "agent8": "AGENT8_GROQ_KEY",
+}
+
+_AGENT_GROQ_MODEL_ENV = {
+    "agent5": "AGENT5_MODEL_GROQ",
+    "agent6": "AGENT6_MODEL_GROQ",
+    "agent8": "AGENT8_MODEL_GROQ",
+}
 # empty/auto = Groq when key present; "mistral" forces Mistral chat stream.
 CHAT_PROVIDER = os.getenv("CHAT_PROVIDER", "").strip().lower()
-AGENT5_USE_GROQ = os.getenv("AGENT5_USE_GROQ", "1")
-AGENT6_USE_GROQ = os.getenv("AGENT6_USE_GROQ", "1")
+AGENT5_USE_GROQ = os.getenv("AGENT5_USE_GROQ", "0")
+AGENT6_USE_GROQ = os.getenv("AGENT6_USE_GROQ", "0")
 try:
     GROQ_MAX_CONCURRENCY = max(1, int(os.getenv("GROQ_MAX_CONCURRENCY", "1") or "1"))
 except (TypeError, ValueError):
@@ -60,6 +83,12 @@ try:
     GROQ_QUEUE_TIMEOUT_S = max(1, int(os.getenv("GROQ_QUEUE_TIMEOUT_S", "60") or "60"))
 except (TypeError, ValueError):
     GROQ_QUEUE_TIMEOUT_S = 60
+try:
+    GROQ_COOLDOWN_AFTER_429_S = float(
+        os.getenv("GROQ_COOLDOWN_AFTER_429_S", "45") or "45"
+    )
+except (TypeError, ValueError):
+    GROQ_COOLDOWN_AFTER_429_S = 45.0
 
 # AGENT 8 HAD NO MODEL OF ITS OWN.
 #
@@ -75,6 +104,19 @@ except (TypeError, ValueError):
 # Set AGENT8_MODEL back to a large model if plan quality drops — that is the
 # one-line revert, and it is worth measuring rather than assuming.
 AGENT8_MODEL = os.getenv("AGENT8_MODEL", "mistral-small-latest")
+
+# Page adapter (Agent 6 slot in llm_chain). Large model — adaptation runs once
+# per press and needs better clutter-map reading than the planner's small model.
+AGENT6_MODEL = os.getenv("AGENT6_MODEL") or os.getenv(
+    "MISTRAL_MODEL", "mistral-large-latest"
+)
+# Keep a module-level alias for older imports / Agent6 local config alignment.
+MISTRAL_MODEL = os.getenv("MISTRAL_MODEL", "mistral-large-latest")
+
+# Document / photo reader (scan). Defaults to a vision-capable Mistral model;
+# `mistral-small-latest` also accepts images (see vision_planner), so SCAN_MODEL
+# can point there if Pixtral is unavailable on the workspace.
+SCAN_MODEL = os.getenv("SCAN_MODEL", "pixtral-12b-2409")
 
 # --- Agent 8's eyes -------------------------------------------------------
 #
@@ -126,6 +168,92 @@ except (TypeError, ValueError):
     GEMINI_QUEUE_TIMEOUT_S = 60
 FIRECRAWL_API_KEY = os.getenv("FIRECRAWL_API_KEY")
 
+# --- Vision fallbacks for the scanner --------------------------------------
+#
+# The scanner reads a photo or a rasterised PDF page. It ran on Pixtral, then on
+# AGENT8_MODEL — both on the SAME Mistral workspace, so one rate limit took the
+# whole feature down. These are different providers, which is the only kind of
+# fallback that actually raises the ceiling.
+#
+# SEPARATE MODEL VARIABLES ON PURPOSE. `model_nvidia` and `OLLAMA_MODEL` are
+# shared with the text chain and may be text-only. A text model handed an image
+# does not fail loudly — it answers about nothing, which for a document reader
+# means confident invented text. So each vision tier reads its own SCAN_MODEL_*
+# and is skipped when that is unset: no configuration means no tier, never a
+# guess.
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
+NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
+SCAN_MODEL_NVIDIA = os.getenv("SCAN_MODEL_NVIDIA")
+# Text-chain model (planner / page_adapter). Legacy .env name `model_nvidia`.
+NVIDIA_MODEL = (
+    os.getenv("NVIDIA_MODEL")
+    or os.getenv("model_nvidia")
+    or "google/gemma-4-31b-it"
+)
+
+OLLAMA_API_KEY = os.getenv("OLLAMA_API_KEY")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "https://ollama.com/v1")
+SCAN_MODEL_OLLAMA = os.getenv("SCAN_MODEL_OLLAMA")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL") or "gemma4:31b-cloud"
+
+# OpenRouter — Gemini 2.5 Flash + Kimi 2.6 for all agent cascades.
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+OPENROUTER_BASE_URL = os.getenv(
+    "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
+)
+OPENROUTER_MODEL_FLASH = (
+    os.getenv("OPENROUTER_MODEL_FLASH") or "google/gemini-2.5-flash"
+)
+OPENROUTER_MODEL_KIMI = (
+    os.getenv("OPENROUTER_MODEL_KIMI")
+    or os.getenv("OPENROUTER_MODEL")
+    or "moonshotai/kimi-k2.6"
+)
+# Legacy alias kept for older .env / imports.
+OPENROUTER_MODEL = OPENROUTER_MODEL_KIMI
+OPENROUTER_HTTP_REFERER = os.getenv("OPENROUTER_HTTP_REFERER", "")
+OPENROUTER_APP_TITLE = os.getenv("OPENROUTER_APP_TITLE", "Navi")
+AGENT5_USE_OPENROUTER = os.getenv("AGENT5_USE_OPENROUTER", "1")
+AGENT6_USE_OPENROUTER = os.getenv("AGENT6_USE_OPENROUTER", "1")
+AGENT8_USE_OPENROUTER = os.getenv("AGENT8_USE_OPENROUTER", "1")
+# Page adapter: keep cssOverrides empty unless explicitly enabling whitelist.
+ADAPT_ALLOW_CSS_WHITELIST = os.getenv("ADAPT_ALLOW_CSS_WHITELIST", "0")
+# Firecrawl interact for crawl_hints only — off by default (credits).
+FIRECRAWL_USE_INTERACT = os.getenv("FIRECRAWL_USE_INTERACT", "0")
+
+
+def get_openrouter_key(client: str | None = None) -> str | None:
+    """OpenRouter API key. Never log the return value."""
+    from navi_client import get_navi_client
+
+    who = (client or get_navi_client() or "mobile").lower()
+    mobile = os.getenv("OPENROUTER_API_KEY") or OPENROUTER_API_KEY
+    if who == "extension":
+        return os.getenv("EXT_OPENROUTER_API_KEY") or mobile
+    return mobile
+
+
+def get_nvidia_key(client: str | None = None) -> str | None:
+    """NVIDIA NIM key. Never log the return value."""
+    from navi_client import get_navi_client
+
+    who = (client or get_navi_client() or "mobile").lower()
+    mobile = os.getenv("NVIDIA_API_KEY") or NVIDIA_API_KEY
+    if who == "extension":
+        return os.getenv("EXT_NVIDIA_API_KEY") or mobile
+    return mobile
+
+
+def get_ollama_key(client: str | None = None) -> str | None:
+    """Ollama Cloud key. Never log the return value."""
+    from navi_client import get_navi_client
+
+    who = (client or get_navi_client() or "mobile").lower()
+    mobile = os.getenv("OLLAMA_API_KEY") or OLLAMA_API_KEY
+    if who == "extension":
+        return os.getenv("EXT_OLLAMA_API_KEY") or mobile
+    return mobile
+
 # --- Per-agent API keys ---------------------------------------------------
 #
 # All six agents read one `MISTRAL_API_KEY`. Splitting it buys per-agent
@@ -165,6 +293,111 @@ def get_gemini_api_key(client: str | None = None) -> str | None:
     return mobile
 
 
+# Rotation keys. Unlike the Mistral split (see the note above `get_agent_key`),
+# THIS ONE DOES RAISE THE CEILING: Google's free tier is per project, so three
+# keys from three projects are three quotas, not one shared budget.
+#
+# It only pays off with a PER-KEY cooldown in `gemini_client` — a global one
+# would park every key the moment the first returns 429, which is what the logs
+# showed before this existed.
+GEMINI_API_KEY_V2 = os.getenv("GEMINI_API_KEY_V2")
+GEMINI_API_KEY_V3 = os.getenv("GEMINI_API_KEY_V3")
+
+
+# ONE KEY PER AGENT, and this is the change that actually raises the ceiling.
+#
+# Rotation alone does not: the three agents run back to back on every user turn,
+# so they all reach for the same first key, exhaust it together, then all move
+# to the second. The log shows exactly that — three keys entering cooldown
+# within one request:
+#
+#   [gemini_client] cooling down 14.9s after rate limit (v3)
+#   [gemini_client] key v3 unusable, trying v2
+#   [gemini_client] cooling down 11.7s after rate limit (v2)
+#   [gemini_client] key v2 unusable, trying primary
+#
+# Google's free tier is per PROJECT, so three keys from three projects are three
+# independent quotas. Giving each agent its own means they stop competing, and
+# rotation goes back to being what it should be — a fallback, not the norm.
+#
+# Assignment stays in the .env (AGENT5_GEMINI_KEY=v3) so it can be changed
+# without a deploy, and it is a LABEL, not a key: no secret is duplicated.
+_AGENT_GEMINI_KEY_ENV = {
+    "agent5": "AGENT5_GEMINI_KEY",
+    "agent6": "AGENT6_GEMINI_KEY",
+    "agent8": "AGENT8_GEMINI_KEY",
+}
+
+
+def gemini_keys(
+    client: str | None = None, agent: str | None = None
+) -> list[tuple[str, str]]:
+    """
+    Every usable Gemini key, best first, as `[(label, key), …]`.
+
+    The label — "v3", "v2", "primary" — is what goes in logs. THE KEY NEVER
+    DOES; the label exists precisely so there is something safe to print.
+
+    With `agent`, that agent's assigned key leads and the rest follow as
+    fallback. Assigned-but-cooling still falls through: a busy key must not take
+    an agent offline when two others are idle.
+
+    Duplicates collapse: the same value under two names is one quota, and
+    trying it twice would just burn the retry budget on a key we know is spent.
+    """
+    from navi_client import get_navi_client
+
+    who = (client or get_navi_client() or "mobile").lower()
+
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(label: str, raw: str | None) -> None:
+        value = (raw or "").strip()
+        if value and value not in seen:
+            seen.add(value)
+            out.append((label, value))
+
+    # The extension keeps its own key first so it does not spend mobile quota,
+    # but it still falls through to the rotation rather than failing outright.
+    if who == "extension":
+        add("ext", os.getenv("EXT_GEMINI_API_KEY"))
+
+    add("v3", os.getenv("GEMINI_API_KEY_V3") or GEMINI_API_KEY_V3)
+    add("v2", os.getenv("GEMINI_API_KEY_V2") or GEMINI_API_KEY_V2)
+    add("primary", os.getenv("GEMINI_API_KEY") or GEMINI_API_KEY)
+
+    return _preferred_first(out, _assigned_label(_AGENT_GEMINI_KEY_ENV, agent))
+
+
+def _assigned_label(env_map: dict[str, str], agent: str | None) -> str | None:
+    """The key label this agent was given in the .env, if any."""
+    if not agent:
+        return None
+    var = env_map.get(str(agent).lower())
+    if not var:
+        return None
+    return (os.getenv(var) or "").strip().lower() or None
+
+
+def _preferred_first(
+    keys: list[tuple[str, str]], label: str | None
+) -> list[tuple[str, str]]:
+    """
+    Move `label` to the front, keeping the rest in order as fallback.
+
+    An unknown or unset label is not an error — it means "no preference", and
+    the default order applies. Failing loudly on a typo in the .env would take
+    the agent offline over a cosmetic mistake.
+    """
+    if not label:
+        return keys
+    for index, (name, _) in enumerate(keys):
+        if name == label:
+            return [keys[index]] + keys[:index] + keys[index + 1 :]
+    return keys
+
+
 def get_groq_api_key(client: str | None = None) -> str | None:
     from navi_client import get_navi_client
 
@@ -173,6 +406,50 @@ def get_groq_api_key(client: str | None = None) -> str | None:
     if who == "extension":
         return os.getenv("EXT_GROQ_API_KEY") or mobile
     return mobile
+
+
+def groq_keys(
+    client: str | None = None, agent: str | None = None
+) -> list[tuple[str, str]]:
+    """Groq keys, best first, with this agent's assigned one leading. See
+    `gemini_keys` — same shape, same reasoning, same label-never-key rule."""
+    from navi_client import get_navi_client
+
+    who = (client or get_navi_client() or "mobile").lower()
+
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(label: str, raw: str | None) -> None:
+        value = (raw or "").strip()
+        if value and value not in seen:
+            seen.add(value)
+            out.append((label, value))
+
+    if who == "extension":
+        add("ext", os.getenv("EXT_GROQ_API_KEY"))
+
+    add("v3", os.getenv("GROQ_API_KEY_V3") or GROQ_API_KEY_V3)
+    add("v2", os.getenv("GROQ_API_KEY_V2") or GROQ_API_KEY_V2)
+    add("primary", os.getenv("GROQ_API_KEY") or GROQ_API_KEY)
+
+    return _preferred_first(out, _assigned_label(_AGENT_GROQ_KEY_ENV, agent))
+
+
+def groq_model_for(agent: str | None = None) -> str:
+    """
+    This agent's Groq model, falling back to the shared one.
+
+    Per-agent because Groq's TPM budget is per model as well as per key: a
+    9k-character planner prompt and a short intent prompt on the same model
+    starve each other, and on different models they do not.
+    """
+    var = _AGENT_GROQ_MODEL_ENV.get(str(agent or "").lower())
+    if var:
+        override = (os.getenv(var) or "").strip()
+        if override:
+            return override
+    return (os.getenv("GROQ_MODEL") or GROQ_MODEL or "llama-3.3-70b-versatile").strip()
 
 
 def get_firecrawl_api_key(client: str | None = None) -> str | None:

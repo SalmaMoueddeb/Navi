@@ -44,7 +44,14 @@ def test_groq_configured_false_without_key(monkeypatch):
     import config
     import groq_client
 
-    monkeypatch.setattr(config, "GROQ_API_KEY", "")
+    # ALL THREE, not just one. Groq now rotates across GROQ_API_KEY,
+    # _V2 and _V3 the way Gemini does, so "not configured" means the whole
+    # pool is empty — clearing one key while two remain is a configured
+    # deployment, and asserting otherwise would test the old single-key world.
+    for name in ("GROQ_API_KEY", "GROQ_API_KEY_V2", "GROQ_API_KEY_V3"):
+        monkeypatch.setattr(config, name, "", raising=False)
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("EXT_GROQ_API_KEY", raising=False)
     assert groq_client.groq_configured() is False
     assert groq_client.chat_uses_groq() is False
 
@@ -94,7 +101,11 @@ def test_complete_json_parses_response():
     mock_client.post.assert_called_once()
     body = mock_client.post.call_args.kwargs["json"]
     assert body["response_format"] == {"type": "json_object"}
-    assert body["model"] == "llama-3.3-70b-versatile"
+    # Resolved per agent, not from a single shared GROQ_MODEL: Groq budgets
+    # TPM per MODEL as well as per key, so a 9k-character planner prompt and a
+    # short intent prompt on one model starve each other. Asserting the
+    # resolver rather than a literal keeps this independent of the .env.
+    assert body["model"] == groq_client.groq_model("agent5")
 
 
 def test_complete_json_raises_on_429():
@@ -113,6 +124,52 @@ def test_complete_json_raises_on_429():
     with patch("groq_client.httpx.Client", return_value=mock_client):
         with pytest.raises(RuntimeError, match="rate limited"):
             groq_client.complete_json("s", "u", agent="agent5")
+
+
+def test_complete_json_retries_without_json_mode_on_validate_failed():
+    """Agent 6 after Gemini 429: Groq json_object returns empty failed_generation."""
+    import groq_client
+
+    bad = MagicMock()
+    bad.is_success = False
+    bad.status_code = 400
+    bad.text = json.dumps(
+        {
+            "error": {
+                "message": "Failed to validate JSON.",
+                "code": "json_validate_failed",
+                "failed_generation": "",
+            }
+        }
+    )
+
+    good_payload = {
+        "choices": [{"message": {"content": '{"summary": "ok", "page_type": "other"}'}}]
+    }
+    good = MagicMock()
+    good.is_success = True
+    good.status_code = 200
+    good.json.return_value = good_payload
+    good.text = json.dumps(good_payload)
+
+    mock_client = MagicMock()
+    mock_client.__enter__.return_value = mock_client
+    mock_client.__exit__.return_value = None
+    mock_client.post.side_effect = [bad, good]
+
+    with patch("groq_client.httpx.Client", return_value=mock_client):
+        result = groq_client.complete_json(
+            "Réponds UNIQUEMENT avec un objet JSON valide.",
+            "analyse cette page",
+            agent="agent6",
+        )
+
+    assert result["summary"] == "ok"
+    assert mock_client.post.call_count == 2
+    first_body = mock_client.post.call_args_list[0].kwargs["json"]
+    second_body = mock_client.post.call_args_list[1].kwargs["json"]
+    assert first_body.get("response_format") == {"type": "json_object"}
+    assert "response_format" not in second_body
 
 
 def test_stream_chat_yields_deltas():
@@ -231,3 +288,28 @@ def test_the_added_line_does_not_disturb_the_user_message():
         groq_client.complete_json("Tu es un agent.", "Ouvre Wikipedia", agent="agent5")
 
     assert _sent_messages(client)[1]["content"] == "Ouvre Wikipedia"
+
+def test_429_enters_short_cooldown(monkeypatch):
+    import config
+    import groq_client
+
+    monkeypatch.setattr(config, "GROQ_COOLDOWN_AFTER_429_S", 30.0)
+    assert groq_client.groq_cooling_down() is False
+    groq_client._enter_cooldown(30.0)
+    assert groq_client.groq_cooling_down() is True
+    assert groq_client.groq_cooldown_remaining() > 0
+
+
+def test_each_agent_gets_its_own_model(monkeypatch):
+    import config
+    import groq_client
+
+    monkeypatch.setenv("GROQ_MODEL", "shared-model")
+    monkeypatch.setenv("AGENT5_MODEL_GROQ", "small-fast")
+    monkeypatch.delenv("AGENT6_MODEL_GROQ", raising=False)
+
+    assert groq_client.groq_model("agent5") == "small-fast"
+    # No override means the shared model — not an error, and not a guess.
+    assert groq_client.groq_model("agent6") == "shared-model"
+    assert groq_client.groq_model(None) == "shared-model"
+    assert config.groq_model_for("agent5") == "small-fast"

@@ -103,25 +103,30 @@ check('the wrong-field question outranks everything else', () => {
   assert.strictEqual(recovery.strategy, 'ask_user_wrong_field');
 });
 
-check('two identical attempts ask the user rather than guessing again', () => {
+check('two identical covered attempts ask about the overlay, not a form field', () => {
   const history = [CLICK, CLICK];
   const recovery = suggestRecovery(CLICK, { ok: false, error: 'covered' }, snap(), {
     history,
     attemptCount: MAX_ATTEMPTS_BEFORE_ASKING,
+    coveredNavigateTried: true,
   });
-  assert.strictEqual(recovery.strategy, 'ask_user_repeat');
-  // Three real options, not a yes/no — the user should be able to redirect.
-  assert.ok(/autrement/.test(recovery.question));
-  assert.ok(/passe/.test(recovery.question));
-  assert.ok(/arr[êe]te/.test(recovery.question));
+  assert.strictEqual(recovery.strategy, 'ask_user_covered');
+  assert.ok(/bandeau|cache/i.test(recovery.question));
+  assert.ok(!/Remplissez/i.test(recovery.question));
 });
 
 check('a repeat count without matching history does not ask', () => {
   // Attempts at DIFFERENT actions are progress, not a loop.
-  const recovery = suggestRecovery(CLICK, { ok: false, error: 'covered' }, snap(), {
-    history: [{ type: 'type', ref: '7', text: 'a' }, { type: 'scroll' }],
-    attemptCount: 3,
-  });
+  // (covered has its own path — use an unknown error here.)
+  const recovery = suggestRecovery(
+    CLICK,
+    { ok: false, error: 'element_disabled' },
+    snap(),
+    {
+      history: [{ type: 'type', ref: '7', text: 'a' }, { type: 'scroll' }],
+      attemptCount: 3,
+    }
+  );
   assert.strictEqual(recovery, null);
 });
 
@@ -164,6 +169,60 @@ check('a covered element asks for a picture, not another blind retry', () => {
     { history: [], attemptCount: 1 }
   );
   assert.strictEqual(out && out.strategy, 'use_vision');
+});
+
+check('second covered on CMP overlay dismisses, does not invent a search field', () => {
+  const out = suggestRecovery(
+    { type: 'click', ref: '41' },
+    {
+      ok: false,
+      error: 'covered',
+      coveredBy: 'div',
+      coveredBySelector: 'div#onetrust-banner-sdk',
+      coveredByText: 'Accepter les cookies',
+    },
+    { url: 'https://www.mytek.tn/catalog', elements: [{ ref: '41', href: '/p/1' }] },
+    { history: [], attemptCount: 2, pageUrl: 'https://www.mytek.tn/catalog' }
+  );
+  assert.strictEqual(out && out.strategy, 'dismiss_overlay');
+});
+
+check('second covered with product href navigates same-site once', () => {
+  const out = suggestRecovery(
+    { type: 'click', ref: '52' },
+    { ok: false, error: 'covered', coveredBy: 'div', coveredBySelector: 'div.sticky' },
+    {
+      url: 'https://www.mytek.tn/catalogsearch',
+      elements: [{ ref: '52', href: '/pc-gamer-xyz.html' }],
+    },
+    {
+      history: [],
+      attemptCount: 2,
+      targetHref: '/pc-gamer-xyz.html',
+      pageUrl: 'https://www.mytek.tn/catalogsearch',
+      coveredNavigateTried: false,
+    }
+  );
+  assert.strictEqual(out && out.strategy, 'navigate_href');
+  assert.ok(String(out.url).includes('mytek.tn'));
+  assert.ok(String(out.url).includes('pc-gamer'));
+});
+
+check('second covered without CMP/href asks clearly about the overlay', () => {
+  const out = suggestRecovery(
+    { type: 'click', ref: '41' },
+    { ok: false, error: 'covered', coveredBy: 'div' },
+    { url: 'https://www.mytek.tn/x', elements: [{ ref: '41' }] },
+    {
+      history: [],
+      attemptCount: 2,
+      pageUrl: 'https://www.mytek.tn/x',
+      coveredNavigateTried: true,
+    }
+  );
+  assert.strictEqual(out && out.strategy, 'ask_user_covered');
+  assert.ok(/bandeau|cache/i.test(out.question));
+  assert.ok(!/Remplissez/i.test(out.question));
 });
 
 check('typing into something that is not a field re-plans, never asks', () => {

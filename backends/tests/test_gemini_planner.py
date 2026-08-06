@@ -38,6 +38,30 @@ def _page(elements=None):
     }
 
 
+# EVERY TIER OFF, NOT JUST TWO.
+#
+# These tests were written when the planner was Gemini → Mistral, so disabling
+# those two meant "no provider". The chain is now Gemini → Groq → Ollama →
+# NVIDIA → Mistral, and with real keys in the ambient .env the tests below stopped
+# testing the planner and started making live API calls — burning quota on every
+# run and passing or failing depending on somebody else's rate limit.
+def _no_providers(monkeypatch):
+    """Neutralise every tier so the planner is exercised offline and for free."""
+    import config
+    import gemini_client
+
+    monkeypatch.setattr(gemini_client, "gemini_configured", lambda: False)
+    monkeypatch.setattr(gemini_client, "gemini_configured_for", lambda _a: False)
+    monkeypatch.setattr(gemini_client, "gemini_cooling_down", lambda: True)
+    for name in ("openrouter", "groq", "ollama", "nvidia"):
+        try:
+            module = __import__(f"{name}_client")
+        except ImportError:
+            continue
+        monkeypatch.setattr(module, f"{name}_configured_for", lambda _a: False, raising=False)
+    monkeypatch.setattr(config, "MISTRAL_API_KEY", None, raising=False)
+
+
 def test_gemini_path_returns_sanitized_action(monkeypatch):
     monkeypatch.setattr(
         "gemini_client.gemini_configured", lambda: True, raising=False
@@ -100,10 +124,7 @@ def test_gemini_failure_falls_back_to_mistral(monkeypatch):
 
 
 def test_unconfigured_returns_error(monkeypatch):
-    import gemini_client
-
-    monkeypatch.setattr(gemini_client, "gemini_configured", lambda: False)
-    monkeypatch.setattr(browser_planner.config, "MISTRAL_API_KEY", None)
+    _no_providers(monkeypatch)
     monkeypatch.setattr(
         browser_planner.config, "get_agent_key", lambda slot: None
     )

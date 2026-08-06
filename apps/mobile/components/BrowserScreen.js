@@ -23,6 +23,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import { captureRef } from 'react-native-view-shot';
 import {
@@ -31,10 +32,34 @@ import {
   SNAPSHOT_CHANNEL,
   requestSnapshotJs,
 } from '@/components/webview/naviAgentScripts';
-import { BROWSER_INJECTED_SCRIPT } from '@/components/webview/naviInjectedScripts';
+import {
+  BROWSER_INJECTED_SCRIPT,
+  CLUTTER_MAP_CHANNEL,
+  READER_EXTRACT_CHANNEL,
+  READER_EXTRACT_SCRIPT,
+  CLUTTER_MAP_SCRIPT,
+} from '@/components/webview/naviInjectedScripts';
 import { BRAND_COLORS } from '@/constants/brandColors';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { analyzePage } from '@/services/NaviPageAnalysis';
+import {
+  adaptPage,
+  adaptationFailureMessage,
+  adaptationPreferenceFor,
+  localClutterAdaptation,
+  originOf,
+  rememberAdaptationChoice,
+} from '@/services/NaviPageAdaptation';
+import {
+  ADAPTATION_CHANNEL,
+  buildAdaptationScript,
+  clearAdaptationJs,
+} from '@/components/webview/naviAdaptationScripts';
+import NaviReaderView from '@/components/NaviReaderView';
+import { agentIsBusy } from '@/services/calculations/agentBusy';
+import { tabBarClearancePx } from '@/lib/tabBarClearance';
+import { presentationFor } from '@/services/calculations/contentPresentation';
+import { adaptLog, adaptWarn } from '@/services/adaptLog';
 import { estimateStepBudget } from '@/services/calculations/estimateStepBudget';
 import { isMainDocumentHttpFailure } from '@/services/calculations/mainDocumentError';
 import { NaviBrowserAgent } from '@/services/NaviBrowserAgent';
@@ -116,7 +141,10 @@ function parseInput(input) {
 export default function BrowserScreen() {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
-  const { colors } = tokens;
+  const { colors, minTouchTarget } = tokens;
+  const insets = useSafeAreaInsets();
+  // Exact footprint of NaviTabBar — no extra gap (that made a black band).
+  const tabBarClearance = tabBarClearancePx(minTouchTarget, insets.bottom);
 
   const webViewRef = useRef(null);
   // WHAT THE SCREENSHOT IS TAKEN OF, and why it is not `webViewRef`.
@@ -146,21 +174,68 @@ export default function BrowserScreen() {
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [filteredSuggestions, setFilteredSuggestions] = useState(SEARCH_SUGGESTIONS);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  // Whether THIS page currently has an adaptation on it — so the one button can
+  // say "Adapter" or "Rétablir" instead of the user guessing which it will do.
+  const [isAdapting, setIsAdapting] = useState(false);
+  const [adaptationOn, setAdaptationOn] = useState(false);
+  // Offer Reader when inject detects overlap / lost content — never auto-open.
+  const [suggestReader, setSuggestReader] = useState(false);
+  /** Text the "Lire" button speaks after Adapter (summary or fallback). */
+  const [adaptReadText, setAdaptReadText] = useState('');
+  // "You usually adapt this site." A hint on the button, never an action.
+  const [adaptationSuggested, setAdaptationSuggested] = useState(false);
+  /** Explicit Oui/Non/Plus tard banner after the page finishes loading. */
+  const [adaptPromptVisible, setAdaptPromptVisible] = useState(false);
+  /** URL for which the user chose « Plus tard » this visit (not persisted). */
+  const adaptPromptDismissedUrl = useRef(null);
 
   const [pageSummary, setPageSummary] = useState(null);
+  // Reader Mode: the article lifted out of the page. Null = not open.
+  const [readerDoc, setReaderDoc] = useState(null);
+  // The chained read runs outside React's render cycle; a state value read
+  // inside it would be the one captured when the callback was created.
+  const readerDocRef = useRef(null);
+  const [readerBusy, setReaderBusy] = useState(false);
+  const [speakingBlock, setSpeakingBlock] = useState(-1);
+  // The model's reading level, kept rather than only logged: the Reader
+  // shows it as a badge so the summary's register is stated, not guessed.
+  const [adaptReadingLevel, setAdaptReadingLevel] = useState(null);
   const [agentState, setAgentState] = useState(null);
+  // NOT `!!agentState`. The agent's `state` getter never returns null, so the
+  // truthiness test meant "an agent has run", not "an agent is running" — and
+  // it left Adapter disabled for the rest of the session after one task.
+  const agentBusy = agentIsBusy(agentState);
   // Resolver for the snapshot currently being awaited, or null. A ref rather
   // than state because resolving it must not wait for a re-render.
   const pendingSnapshot = useRef(null);
+  const pendingClutterMap = useRef(null);
+  const pendingReader = useRef(null);
+  const spokenBlockRef = useRef(null);
+  // Bumped on every stop. A chained read checks it between blocks, which is
+  // the only cancellation point that exists: `speak` resolves per block, so
+  // without this the queue would keep going after the user pressed stop.
+  const readRunRef = useRef(0);
   const agentRef = useRef(null);
   // The last failed navigation, for the agent. Cleared on every new load, so a
   // 503 on one page cannot make the next page look dead.
   const navigationError = useRef(null);
   // Kept in sync for onHttpError / agent getCurrentUrl without waiting a re-render.
   const currentUrlRef = useRef(null);
+  /**
+   * URI bound to WebView `source`. Must NOT track every navState.url update —
+   * that remounts the WebView and wipes injected adaptations. Only intentional
+   * navigations (search, shortcut, agent, home) change this.
+   */
+  const [sourceUrl, setSourceUrl] = useState(null);
+  /** Last injected adaptation script — re-applied after a full document load. */
+  const lastAdaptationScriptRef = useRef(null);
+  const adaptationOnRef = useRef(false);
   useEffect(() => {
     currentUrlRef.current = currentUrl;
   }, [currentUrl]);
+  useEffect(() => {
+    adaptationOnRef.current = adaptationOn;
+  }, [adaptationOn]);
 
   // Filter suggestions based on input
   useEffect(() => {
@@ -178,23 +253,33 @@ export default function BrowserScreen() {
 
   // ── Navigation handlers ────────────────────
 
+  const openUrl = useCallback((url) => {
+    lastAdaptationScriptRef.current = null;
+    adaptationOnRef.current = false;
+    setAdaptationOn(false);
+    setSuggestReader(false);
+    setAdaptReadText('');
+    setSourceUrl(url);
+    setCurrentUrl(url);
+  }, []);
+
   const handleSearch = useCallback((query) => {
     const url = parseInput(query);
     if (url) {
-      setCurrentUrl(url);
+      openUrl(url);
       setInputValue('');
       setShowSuggestions(false);
       setHasError(false);
       setErrorInfo(null);
       Keyboard.dismiss();
     }
-  }, []);
+  }, [openUrl]);
 
   const handlePopularSite = useCallback((url) => {
-    setCurrentUrl(url);
+    openUrl(url);
     setInputValue('');
     setShowSuggestions(false);
-  }, []);
+  }, [openUrl]);
 
   const handleGoBack = () => {
     if (canGoBack) webViewRef.current?.goBack();
@@ -217,6 +302,12 @@ export default function BrowserScreen() {
   };
 
   const handleHome = () => {
+    lastAdaptationScriptRef.current = null;
+    adaptationOnRef.current = false;
+    setAdaptationOn(false);
+    setSuggestReader(false);
+    setAdaptReadText('');
+    setSourceUrl(null);
     setCurrentUrl(null);
     setInputValue('');
     setHasError(false);
@@ -243,6 +334,30 @@ export default function BrowserScreen() {
     setLoadProgress(0.9);
   }, []);
 
+  const maybeShowAdaptPrompt = useCallback(async () => {
+    if (adaptationOnRef.current || agentBusy) {
+      setAdaptPromptVisible(false);
+      return;
+    }
+    const url = currentUrlRef.current;
+    if (!url) {
+      setAdaptPromptVisible(false);
+      return;
+    }
+    if (adaptPromptDismissedUrl.current === url) {
+      setAdaptPromptVisible(false);
+      return;
+    }
+    const choice = await adaptationPreferenceFor(url);
+    if (choice === 'off') {
+      setAdaptPromptVisible(false);
+      return;
+    }
+    setAdaptationSuggested(choice === 'on');
+    setAdaptPromptVisible(true);
+    adaptLog('prompt_show', { suggested: choice === 'on', url });
+  }, [agentBusy]);
+
   const onLoadEnd = useCallback(() => {
     setIsLoading(false);
     setLoadProgress(1);
@@ -250,11 +365,19 @@ export default function BrowserScreen() {
     // Full navigations create a new window; beforeContentLoaded may have raced
     // or been skipped. Re-install so the first post-nav snapshot is not silence.
     webViewRef.current?.injectJavaScript(NAVI_AGENT_SCRIPT);
-  }, []);
+    // Document was rebuilt — re-apply reading mode if the user still has it on.
+    if (adaptationOnRef.current && lastAdaptationScriptRef.current) {
+      adaptLog('reapply_after_load');
+      webViewRef.current?.injectJavaScript(lastAdaptationScriptRef.current);
+    } else {
+      maybeShowAdaptPrompt();
+    }
+  }, [maybeShowAdaptPrompt]);
 
   const onNavigationStateChange = useCallback((navState) => {
     setCanGoBack(navState.canGoBack);
     setCanGoForward(navState.canGoForward);
+    // Display / prefs only — do NOT set sourceUrl here (would remount WebView).
     setCurrentUrl(navState.url);
     // Returning to a page already visited in this window is the churn signal:
     // it usually means the user did not find what they came for.
@@ -344,6 +467,96 @@ export default function BrowserScreen() {
         return;
       }
 
+      if (payload.channel === CLUTTER_MAP_CHANNEL) {
+        const resolve = pendingClutterMap.current;
+        pendingClutterMap.current = null;
+        resolve?.(Array.isArray(payload.blocks) ? payload.blocks : []);
+        return;
+      }
+
+      if (payload.channel === READER_EXTRACT_CHANNEL) {
+        const resolve = pendingReader.current;
+        pendingReader.current = null;
+        resolve?.(payload);
+        return;
+      }
+
+      if (payload.channel === ADAPTATION_CHANNEL) {
+        if (payload.error) {
+          adaptWarn('page_error', payload.error);
+        } else if (payload.spaRehide) {
+          adaptLog('spa_rehide', { hit: payload.hit });
+        } else if (payload.cleared) {
+          adaptLog('undo_restored', { restored: payload.restored });
+        } else if (payload.speakBlock) {
+          // Tap-to-hear on an adapted page. Same toggle rule as the
+          // scanner: tapping the passage being read stops it.
+          speakPageBlock(payload.speakBlock);
+        } else if (payload.autoUndo) {
+          // The safety net fired: an adaptation took more than 40% of the
+          // reading column with it, and the model's hides were rolled back
+          // one at a time until the article came back. Named selectors, not
+          // a count, because the next fix is to stop proposing that one.
+          const origin = (() => {
+            try {
+              return originOf(currentUrlRef.current || '');
+            } catch {
+              return '';
+            }
+          })();
+          adaptWarn('adapt_auto_undo', {
+            undone: payload.undone,
+            keptRatio: payload.keptRatio,
+            origin,
+            url: String(currentUrlRef.current || '').slice(0, 120),
+          });
+          if (
+            payload.suggestReader ||
+            (payload.keptRatio != null && payload.keptRatio < 0.6)
+          ) {
+            setSuggestReader(true);
+            adaptLog('suggest_reader', {
+              reason: 'auto_undo',
+              keptRatio: payload.keptRatio,
+              origin,
+            });
+          }
+        } else {
+          adaptLog('page_ack', {
+            applied: payload.applied,
+            hidden: payload.hidden,
+            readingMode: payload.readingMode,
+            cssom: payload.cssom,
+            styleTag: payload.styleTag,
+            contrast: payload.contrast,
+            reduceMotion: payload.reduceMotion,
+            increasedSpacing: payload.increasedSpacing,
+            // Phase 4 measures this: the counters say the script ran,
+            // keptRatio says the article survived it.
+            keptRatio: payload.keptRatio,
+            autoUndone: payload.autoUndone?.length || 0,
+            overlapPairs: payload.overlapPairs,
+            suggestReader: payload.suggestReader,
+            origin: (() => {
+              try {
+                return originOf(currentUrlRef.current || '');
+              } catch {
+                return '';
+              }
+            })(),
+          });
+          if (payload.suggestReader) {
+            setSuggestReader(true);
+            adaptLog('suggest_reader', {
+              reason: 'overlap_or_kept',
+              keptRatio: payload.keptRatio,
+              overlapPairs: payload.overlapPairs,
+            });
+          }
+        }
+        return;
+      }
+
       if (payload.channel === ACTION_RESULT_CHANNEL) return;
 
       getSharedNaviUserStateAgent().handleWebViewMessage(payload);
@@ -374,6 +587,164 @@ export default function BrowserScreen() {
       }, SNAPSHOT_TIMEOUT_MS);
     });
   }, []);
+
+  /** Live layout map for deterministic + model adaptation. */
+  const captureClutterMap = useCallback(() => {
+    return new Promise((resolve) => {
+      pendingClutterMap.current = resolve;
+      webViewRef.current?.injectJavaScript(CLUTTER_MAP_SCRIPT);
+      setTimeout(() => {
+        if (pendingClutterMap.current === resolve) {
+          pendingClutterMap.current = null;
+          resolve([]);
+        }
+      }, SNAPSHOT_TIMEOUT_MS);
+    });
+  }, []);
+
+  /**
+   * READER MODE — lift the article out of the page.
+   *
+   * Offered, never automatic. The extraction is blunt (`innerText` of the
+   * reading root), so on a paywalled or client-rendered page it finds little;
+   * `ok: false` then says so instead of opening an empty screen, which reads as
+   * a crash to the person this feature is for.
+   *
+   * The page underneath is untouched — no inject, nothing to undo. Closing the
+   * Reader returns to exactly what the site served.
+   */
+  const openReader = useCallback(async () => {
+    if (readerBusy || agentBusy) return;
+    setReaderBusy(true);
+    try {
+      const runExtract = () =>
+        new Promise((resolve) => {
+          pendingReader.current = resolve;
+          webViewRef.current?.injectJavaScript(READER_EXTRACT_SCRIPT);
+          setTimeout(() => {
+            if (pendingReader.current === resolve) {
+              pendingReader.current = null;
+              resolve(null);
+            }
+          }, SNAPSHOT_TIMEOUT_MS);
+        });
+
+      let extract = await runExtract();
+
+      // SPA hydration: first pass often finds an empty shell. One short retry
+      // is enough; looping would feel like a hang.
+      if (!extract?.ok) {
+        await new Promise((r) => setTimeout(r, 700));
+        extract = await runExtract();
+        adaptLog('reader_extract_retry', {
+          ok: !!extract?.ok,
+          blocks: extract?.blocks?.length || 0,
+          chars: extract?.chars || 0,
+        });
+      }
+
+      adaptLog('reader_extract', {
+        ok: !!extract?.ok,
+        blocks: extract?.blocks?.length || 0,
+        chars: extract?.chars || 0,
+        error: extract?.error || null,
+      });
+
+      if (!extract?.ok) {
+        setPageSummary({
+          error:
+            'Navi ne trouve pas d’article à lire sur cette page. Essayez « Adapter » à la place.',
+        });
+        return;
+      }
+      readerDocRef.current = extract;
+      setReaderDoc(extract);
+    } finally {
+      setReaderBusy(false);
+    }
+  }, [agentBusy, readerBusy]);
+
+  const closeReader = useCallback(() => {
+    readRunRef.current += 1;
+    naviVoice.stop?.();
+    setSpeakingBlock(-1);
+    setReaderDoc(null);
+  }, []);
+
+  /**
+   * Read the article from one block to the end.
+   *
+   * WHY CHAINED AND NOT ONE LONG UTTERANCE. Joining everything into a single
+   * `speak` would work, and would give the reader no way to see where the voice
+   * is: no highlight moving down the page, and a stop that loses the position
+   * entirely. Block by block, the view follows along and stopping leaves the
+   * reader exactly where they were.
+   */
+  const readFrom = useCallback(async (startIndex) => {
+    const blocks = readerDocRef.current?.blocks || [];
+    readRunRef.current += 1;
+    const run = readRunRef.current;
+    await naviVoice.stop?.();
+
+    for (let i = startIndex; i < blocks.length; i += 1) {
+      if (readRunRef.current !== run) return;
+      const text = String(blocks[i]?.text || '').trim();
+      if (!text) continue;
+      setSpeakingBlock(i);
+      await naviVoice.speak(text);
+    }
+    if (readRunRef.current === run) setSpeakingBlock(-1);
+  }, []);
+
+  const stopReading = useCallback(() => {
+    readRunRef.current += 1;
+    naviVoice.stop?.();
+    setSpeakingBlock(-1);
+  }, []);
+
+  /**
+   * A paragraph tapped inside the WebView, spoken.
+   *
+   * A ref rather than state for the current text: this is called from the
+   * message handler, which is not re-created on every render, so a state value
+   * captured there would be the one from mount and the toggle would never fire.
+   */
+  const speakPageBlock = useCallback(async (text) => {
+    const spoken = String(text || '').trim();
+    if (!spoken) return;
+    await naviVoice.stop?.();
+    if (spokenBlockRef.current === spoken) {
+      spokenBlockRef.current = null;
+      return;
+    }
+    spokenBlockRef.current = spoken;
+    try {
+      await naviVoice.speak(spoken);
+    } finally {
+      if (spokenBlockRef.current === spoken) spokenBlockRef.current = null;
+    }
+  }, []);
+
+  /** One paragraph, spoken. Tapping another stops the first. */
+  const speakReaderBlock = useCallback(async (text, index) => {
+    const spoken = String(text || '').trim();
+    if (!spoken) return;
+    // Cancels a chained read as well as a single block: one stop control, and
+    // tapping a paragraph while the article is being read means "that one".
+    readRunRef.current += 1;
+    const run = readRunRef.current;
+    await naviVoice.stop?.();
+    if (speakingBlock === index) {
+      setSpeakingBlock(-1);
+      return;
+    }
+    setSpeakingBlock(index);
+    try {
+      await naviVoice.speak(spoken);
+    } finally {
+      if (readRunRef.current === run) setSpeakingBlock(-1);
+    }
+  }, [speakingBlock]);
 
   /**
    * "Explain this page."
@@ -411,6 +782,332 @@ export default function BrowserScreen() {
     }
   }, [captureSnapshot, isAnalyzing]);
 
+  /**
+   * Rewrite this page around the user — on demand, and undoable.
+   *
+   * NEVER AUTOMATIC, and the button is the whole reason: a page that
+   * rearranges itself unbidden is disorienting for exactly the person this
+   * feature is for, and surprise has no undo.
+   *
+   * REFUSED DURING AN AGENT RUN. `DOM_CLEANER_SCRIPT` and this adaptation both
+   * hide "non-essential" things — including the cookie wall the browser agent
+   * has to be able to click. The two cannot be on the page at once, which is
+   * documented at `naviInjectedScripts.js:8-13` and enforced here.
+   */
+  const readingPresentation = useCallback(() => {
+    const caps = getSharedNaviUserStateAgent()?.getLastCapabilities?.() || [];
+    return presentationFor({ ...tokens, capabilities: caps });
+  }, [tokens]);
+
+  const speakAdaptText = useCallback((text) => {
+    const spoken = String(text || '').trim();
+    if (!spoken) return;
+    try {
+      // ~7 lines of simple French ≈ 1200–1600 chars; 800 cut mid-summary.
+      naviVoice.speak(spoken.slice(0, 1600));
+    } catch {
+      /* TTS optional */
+    }
+  }, []);
+
+  const handleAdaptPage = useCallback(async (source = 'tap') => {
+    adaptLog(typeof source === 'string' ? source : 'tap', {
+      adaptationOn,
+      isAdapting,
+      agentBusy,
+      url: currentUrlRef.current,
+      hasWebView: !!webViewRef.current,
+    });
+
+    if (isAdapting) {
+      adaptWarn('ignored', 'already adapting');
+      return;
+    }
+    if (agentBusy) {
+      adaptWarn('ignored', 'agent session active — Adapter disabled');
+      return;
+    }
+
+    setAdaptPromptVisible(false);
+
+    // Already adapted → this press means undo.
+    if (adaptationOn) {
+      adaptLog('undo_start');
+      naviVoice.stop?.();
+      lastAdaptationScriptRef.current = null;
+      webViewRef.current?.injectJavaScript(clearAdaptationJs());
+      setAdaptationOn(false);
+      setSuggestReader(false);
+      setAdaptReadText('');
+      rememberAdaptationChoice(currentUrlRef.current, 'off');
+      adaptLog('undo_done');
+      return;
+    }
+
+    setIsAdapting(true);
+    setPageSummary(null);
+    // Adapter = grand texte + couleurs + sans animation + voix.
+    const presentation = {
+      ...readingPresentation(),
+      speak: true,
+      reduceMotion: true,
+    };
+    const adaptTokens = { ...tokens, reduceMotion: true };
+    adaptLog('presentation', {
+      fontScale: presentation.fontScale,
+      simplify: presentation.simplify,
+      speak: true,
+      reduceMotion: true,
+      minTouchTarget: presentation.minTouchTarget,
+      tokenFontScale: tokens.fontScale,
+      highContrast: !!tokens.highContrast,
+      // The four profile-driven decisions, logged because the on-device gate on
+      // real French sites is the only place they can actually be judged — a
+      // check can prove the rule fired, not that the page reads better for it.
+      fontFamily: presentation.fontFamily,
+      focusMode: presentation.focusMode,
+      linearize: presentation.linearize,
+      theme: presentation.theme,
+    });
+
+    const injectAdaptation = (adaptation, label) => {
+      const hides = adaptation?.elementsToHideSelectors || [];
+      const script = buildAdaptationScript(adaptation, adaptTokens, presentation);
+      lastAdaptationScriptRef.current = script;
+      if (!webViewRef.current) {
+        adaptWarn('inject_fail', `${label}: no webViewRef`);
+        return false;
+      }
+      adaptLog('inject', {
+        label,
+        scriptChars: script.length,
+        hides: hides.length,
+        hideSample: hides.slice(0, 5),
+      });
+      webViewRef.current.injectJavaScript(script);
+      setAdaptationOn(true);
+      return true;
+    };
+
+    // Apply reading mode IMMEDIATELY — do not wait on clutter map / network.
+    // Waiting made Adapter feel broken when the map timed out or the tap was
+    // under the dock with no feedback.
+    injectAdaptation(
+      { elementsToHideSelectors: [], layout: { hideNonEssential: true } },
+      'instant_reading'
+    );
+
+    try {
+      adaptLog('clutter_map_request');
+      const clutterMap = await captureClutterMap();
+      adaptLog('clutter_map', {
+        blocks: clutterMap.length,
+        sample: clutterMap.slice(0, 3).map((b) => ({
+          sel: b?.selector,
+          area: b?.areaPct,
+          pos: b?.position,
+        })),
+      });
+
+      if (!clutterMap.length) {
+        // Empty map → reading + local only; server refuses model hides (fail closed).
+        adaptLog('map_empty_local_only');
+      }
+
+      const instant = localClutterAdaptation(clutterMap);
+      injectAdaptation(instant, 'instant_local');
+
+      const fallbackRead =
+        clutterMap
+          .map((b) => b?.textSample)
+          .filter(Boolean)
+          .slice(0, 3)
+          .join('. ') || 'Page adaptée pour une lecture plus confortable.';
+
+      adaptLog('snapshot_request');
+      const snapshot = await captureSnapshot('analysis');
+      if (!snapshot || snapshot.error || !snapshot.html) {
+        adaptWarn('snapshot_fail', {
+          error: snapshot?.error || 'no_html',
+          hasSnapshot: !!snapshot,
+        });
+        setAdaptReadText(fallbackRead);
+        setPageSummary({
+          summary: adaptationFailureMessage('degraded'),
+        });
+        adaptLog('speak_auto', { chars: fallbackRead.length, reason: 'snapshot_fail' });
+        speakAdaptText(fallbackRead);
+        return;
+      }
+      adaptLog('snapshot_ok', { htmlChars: String(snapshot.html).length });
+
+      const caps = getSharedNaviUserStateAgent()?.getLastCapabilities?.() || [];
+      adaptLog('model_request', { caps: caps.length, clutter: clutterMap.length });
+      // Always send clutter_map (even []) so the server fail-closes invents hides.
+      const result = await adaptPage(snapshot, {
+        clutterMap,
+        tokens: adaptTokens,
+        capabilities: caps,
+      });
+
+      if (!result.ok) {
+        adaptWarn('model_fail', {
+          reason: result.reason,
+          status: result.status,
+          localOnly: !!result.localOnly,
+        });
+        setAdaptReadText(fallbackRead);
+        setPageSummary({
+          error: adaptationFailureMessage(result.reason || 'unavailable'),
+        });
+        adaptLog('speak_auto', { chars: fallbackRead.length, reason: 'model_fail' });
+        speakAdaptText(fallbackRead);
+        return;
+      }
+
+      setAdaptReadingLevel(result.adaptation?.readingLevel || null);
+      adaptLog('model_ok', {
+        fromCache: !!result.fromCache,
+        localOnly: !!result.localOnly,
+        hides: result.adaptation?.elementsToHideSelectors?.length || 0,
+        summaryChars: String(result.adaptation?.simplifiedSummary || '').length,
+        readingLevel: result.adaptation?.readingLevel,
+      });
+
+      injectAdaptation(result.adaptation, 'model_merged');
+      rememberAdaptationChoice(currentUrlRef.current, 'on');
+
+      const summary = String(result.adaptation.simplifiedSummary || '').trim();
+      const toRead = summary || fallbackRead;
+      setAdaptReadText(toRead);
+      if (result.localOnly) {
+        setPageSummary({
+          summary: adaptationFailureMessage('local_only'),
+        });
+      } else if (summary) {
+        setPageSummary({ summary });
+      }
+      adaptLog('speak_auto', { chars: toRead.length, reason: 'adapt_done' });
+      speakAdaptText(toRead);
+    } catch (err) {
+      adaptWarn('exception', err?.message || String(err));
+      setPageSummary({ error: adaptationFailureMessage('unavailable') });
+      setAdaptationOn(true);
+    } finally {
+      setIsAdapting(false);
+      adaptLog('done', { adaptationOn: true });
+    }
+  }, [
+    adaptationOn,
+    agentBusy,
+    captureClutterMap,
+    captureSnapshot,
+    isAdapting,
+    readingPresentation,
+    speakAdaptText,
+    tokens,
+  ]);
+
+  /**
+   * BOFiP demo step 4 — re-speak the adapted summary, or adapt first.
+   * Does not invent fiscal advice beyond Adapter's simplifiedSummary.
+   */
+  const explainAdaptedPage = useCallback(async () => {
+    const existing = String(adaptReadText || '').trim();
+    if (adaptationOnRef.current && existing) {
+      speakAdaptText(existing);
+      return { ok: true, message: existing.slice(0, 500) };
+    }
+    if (agentBusy) {
+      return {
+        ok: false,
+        message:
+          'Navi est encore en train d’agir sur la page. Attendez la fin, adaptez, puis redemandez.',
+      };
+    }
+    await handleAdaptPage('voice_explain');
+    return {
+      ok: true,
+      message:
+        'Page adaptée. Le résumé simple est lu à voix haute — redites « explique-moi » pour le réécouter.',
+    };
+  }, [adaptReadText, agentBusy, handleAdaptPage, speakAdaptText]);
+
+  const handleAdaptPromptYes = useCallback(() => {
+    adaptLog('prompt_yes');
+    handleAdaptPage('prompt_yes');
+  }, [handleAdaptPage]);
+
+  const handleAdaptPromptNo = useCallback(() => {
+    adaptLog('prompt_no');
+    setAdaptPromptVisible(false);
+    rememberAdaptationChoice(currentUrlRef.current, 'off');
+    setAdaptationSuggested(false);
+  }, []);
+
+  const handleAdaptPromptLater = useCallback(() => {
+    adaptLog('prompt_later');
+    adaptPromptDismissedUrl.current = currentUrlRef.current;
+    setAdaptPromptVisible(false);
+  }, []);
+
+  const handleAdaptFab = useCallback(() => {
+    adaptLog('fab_tap', { adaptationOn });
+    handleAdaptPage(adaptationOn ? 'fab_restore' : 'fab_tap');
+  }, [adaptationOn, handleAdaptPage]);
+
+  // An adaptation belongs to the page it was built for. Navigating away drops
+  // it — the style node went with the old document anyway, and leaving the flag
+  // set would offer "Rétablir" on a page that was never adapted.
+  //
+  // The remembered choice becomes a HINT, not an action. Adaptation stays on
+  // demand, so arriving on a site you usually adapt must not adapt it; but the
+  // button can say "you normally do this here" and save you looking for it.
+  // A site you restored once shows nothing, which is the whole point of having
+  // remembered.
+  useEffect(() => {
+    setAdaptationOn(false);
+    setSuggestReader(false);
+    setAdaptReadText('');
+    setAdaptPromptVisible(false);
+    lastAdaptationScriptRef.current = null;
+    naviVoice.stop?.();
+    let cancelled = false;
+    adaptationPreferenceFor(currentUrl).then((choice) => {
+      if (!cancelled) setAdaptationSuggested(choice === 'on');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUrl]);
+
+  useEffect(() => {
+    adaptLog('safe_area', {
+      bottomInset: insets.bottom,
+      tabBarClearance,
+      minTouchTarget,
+    });
+  }, [insets.bottom, tabBarClearance, minTouchTarget]);
+
+  useEffect(() => {
+    if (agentBusy || adaptationOn) setAdaptPromptVisible(false);
+  }, [agentBusy, adaptationOn]);
+
+  // WHY THIS IS LOGGED. "the Adapter button cannot be clicked" and "the Adapter
+  // button is covered by something" produce the identical trace — nothing. The
+  // handler logs on entry, so a press that lands is visible and a press that
+  // does not is silent either way. This line says which state the button was in
+  // at the time, so the next report distinguishes a disabled button from an
+  // unreachable one without another round trip.
+  useEffect(() => {
+    adaptLog('availability', {
+      enabled: !isAdapting && !agentBusy,
+      agentBusy,
+      agentStatus: agentState?.status ?? null,
+      isAdapting,
+    });
+  }, [agentBusy, agentState?.status, isAdapting]);
+
   // ── Agent 8 session, started from a chat handoff ─
 
 
@@ -432,7 +1129,7 @@ export default function BrowserScreen() {
     const agent = new NaviBrowserAgent({
       inject: (js) => webViewRef.current?.injectJavaScript(js),
       navigate: (url) => {
-        setCurrentUrl(url);
+        openUrl(url);
         setInputValue('');
         setShowSuggestions(false);
         setHasError(false);
@@ -532,11 +1229,15 @@ export default function BrowserScreen() {
     return registerBrowserHost({
       getAgent: () => agentRef.current,
       getPageContext: () => agentRef.current?.getPageContext() || null,
+      getCurrentUrl: () => currentUrlRef.current,
       // Soft HTTP banners keep the WebView mounted — the page is still "open".
       isPageOpen: () => !!currentUrl,
+      isAdaptationOn: () => adaptationOnRef.current,
+      adaptPage: (source) => handleAdaptPage(source || 'voice_adapt'),
+      explainAdaptedPage,
       startTask: startAgentForTask,
     });
-  }, [startAgentForTask, currentUrl]);
+  }, [startAgentForTask, currentUrl, handleAdaptPage, explainAdaptedPage]);
 
   useEffect(() => {
     const consume = (pending) => {
@@ -685,6 +1386,26 @@ export default function BrowserScreen() {
 
   // ── Browser view (WebView) ─────────────────
 
+  if (readerDoc) {
+    // FULL OVERLAY, NOT A NAVIGATION. The WebView stays mounted underneath with
+    // its scroll position and any adaptation intact, so "revenir à la page"
+    // is instant and cannot lose the reader's place.
+    return (
+      <View style={s.container}>
+        <NaviReaderView
+          document={readerDoc}
+          summary={pageSummary?.summary || ''}
+          readingLevel={adaptReadingLevel}
+          onClose={closeReader}
+          onSpeakBlock={speakReaderBlock}
+          onReadFrom={readFrom}
+          onStopReading={stopReading}
+          speakingIndex={speakingBlock}
+        />
+      </View>
+    );
+  }
+
   return (
     <View style={s.container}>
       {/* ONE TOP BAR. The loading progress used to be a separate absolutely
@@ -706,9 +1427,81 @@ export default function BrowserScreen() {
             {getDisplayUrl(currentUrl)}
           </Text>
         </View>
-        {isLoading && (
+        {/* Top Adapter — always above the dock/system bar (bottom controls were untappable). */}
+        <TouchableOpacity
+          onPress={() => handleAdaptPage(adaptationOn ? 'top_restore' : 'top_tap')}
+          disabled={isAdapting || agentBusy}
+          style={s.topAdaptBtn}
+          accessibilityRole="button"
+          accessibilityLabel={adaptationOn ? 'Rétablir la page' : 'Adapter cette page'}
+          accessibilityState={{ disabled: isAdapting || agentBusy, busy: isAdapting }}
+        >
+          {isAdapting ? (
+            <ActivityIndicator size="small" color={colors.textOnPrimary} />
+          ) : (
+            <Ionicons
+              name={adaptationOn ? 'refresh-circle' : 'sparkles'}
+              size={18}
+              color={colors.textOnPrimary}
+            />
+          )}
+          <Text style={s.topAdaptBtnLabel} numberOfLines={1}>
+            {adaptationOn ? 'Rétablir' : 'Adapter'}
+          </Text>
+        </TouchableOpacity>
+        {suggestReader && adaptationOn && !readerDoc ? (
+          <TouchableOpacity
+            onPress={() => {
+              setSuggestReader(false);
+              openReader();
+            }}
+            disabled={readerBusy || agentBusy}
+            style={s.suggestReaderBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Ouvrir le mode Lecture"
+          >
+            <Ionicons name="book-outline" size={16} color={colors.primary} />
+            <Text style={s.suggestReaderLabel} numberOfLines={1}>
+              Ouvrir Lecture
+            </Text>
+          </TouchableOpacity>
+        ) : null}
+        {/* READER — the other answer to "I cannot read this".
+            Adapter fights the site's own CSS in place; Reader takes the text
+            out. Neither is right for every page, so both are one tap away and
+            the user picks. */}
+        <TouchableOpacity
+          onPress={openReader}
+          disabled={readerBusy || agentBusy}
+          style={s.topReadBtn}
+          accessibilityRole="button"
+          accessibilityLabel="Lire l’article en mode lecture"
+          accessibilityHint="Affiche le texte seul, sans la mise en page du site"
+          accessibilityState={{ disabled: readerBusy || agentBusy, busy: readerBusy }}
+        >
+          {readerBusy ? (
+            <ActivityIndicator size="small" color={colors.primary} />
+          ) : (
+            <Ionicons
+              name="book-outline"
+              size={18}
+              color={agentBusy ? colors.textMuted : colors.primary}
+            />
+          )}
+        </TouchableOpacity>
+        {adaptationOn && adaptReadText ? (
+          <TouchableOpacity
+            onPress={() => speakAdaptText(adaptReadText)}
+            style={s.topReadBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Lire la page à voix haute"
+          >
+            <Ionicons name="volume-high" size={20} color={colors.primary} />
+          </TouchableOpacity>
+        ) : null}
+        {isLoading && !isAdapting ? (
           <ActivityIndicator size="small" color={colors.primary} />
-        )}
+        ) : null}
 
         {/* The former progress bar, as this bar's own bottom edge. */}
         {loadProgress > 0 && loadProgress < 1 ? (
@@ -727,13 +1520,49 @@ export default function BrowserScreen() {
         />
       ) : null}
 
+      {adaptPromptVisible && !adaptationOn && !agentBusy ? (
+        <View style={s.adaptPrompt} accessibilityRole="summary">
+          <Text style={s.adaptPromptText}>
+            {adaptationSuggested
+              ? 'Vous adaptez souvent ce site — Adapter maintenant ?'
+              : 'Adapter cette page pour mieux lire ?'}
+          </Text>
+          <View style={s.adaptPromptActions}>
+            <TouchableOpacity
+              style={s.adaptPromptBtnPrimary}
+              onPress={handleAdaptPromptYes}
+              accessibilityRole="button"
+              accessibilityLabel="Oui, adapter la page"
+            >
+              <Text style={s.adaptPromptBtnPrimaryText}>Oui</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={s.adaptPromptBtn}
+              onPress={handleAdaptPromptNo}
+              accessibilityRole="button"
+              accessibilityLabel="Non, ne pas adapter"
+            >
+              <Text style={s.adaptPromptBtnText}>Non</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={s.adaptPromptBtn}
+              onPress={handleAdaptPromptLater}
+              accessibilityRole="button"
+              accessibilityLabel="Plus tard"
+            >
+              <Text style={s.adaptPromptBtnText}>Plus tard</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : null}
+
       {/* WebView — kept mounted on HTTP errors so cookies / challenge UI survive.
           Wrapped in a plain View because that is what `captureRef` can
           photograph; the WebView's own ref is an imperative handle. */}
       <View ref={webViewShotRef} collapsable={false} style={s.webview}>
       <WebView
         ref={webViewRef}
-        source={{ uri: currentUrl }}
+        source={{ uri: sourceUrl || currentUrl }}
         style={s.webview}
         javaScriptEnabled
         domStorageEnabled
@@ -767,10 +1596,46 @@ export default function BrowserScreen() {
         scalesPageToFit
         // Platform-default WebView UA — no NaviAssistant token (fingerprints as a bot).
       />
+      {isAdapting ? (
+        <View style={s.adaptBusyOverlay} pointerEvents="none">
+          <ActivityIndicator size="small" color={colors.textOnPrimary} />
+          <Text style={s.adaptBusyText}>Adaptation en cours…</Text>
+        </View>
+      ) : null}
       </View>
 
-      {/* Bottom navigation bar */}
-      <View style={s.navBar}>
+      {/* FAB as BrowserScreen sibling (not inside WebView) so zIndex beats the dock. */}
+      <View style={s.adaptFabColumn} pointerEvents="box-none">
+        <TouchableOpacity
+          style={[
+            s.adaptFab,
+            (isAdapting || agentBusy) && s.adaptFabDisabled,
+          ]}
+          onPress={handleAdaptFab}
+          disabled={isAdapting || agentBusy}
+          accessibilityRole="button"
+          accessibilityLabel={
+            adaptationOn ? 'Rétablir la page' : 'Adapter cette page'
+          }
+          accessibilityState={{ disabled: isAdapting || agentBusy, busy: isAdapting }}
+        >
+          {isAdapting ? (
+            <ActivityIndicator size="small" color={colors.textOnPrimary} />
+          ) : (
+            <Ionicons
+              name={adaptationOn ? 'refresh-circle' : 'sparkles'}
+              size={22}
+              color={colors.textOnPrimary}
+            />
+          )}
+          <Text style={s.adaptFabLabel} numberOfLines={1}>
+            {adaptationOn ? 'Rétablir' : 'Adapter'}
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* Bottom navigation bar — lifted above tab bar + system inset */}
+      <View style={[s.navBar, { marginBottom: tabBarClearance }]}>
         <TouchableOpacity
           onPress={handleGoBack}
           disabled={!canGoBack}
@@ -811,6 +1676,61 @@ export default function BrowserScreen() {
             <Ionicons name="refresh" size={22} color={colors.primary} />
           </TouchableOpacity>
         )}
+
+        {/* Adapt this page — sparkles icon (étincelles) in the bottom browser bar. */}
+        <TouchableOpacity
+          onPress={handleAdaptPage}
+          disabled={isAdapting || agentBusy}
+          style={s.navBtnAdapt}
+          accessibilityRole="button"
+          accessibilityLabel={
+            adaptationOn ? 'Rétablir la page' : 'Adapter cette page'
+          }
+          accessibilityHint={
+            agentBusy
+              ? 'Indisponible pendant que Navi pilote la page'
+              : adaptationSuggested
+                ? 'Vous adaptez habituellement ce site'
+                : 'Navi agrandit le texte, change les couleurs et facilite la lecture'
+          }
+          accessibilityState={{ disabled: isAdapting || agentBusy, busy: isAdapting }}
+        >
+          {isAdapting ? (
+            <ActivityIndicator size="small" color={colors.primary} />
+          ) : (
+            <Ionicons
+              name={
+                adaptationOn
+                  ? 'refresh-circle-outline'
+                  : adaptationSuggested
+                    ? 'sparkles'
+                    : 'sparkles-outline'
+              }
+              size={22}
+              color={agentBusy ? colors.textMuted : colors.primary}
+            />
+          )}
+          <Text
+            style={[
+              s.navBtnAdaptLabel,
+              { color: agentBusy ? colors.textMuted : colors.primary },
+            ]}
+            numberOfLines={1}
+          >
+            {adaptationOn ? 'Rétablir' : 'Adapter'}
+          </Text>
+        </TouchableOpacity>
+
+        {adaptationOn && adaptReadText ? (
+          <TouchableOpacity
+            onPress={() => speakAdaptText(adaptReadText)}
+            style={s.navBtn}
+            accessibilityRole="button"
+            accessibilityLabel="Lire la page à voix haute"
+          >
+            <Ionicons name="volume-high-outline" size={24} color={colors.primary} />
+          </TouchableOpacity>
+        ) : null}
 
         {/* Page analysis. Never automatic — see NaviPageAnalysis. */}
         <TouchableOpacity
@@ -860,6 +1780,7 @@ export default function BrowserScreen() {
       <NaviChatDock
         onOpenTask={startAgentForTask}
         agentState={agentState}
+        chromeLift={minTouchTarget + 16}
         onAgentStop={() => agentRef.current?.stop()}
         onAgentPause={() => agentRef.current?.pause()}
         onAgentResume={() => agentRef.current?.resume()}
@@ -1068,13 +1989,12 @@ function makeStyles(t) {
       backgroundColor: '#fff',
     },
 
-    // Bottom navigation bar
+    // Bottom navigation bar (marginBottom / paddingBottom applied inline for safe area)
     navBar: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-around',
-      paddingVertical: 8,
-      paddingBottom: Platform.OS === 'ios' ? 24 : 8,
+      paddingTop: 8,
       backgroundColor: c.surface,
       borderTopWidth: 1,
       borderTopColor: c.cardBorder,
@@ -1086,6 +2006,162 @@ function makeStyles(t) {
       minHeight: tap,
       alignItems: 'center',
       justifyContent: 'center',
+    },
+    navBtnAdapt: {
+      paddingHorizontal: 6,
+      paddingVertical: 4,
+      borderRadius: 8,
+      minWidth: tap,
+      minHeight: tap,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    navBtnAdaptLabel: {
+      fontSize: Math.max(9, font(10)),
+      fontWeight: '600',
+      marginTop: 1,
+    },
+
+    adaptPrompt: {
+      backgroundColor: c.surface,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: c.cardBorder,
+      paddingHorizontal: 14,
+      paddingVertical: 10,
+      gap: 10,
+    },
+    adaptPromptText: {
+      fontSize: font(14),
+      fontWeight: '600',
+      color: c.textPrimary,
+      lineHeight: font(20),
+    },
+    adaptPromptActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+    },
+    adaptPromptBtnPrimary: {
+      minHeight: tap,
+      paddingHorizontal: 16,
+      borderRadius: 10,
+      backgroundColor: c.primary,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    adaptPromptBtnPrimaryText: {
+      fontSize: font(14),
+      fontWeight: '700',
+      color: c.textOnPrimary,
+    },
+    adaptPromptBtn: {
+      minHeight: tap,
+      paddingHorizontal: 12,
+      borderRadius: 10,
+      backgroundColor: c.surfaceAlt,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    adaptPromptBtnText: {
+      fontSize: font(14),
+      fontWeight: '600',
+      color: c.textPrimary,
+    },
+
+    topAdaptBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      minHeight: Math.max(tap - 4, 40),
+      paddingHorizontal: 12,
+      paddingVertical: 6,
+      borderRadius: 16,
+      backgroundColor: c.primary,
+      marginLeft: 6,
+    },
+    topAdaptBtnLabel: {
+      fontSize: font(13),
+      fontWeight: '700',
+      color: c.textOnPrimary,
+    },
+    suggestReaderBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      minHeight: Math.max(tap - 4, 40),
+      paddingHorizontal: 10,
+      paddingVertical: 6,
+      borderRadius: 16,
+      backgroundColor: c.surface,
+      borderWidth: 1,
+      borderColor: c.primary,
+      marginLeft: 4,
+    },
+    suggestReaderLabel: {
+      fontSize: font(12),
+      fontWeight: '700',
+      color: c.primary,
+    },
+    topReadBtn: {
+      minWidth: Math.max(tap - 4, 40),
+      minHeight: Math.max(tap - 4, 40),
+      alignItems: 'center',
+      justifyContent: 'center',
+      marginLeft: 2,
+    },
+    adaptBusyOverlay: {
+      position: 'absolute',
+      top: 12,
+      alignSelf: 'center',
+      left: 24,
+      right: 24,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 10,
+      backgroundColor: 'rgba(40, 30, 70, 0.92)',
+      paddingVertical: 10,
+      paddingHorizontal: 14,
+      borderRadius: 12,
+      zIndex: 8,
+    },
+    adaptBusyText: {
+      color: c.textOnPrimary,
+      fontSize: font(14),
+      fontWeight: '700',
+    },
+    // Top-right of the screen — clears dock (zIndex 25) and system nav.
+    adaptFabColumn: {
+      position: 'absolute',
+      right: 12,
+      top: Platform.OS === 'ios' ? 108 : 96,
+      alignItems: 'flex-end',
+      gap: 8,
+      zIndex: 40,
+      elevation: 40,
+    },
+    adaptFab: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      minHeight: Math.max(tap, 48),
+      paddingHorizontal: 16,
+      paddingVertical: 10,
+      borderRadius: 24,
+      backgroundColor: c.primary,
+      shadowColor: '#000',
+      shadowOpacity: 0.2,
+      shadowRadius: 10,
+      shadowOffset: { width: 0, height: 4 },
+      elevation: 40,
+    },
+    adaptFabDisabled: {
+      opacity: 0.55,
+    },
+    adaptFabLabel: {
+      fontSize: font(15),
+      fontWeight: '700',
+      color: c.textOnPrimary,
     },
 
     // Error state
@@ -1141,7 +2217,7 @@ function makeStyles(t) {
       position: 'absolute',
       left: 12,
       right: 12,
-      bottom: 76,
+      bottom: 160,
       backgroundColor: c.surface,
       borderRadius: 16,
       padding: 16,

@@ -22,12 +22,12 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { Animated, Easing, StyleSheet, Text } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { useVoiceStatus } from '@/hooks/useVoiceStatus';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import naviVoice from './NaviVoice';
 
 /**
  * The four states, in the mockup's language.
@@ -54,55 +54,17 @@ export default function VoiceStatusIndicator({ compact = false }) {
   const { tokens } = useNaviTheme();
   const { reduceMotion } = tokens;
 
-  const [status, setStatus] = useState('idle');
+  // THE SHARED HOOK, not a second copy of the subscription.
+  //
+  // This file used to install its own handlers on `naviVoice`'s callback slots,
+  // exactly as the tab bar's mic did — and whichever component unmounted last
+  // restored a stale snapshot, detaching the other. The mic froze on
+  // « J'écoute » and no amount of correcting the state logic here could have
+  // fixed it, because this component was no longer being told anything.
+  const status = useVoiceStatus();
+
   const pulse = useRef(new Animated.Value(1)).current;
   const loopRef = useRef(null);
-
-  // EVENTS, NOT A TIMER. `naviVoice` already announced speaking; the listening
-  // and thinking edges are new, and they are the two the user needed.
-  useEffect(() => {
-    const previous = {
-      onSpeakStart: naviVoice.onSpeakStart,
-      onSpeakEnd: naviVoice.onSpeakEnd,
-      onListenStart: naviVoice.onListenStart,
-      onListenEnd: naviVoice.onListenEnd,
-      onThinking: naviVoice.onThinking,
-      onIdle: naviVoice.onIdle,
-    };
-
-    naviVoice.onSpeakStart = () => {
-      previous.onSpeakStart?.();
-      setStatus('speaking');
-    };
-    naviVoice.onSpeakEnd = () => {
-      previous.onSpeakEnd?.();
-      if (naviVoice.isListening) setStatus('listening');
-      else if (naviVoice.inConversation) setStatus('thinking');
-      else setStatus('idle');
-    };
-    naviVoice.onListenStart = () => {
-      previous.onListenStart?.();
-      setStatus('listening');
-    };
-    naviVoice.onListenEnd = () => {
-      previous.onListenEnd?.();
-      if (naviVoice.isSpeaking) setStatus('speaking');
-      else if (naviVoice.inConversation) setStatus('thinking');
-      else setStatus('idle');
-    };
-    naviVoice.onThinking = () => {
-      previous.onThinking?.();
-      setStatus('thinking');
-    };
-    naviVoice.onIdle = () => {
-      previous.onIdle?.();
-      setStatus('idle');
-    };
-
-    return () => {
-      Object.assign(naviVoice, previous);
-    };
-  }, []);
 
   useEffect(() => {
     loopRef.current?.stop();

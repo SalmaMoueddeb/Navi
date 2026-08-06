@@ -69,6 +69,20 @@ def test_the_term_is_taken_from_the_message(message, expected):
     assert _extract_query(message) == expected
 
 
+def test_informations_sur_keeps_the_full_topic():
+    """
+    « Cherche des informations sur le prélèvement… » must NOT become query=informations
+    (old bug: _QUERY_TAIL_CUTS sliced on every « sur »).
+    """
+    q = _extract_query(
+        "Cherche des informations sur le prélèvement à la source de l'impôt sur le revenu"
+    )
+    assert q is not None
+    assert "prélèvement" in q.lower()
+    assert "impôt" in q.lower() or "impot" in q.lower().replace("ô", "o")
+    assert q.lower().strip() != "informations"
+
+
 def test_a_misspelling_is_preserved_exactly():
     """
     "medcin" is what the user typed and what they would have typed into the

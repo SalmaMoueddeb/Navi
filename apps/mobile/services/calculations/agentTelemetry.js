@@ -49,6 +49,8 @@ function createSessionMetrics() {
     userStops: 0,
     sessionSuccess: null,
     plannerTakeoverLogged: false,
+    lastPlanProvider: null,
+    forceVisionRetries: 0,
   };
 }
 
@@ -75,6 +77,8 @@ function emitSessionMetrics(metrics, extra = {}) {
     userRetries: metrics.userRetries,
     userStops: metrics.userStops,
     sessionSuccess: metrics.sessionSuccess,
+    plan_provider: metrics.lastPlanProvider,
+    force_vision_retry: metrics.forceVisionRetries || 0,
     ...extra,
   });
 }

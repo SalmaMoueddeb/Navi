@@ -7,13 +7,14 @@ import {
   Alert,
   Animated, Easing,
   Image,
-  KeyboardAvoidingView, PanResponder, Platform,
+  PanResponder, Platform,
   ScrollView,
   StatusBar,
   StyleSheet,
   Text, TextInput, TouchableOpacity,
   View,
 } from 'react-native';
+import { useKeyboardOffset } from '@/hooks/useKeyboardOffset';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import {
   getMessages,
@@ -70,6 +71,7 @@ export default function NaviIntakeScreen() {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
   const { colors } = tokens;
+  const keyboardOffset = useKeyboardOffset();
 
   /**
    * Hand Agent 5's full classification to the Navigator tab.
@@ -337,7 +339,15 @@ export default function NaviIntakeScreen() {
   );
 
   return (
-    <KeyboardAvoidingView style={s.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined} keyboardVerticalOffset={90}>
+    // MEASURED, NOT GUESSED. This was a KeyboardAvoidingView with
+    // `behavior={undefined}` on Android — which does nothing and defers to the
+    // manifest's adjustResize, itself changed by `edgeToEdgeEnabled` on Android
+    // 15+. So on Android nobody lifted the field and the keyboard covered what
+    // you were typing. The `keyboardVerticalOffset={90}` beside it was worse
+    // than useless: a constant calibrated on the old tab bar, while the bar now
+    // grows with "Très grand texte" — wrong by the most for the user who needs
+    // it most. `useKeyboardOffset` measures the real shortfall instead.
+    <View style={[s.container, { paddingBottom: keyboardOffset }]}>
       {/* Follows the scheme, or dark mode renders black status text on a black
           bar and the top of the screen looks empty. */}
       <StatusBar barStyle={tokens.scheme === 'dark' ? 'light-content' : 'dark-content'} />
@@ -471,7 +481,7 @@ export default function NaviIntakeScreen() {
           </TouchableOpacity>
         </View>
       </View>
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 

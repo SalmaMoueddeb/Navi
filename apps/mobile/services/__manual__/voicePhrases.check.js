@@ -30,11 +30,17 @@ const source = fs
 const sandbox = { module: {}, exports: {}, console };
 vm.createContext(sandbox);
 vm.runInContext(
-  `${source}\n;module.exports = { classifyUtterance, isStopPhrase, matchesWakePhrase, shouldTriggerWake, looksUnfinished };`,
+  `${source}\n;module.exports = { classifyUtterance, isStopPhrase, matchesWakePhrase, shouldTriggerWake, looksUnfinished, isAdaptVoiceCommand, isExplainVoiceCommand };`,
   sandbox
 );
-const { classifyUtterance, isStopPhrase, matchesWakePhrase, looksUnfinished } =
-  sandbox.module.exports;
+const {
+  classifyUtterance,
+  isStopPhrase,
+  matchesWakePhrase,
+  looksUnfinished,
+  isAdaptVoiceCommand,
+  isExplainVoiceCommand,
+} = sandbox.module.exports;
 
 let checks = 0;
 function check(label, fn) {
@@ -200,6 +206,41 @@ check('nothing heard is not "unfinished"', () => {
   for (const empty of ['', '   ', null, undefined]) {
     assert.strictEqual(looksUnfinished(empty), false, JSON.stringify(empty));
   }
+});
+
+check('voice « adapter » triggers adapt, not Agent 5', () => {
+  for (const said of ['adapter', 'adapte', 'adapte la page', 'mode lecture', 'Adapter stp']) {
+    assert.strictEqual(isAdaptVoiceCommand(said), 'adapt', said);
+  }
+});
+
+check('voice « rétablir » triggers restore', () => {
+  for (const said of ['rétablir', 'retablir la page', 'page normale', "annule l'adaptation"]) {
+    assert.strictEqual(isAdaptVoiceCommand(said), 'restore', said);
+  }
+});
+
+check('« adapter le panier » is not a bare adapt command', () => {
+  assert.strictEqual(isAdaptVoiceCommand('adapter le panier'), null);
+});
+
+check('voice « explique-moi » triggers explain', () => {
+  for (const said of [
+    'explique',
+    'explique-moi',
+    'explique moi simplement',
+    'résume simplement',
+    'résumer',
+    'résumer la page',
+    'fais un résumé',
+    'plus simplement',
+  ]) {
+    assert.strictEqual(isExplainVoiceCommand(said), true, said);
+  }
+});
+
+check('« explique le prélèvement » is not a bare explain command', () => {
+  assert.strictEqual(isExplainVoiceCommand('explique le prélèvement à la source'), false);
 });
 
 console.log(`\n${checks} checks passed.`);

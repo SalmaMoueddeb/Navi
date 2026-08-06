@@ -2,75 +2,31 @@
  * NAVI — one answer to "what is the microphone doing".
  *
  * WHY IT IS A HOOK AND NOT A COPY. Two surfaces show voice state: the docked
- * mic in the tab bar (visible on every screen) and the status chip. If they
- * subscribe separately they drift — the mic pulses while the chip says idle,
- * and the user has two contradictory answers to the one question they were
- * asking. One subscription, one state, both render it.
+ * mic in the tab bar (on every screen) and the status chip. When they each
+ * subscribed separately they drifted — and worse, they shared one callback slot
+ * on the `naviVoice` singleton, so whichever unmounted last silently detached
+ * the other's handler. The survivor froze on its last known state, which is how
+ * « J'écoute » stayed up after "stop".
  *
- * EVENTS, NOT POLLING. `naviVoice.isListening` is a getter; the previous
- * implementation read it on a 250ms timer, which lagged a quarter of a second
- * behind the thing it described and woke the app four times a second all
- * session.
+ * Now there is one subscription mechanism (`services/voice/voiceEvents`), one
+ * state, and unsubscribing removes only your own listener. Both surfaces call
+ * this hook; neither reimplements it.
  */
 
 import { useEffect, useState } from 'react';
 
-import naviVoice from '@/components/NaviVoice';
+import { currentVoiceState, subscribeVoice } from '@/services/voice/voiceEvents';
 
 /**
  * @returns {'idle'|'listening'|'thinking'|'speaking'}
  */
 export function useVoiceStatus() {
-  const [status, setStatus] = useState('idle');
+  // Seeded from the bus rather than from `'idle'`: a mic mounting during a
+  // listening session must not draw itself asleep until the next transition,
+  // which might be the end of the session.
+  const [status, setStatus] = useState(currentVoiceState);
 
-  useEffect(() => {
-    // Chained rather than replaced: `NaviVoice` hands these callbacks to
-    // whoever asks, and several places already do. Overwriting them would
-    // silently switch off somebody else's.
-    const previous = {
-      onSpeakStart: naviVoice.onSpeakStart,
-      onSpeakEnd: naviVoice.onSpeakEnd,
-      onListenStart: naviVoice.onListenStart,
-      onListenEnd: naviVoice.onListenEnd,
-      onThinking: naviVoice.onThinking,
-      onIdle: naviVoice.onIdle,
-    };
-
-    naviVoice.onSpeakStart = () => {
-      previous.onSpeakStart?.();
-      setStatus('speaking');
-    };
-    naviVoice.onSpeakEnd = () => {
-      previous.onSpeakEnd?.();
-      if (naviVoice.isListening) setStatus('listening');
-      else if (naviVoice.inConversation) setStatus('thinking');
-      else setStatus('idle');
-    };
-    naviVoice.onListenStart = () => {
-      previous.onListenStart?.();
-      setStatus('listening');
-    };
-    naviVoice.onListenEnd = () => {
-      previous.onListenEnd?.();
-      // Still in a conversation → brief "thinking" before the next turn.
-      // Session ended (stop / idle exit) → standby, never leave J'écoute up.
-      if (naviVoice.isSpeaking) setStatus('speaking');
-      else if (naviVoice.inConversation) setStatus('thinking');
-      else setStatus('idle');
-    };
-    naviVoice.onThinking = () => {
-      previous.onThinking?.();
-      setStatus('thinking');
-    };
-    naviVoice.onIdle = () => {
-      previous.onIdle?.();
-      setStatus('idle');
-    };
-
-    return () => {
-      Object.assign(naviVoice, previous);
-    };
-  }, []);
+  useEffect(() => subscribeVoice(setStatus), []);
 
   return status;
 }

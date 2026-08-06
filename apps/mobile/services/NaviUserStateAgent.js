@@ -198,6 +198,13 @@ export class NaviUserStateAgent {
     return consent;
   }
 
+  /** Last capabilities synced — used by Adapter / presentationFor. */
+  getLastCapabilities() {
+    return Array.isArray(this._lastSyncedCapabilities)
+      ? this._lastSyncedCapabilities
+      : [];
+  }
+
   setAdaptationProfile(profileId) {
     if (this._profileId === profileId) return;
     // Emit what we have first: mixing pre- and post-adaptation interaction into

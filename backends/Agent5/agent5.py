@@ -655,10 +655,34 @@ def _remember_user_text(candidate: dict, user_text: str) -> dict:
 # Mots qui introduisent un terme de recherche. On retient l'amorce qui se termine
 # le plus loin, pour que « je veux chercher X » parte après « chercher ».
 _QUERY_LEAD_INS = [
-    "cherche moi", "cherche-moi", "trouve moi", "trouve-moi", "montre moi",
-    "montre-moi", "je cherche", "je voudrais", "j'aimerais", "il me faut",
-    "je veux", "recherche", "chercher", "trouver", "cherche", "trouve",
-    "search for", "look for", "find me", "search", "find",
+    "cherche des informations",
+    "cherche des infos",
+    "renseigne-moi sur",
+    "renseigne moi sur",
+    "informations sur",
+    "des infos sur",
+    "infos sur",
+    "cherche moi",
+    "cherche-moi",
+    "trouve moi",
+    "trouve-moi",
+    "montre moi",
+    "montre-moi",
+    "je cherche",
+    "je voudrais",
+    "j'aimerais",
+    "il me faut",
+    "je veux",
+    "recherche",
+    "chercher",
+    "trouver",
+    "cherche",
+    "trouve",
+    "search for",
+    "look for",
+    "find me",
+    "search",
+    "find",
 ]
 
 # Mots vides à retirer des BORDS du terme extrait uniquement — jamais du milieu,
@@ -666,9 +690,11 @@ _QUERY_LEAD_INS = [
 _QUERY_EDGE_WORDS = {
     "un", "une", "des", "du", "de", "la", "le", "les", "d'", "l'",
     "stp", "svp", "please", "a", "an", "the", "me", "moi",
+    "informations", "information", "infos", "info",
 }
 
-# Ce qui suit ces mots n'est pas le terme cherché mais l'endroit où chercher.
+# Ce qui suit ces mots n'est pas le terme cherché mais l'endroit où chercher —
+# UNIQUEMENT si ce qui suit ressemble à un site (voir `_tail_is_destination`).
 _QUERY_TAIL_CUTS = [
     " sur ", " dans ", " chez ", " via ", " depuis ", " on ", " at ", " from ",
 ]
@@ -686,6 +712,39 @@ _QUERY_PLACEHOLDERS = {
     "quelqu'un", "quelque part", "des choses", "chose", "choses",
     "something", "anything", "stuff", "someone",
 }
+
+
+def _tail_looks_like_destination(after: str) -> bool:
+    """True when text after « sur/dans/chez » is a site, not a search topic."""
+    if not after:
+        return False
+    after_norm = _normalize(after).strip()
+    # « dans le site » / « sur ce site » — destination, not a topic.
+    if after_norm in {
+        "le site",
+        "ce site",
+        "ce site web",
+        "the site",
+        "the website",
+        "la page",
+    }:
+        return True
+    first = after.split()[0] if after.split() else after
+    token = first.strip(" ,;!?.\"'")
+    if looks_like_domain(token):
+        return True
+    # Brand destination without spaces when nothing follows (boulanger, wikipedia…).
+    rest = after[len(first) :].strip() if first else ""
+    if " " not in token and len(token) >= 3 and not rest:
+        try:
+            from capability_registry import resolve_site_alias
+
+            hint = resolve_site_alias(token)
+            if hint and hint.get("domain"):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
 
 
 def _extract_query(text: str) -> Optional[str]:
@@ -732,14 +791,24 @@ def _extract_query(text: str) -> Optional[str]:
     remainder = original[best_at:] if best_at is not None else original
 
     # « ... sur med.tn » : la destination n'est pas le terme.
+    # « ... sur le prélèvement à la source » : le sujet EST le terme — ne pas
+    # couper sur « sur » quand ce qui suit n'est pas un site.
     remainder_low = _normalize(remainder)
     for cut in _QUERY_TAIL_CUTS:
         at = remainder_low.find(cut)
-        if at != -1:
+        if at == -1:
+            continue
+        after = remainder[at + len(cut) :].strip(" ,;!?.")
+        if _tail_looks_like_destination(after):
             remainder = remainder[:at]
             remainder_low = _normalize(remainder)
+            break
 
     remainder = remainder.strip(" ,;!?.")
+    # After « cherche des informations », remainder often starts with « sur ».
+    head_words = remainder.split()
+    if head_words and _normalize(head_words[0]) == "sur":
+        remainder = " ".join(head_words[1:]).strip(" ,;!?.")
     # Un domaine seul est une destination, pas une recherche. Testé AVANT le
     # découpage : « med.tn » scindé sur le point donne « med tn », qui ne
     # ressemble plus à un domaine et passerait pour un terme de recherche.
@@ -1270,6 +1339,45 @@ la clarté est la règle de base, pas une option réservée à certains profils.
 Réponds toujours en appelant l'outil submit_task_result. Ne réponds jamais en
 texte libre.
 """
+
+# Gemini / OpenRouter / Mistral use complete_json (no tool channel). The tool line
+# above makes Kimi emit hollow stubs like {"status":" "} — replace it with an
+# explicit JSON object contract for those providers only.
+_SYSTEM_PROMPT_TOOL_TAIL = (
+    "Réponds toujours en appelant l'outil submit_task_result. Ne réponds jamais en\n"
+    "texte libre."
+)
+_SYSTEM_PROMPT_JSON_TAIL = """Réponds UNIQUEMENT avec un objet JSON valide (pas d'outil, pas de markdown),
+avec au minimum :
+  "status": "feasible" | "needs_clarification" | "infeasible",
+  "intent_type": "direct_navigation" | "specific_task" | "vague_task" | "unclear",
+  "target_site": <domaine ou null>,
+  "task_description": <type de tâche connu ou null>,
+  "parameters": {"query": <sujet cherché MOT POUR MOT, sans tronquer>},
+  "confidence": <nombre 0.0–1.0>,
+  "message_for_user": <texte ou null>,
+  "proposed_options": [],
+  "user_goal": <demande complète de l'utilisateur>,
+  "sub_goals": []
+Ne laisse jamais "status" vide.
+Pour « Cherche des informations sur X » / « infos sur X » :
+  parameters.query = X en entier (ex. « prélèvement à la source de l'impôt sur le revenu »),
+  PAS seulement « informations ». user_goal = la phrase complète.
+  sub_goals typiques : search puis open_result.
+Exemple :
+{"status":"feasible","intent_type":"specific_task","target_site":"bofip.impots.gouv.fr",
+"task_description":"search_general",
+"parameters":{"query":"prélèvement à la source de l'impôt sur le revenu"},
+"confidence":0.9,"message_for_user":null,"proposed_options":[],
+"user_goal":"Cherche des informations sur le prélèvement à la source de l'impôt sur le revenu",
+"sub_goals":[{"order":1,"action":"search","what":"rechercher","done":false},
+{"order":2,"action":"open_result","what":"ouvrir le premier résultat","done":false}]}"""
+
+SYSTEM_PROMPT_JSON = (
+    SYSTEM_PROMPT.replace(_SYSTEM_PROMPT_TOOL_TAIL, _SYSTEM_PROMPT_JSON_TAIL)
+    if _SYSTEM_PROMPT_TOOL_TAIL in SYSTEM_PROMPT
+    else f"{SYSTEM_PROMPT.rstrip()}\n\n{_SYSTEM_PROMPT_JSON_TAIL}"
+)
 
 # Shared JSON Schema for the tool's arguments -- both Anthropic and Mistral
 # use this same shape, just wrapped slightly differently in the request.
@@ -1804,7 +1912,7 @@ class Agent5:
     def _handle_with_llm(self, user_text: str, profile: dict, output_modality: str,
                          page_context: Optional[dict] = None) -> dict:
         """
-        Agent 8-shaped provider chain: Gemini JSON first, then Mistral tool-call.
+        OpenRouter Flash → Kimi → Mistral tool-call.
         Anthropic only when LLM_PROVIDER=anthropic is forced.
         """
         if self.provider == "anthropic":
@@ -1821,54 +1929,42 @@ class Agent5:
 
         if not force_mistral:
             try:
-                import gemini_client
+                import llm_chain
 
-                # While Gemini is in a 429 cooldown, skip it entirely so we
-                # do not burn another failed call before Groq.
-                if gemini_client.gemini_cooling_down():
-                    print(
-                        "[agent5] gemini skipped (cooling down after rate limit)"
-                    )
-                elif gemini_client.gemini_configured_for("agent5"):
-                    parsed = self._handle_with_gemini(
-                        user_text, profile, output_modality, page_context
-                    )
-                    provider_used = "gemini"
-                    print("[agent5] provider", {"provider": "gemini"})
-            except Exception as gemini_exc:  # noqa: BLE001
-                logger.warning(
-                    "Agent 5 Gemini failed, trying Groq then Mistral: %s",
-                    gemini_exc,
+                parsed, provider_used = llm_chain.complete_json(
+                    SYSTEM_PROMPT_JSON,
+                    self._context_user_prompt(
+                        user_text, profile, output_modality, page_context, max_chars=6000
+                    ),
+                    agent="agent5",
+                    tag="[agent5]",
+                    max_tokens=1200,
+                    order=(
+                        "openrouter_flash",
+                        "openrouter_kimi",
+                    ),
                 )
-                parsed = None
-
-        if parsed is None and not force_mistral:
-            try:
-                import groq_client
-
-                if groq_client.groq_configured_for("agent5"):
-                    parsed = self._handle_with_groq(
-                        user_text, profile, output_modality, page_context
-                    )
-                    provider_used = "groq"
-                    print("[agent5] provider", {"provider": "groq"})
-                else:
-                    print("[agent5] groq skipped (not configured)")
-            except Exception as groq_exc:  # noqa: BLE001
+                if parsed is not None:
+                    status = str(parsed.get("status") or "").strip()
+                    if status and status in VALID_STATUS:
+                        print("[agent5] provider", {"provider": provider_used})
+                    else:
+                        print(
+                            f"[agent5] {provider_used} incomplete JSON "
+                            f"(status={status!r}), trying Mistral"
+                        )
+                        parsed = None
+            except Exception as chain_exc:  # noqa: BLE001
                 logger.warning(
-                    "Agent 5 Groq failed, falling back to Mistral: %s",
-                    groq_exc,
-                )
-                print(
-                    f"[agent5] groq failed: "
-                    f"{type(groq_exc).__name__}: {groq_exc}"
+                    "Agent 5 OpenRouter cascade failed, trying Mistral: %s",
+                    chain_exc,
                 )
                 parsed = None
 
         if parsed is None:
             if not self.mistral_api_key:
                 raise RuntimeError(
-                    "Gemini/Groq failed and Mistral unavailable"
+                    "OpenRouter failed and Mistral unavailable"
                 )
             parsed = self._handle_with_mistral(
                 user_text, profile, output_modality, page_context
@@ -1887,6 +1983,8 @@ class Agent5:
         profile: dict,
         output_modality: str,
         page_context: Optional[dict] = None,
+        *,
+        max_chars: Optional[int] = None,
     ) -> str:
         context_messages = self._build_context_messages(
             user_text, profile, output_modality, page_context
@@ -1896,15 +1994,19 @@ class Agent5:
             role = msg.get("role") or "user"
             content = msg.get("content") or ""
             user_parts.append(f"[{role}]\n{content}")
-        return "\n\n".join(user_parts)
+        text = "\n\n".join(user_parts)
+        # Keep the tail (current turn matters most) when providers have tight context.
+        if max_chars and len(text) > max_chars:
+            text = "…\n" + text[-max_chars:]
+        return text
 
     def _handle_with_gemini(self, user_text: str, profile: dict, output_modality: str,
                             page_context: Optional[dict] = None) -> dict:
-        """Gemini JSON completion with the same system prompt as Mistral/Anthropic."""
+        """Gemini JSON completion — JSON-mode prompt (no tool channel)."""
         import gemini_client
 
         return gemini_client.complete_json(
-            SYSTEM_PROMPT,
+            SYSTEM_PROMPT_JSON,
             self._context_user_prompt(
                 user_text, profile, output_modality, page_context
             ),
@@ -1912,19 +2014,27 @@ class Agent5:
             agent="agent5",
         )
 
-    def _handle_with_groq(self, user_text: str, profile: dict, output_modality: str,
-                          page_context: Optional[dict] = None) -> dict:
-        """Groq JSON completion (Llama 3.3 70B) — same prompt as Gemini."""
-        import groq_client
+    def _handle_with_openrouter(self, user_text: str, profile: dict, output_modality: str,
+                                page_context: Optional[dict] = None) -> dict:
+        """OpenRouter / Kimi JSON completion — JSON-mode prompt (no tool channel)."""
+        import openrouter_client
 
-        return groq_client.complete_json(
-            SYSTEM_PROMPT,
+        parsed = openrouter_client.complete_json(
+            SYSTEM_PROMPT_JSON,
             self._context_user_prompt(
-                user_text, profile, output_modality, page_context
+                user_text, profile, output_modality, page_context, max_chars=6000
             ),
-            max_tokens=800,
+            max_tokens=1200,
             agent="agent5",
         )
+        # Hollow stubs ({"status":" "}) mean the model ignored the schema —
+        # fail the tier so Mistral can take over instead of normalizing junk.
+        status = str((parsed or {}).get("status") or "").strip()
+        if not status or status not in VALID_STATUS:
+            raise RuntimeError(
+                f"openrouter incomplete agent5 JSON (status={status!r})"
+            )
+        return parsed
 
     def _consecutive_clarifications(self) -> int:
         """How many needs_clarification results in a row just happened,

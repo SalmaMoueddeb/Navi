@@ -95,43 +95,37 @@ def _emit_reply_delta(
 
 def _stream_chat_reply(messages, buffer_for_clamp: bool, reply_chunks: list[str]):
     """
-    Stream the chat reply: Groq first when configured, else Mistral.
-
-    On Groq failure, fall back to Mistral once. Yields SSE `token` events
-    (unless buffering for the denial clamp).
+    Stream via OpenRouter Flash → Kimi, then Mistral.
     """
     try:
-        import groq_client
+        import openrouter_client
     except ImportError:
-        groq_client = None  # type: ignore
+        openrouter_client = None  # type: ignore
 
-    if groq_client is not None and groq_client.chat_uses_groq():
-        try:
-            print("[chat] provider", {"provider": "groq"})
-            for delta in groq_client.stream_chat(messages, max_tokens=1024):
-                yield from _emit_reply_delta(
-                    delta,
-                    buffer_for_clamp=buffer_for_clamp,
-                    reply_chunks=reply_chunks,
+    if openrouter_client is not None and openrouter_client.openrouter_configured():
+        for label, model_fn in (
+            ("openrouter_flash", openrouter_client.openrouter_model_flash),
+            ("openrouter_kimi", openrouter_client.openrouter_model_kimi),
+        ):
+            try:
+                print("[chat] provider", {"provider": label})
+                for delta in openrouter_client.stream_chat(
+                    messages, max_tokens=1024, model=model_fn()
+                ):
+                    yield from _emit_reply_delta(
+                        delta,
+                        buffer_for_clamp=buffer_for_clamp,
+                        reply_chunks=reply_chunks,
+                    )
+                return
+            except Exception as or_exc:  # noqa: BLE001
+                print(
+                    f"[chat] {label} failed, trying next: "
+                    f"{type(or_exc).__name__}: {or_exc}"
                 )
-            return
-        except Exception as groq_exc:  # noqa: BLE001
-            print(
-                f"[chat] groq failed, falling back to mistral: "
-                f"{type(groq_exc).__name__}: {groq_exc}"
-            )
-            reply_chunks.clear()
+                reply_chunks.clear()
 
     client = _mistral_client()
-    # THE ONE CALL THE CONCURRENCY GATE CANNOT WRAP.
-    #
-    # `mistral_client` queues `chat.complete` transparently, so the six
-    # agents that use it are covered without knowing. Streaming is different:
-    # `chat.stream` returns immediately and the work happens while this loop
-    # consumes the generator, so a wrapper around the call would release the
-    # slot before a single token had arrived. Held across the iteration
-    # instead — this is a long-lived slot, and that is correct: the model is
-    # busy for the whole of it.
     from mistral_client import mistral_slot
 
     print("[chat] provider", {"provider": "mistral"})

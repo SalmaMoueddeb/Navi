@@ -117,6 +117,10 @@ RÈGLES ABSOLUES :
    label ou placeholder matche, sinon "ask".
 6. Si tu ne vois pas comment avancer, réponds "ask" avec une question précise,
    ou "done" si la tâche semble terminée. Ne devine pas.
+   Les éléments interactifs listés font AUTORITÉ sur un résumé Agent 6 qui parle
+   d'« erreur » ou de page cassée : s'il y a un champ de recherche ou des liens
+   utiles dans ÉLÉMENTS, continue (type/click) — ne réponds PAS "ask" seulement
+   parce qu'Agent 6 a dit que la page est en erreur.
 7. Quand l'utilisateur vient de répondre à une question, sa réponse a été
    ajoutée aux paramètres autorisés. Recopie-la EXACTEMENT telle qu'elle
    apparaît dans la liste des paramètres : ne la reformate pas, ne la traduis
@@ -174,6 +178,12 @@ RÈGLES ABSOLUES :
    la liste (un élément <a> avec un href vers une page de contenu). N'utilise
    pas le champ de recherche, ne retape pas la requête : elle a déjà été
    lancée, c'est pour cela que ces résultats sont à l'écran.
+   Sur un site documentaire (ex. bofip.impots.gouv.fr, service-public.fr),
+   préfère le premier résultat de liste pertinent au bandeau de recherche.
+18. Ne re-propose JAMAIS une ref listée comme covered (historique ou section
+   RÉFS À ÉVITER). Choisis un autre produit, un lien parent, ou "navigate"
+   same-site si un href est disponible. Un overlay n'est pas un refus de
+   la tâche.
 
 Réponds uniquement avec l'objet JSON."""
 
@@ -539,6 +549,12 @@ def _normalize_history_entry(entry: dict) -> Optional[dict]:
     if changed is None:
         changed = result.get("changed")
 
+    covered_by = entry.get("coveredBy") or result.get("coveredBy")
+    covered_by_selector = (
+        entry.get("coveredBySelector") or result.get("coveredBySelector")
+    )
+    covered_by_text = entry.get("coveredByText") or result.get("coveredByText")
+
     return {
         "type": str(kind),
         "ref": None if ref is None else str(ref),
@@ -551,6 +567,9 @@ def _normalize_history_entry(entry: dict) -> Optional[dict]:
         # the planner that a scroll achieved nothing.
         "changed": changed if isinstance(changed, bool) else None,
         "question": entry.get("question") or action.get("question"),
+        "covered_by": covered_by,
+        "covered_by_selector": covered_by_selector,
+        "covered_by_text": covered_by_text,
     }
 
 
@@ -608,6 +627,15 @@ def render_history(history: Optional[list[dict]]) -> tuple[str, int, int]:
             outcome = f"refusé ({normalized['blocked']})"
         else:
             outcome = normalized["error"] or "échec"
+            if normalized["error"] == "covered":
+                cover = (
+                    normalized.get("covered_by_selector")
+                    or normalized.get("covered_by")
+                    or ""
+                )
+                cover_text = normalized.get("covered_by_text") or ""
+                detail = " ".join(p for p in (cover, cover_text) if p).strip()
+                outcome = f"covered by {detail}" if detail else "covered"
 
         lines.append(f"  {index + 1}. {normalized['type']}{target}{typed} -> {outcome}")
 
@@ -623,6 +651,7 @@ def _build_prompt(
     field_bindings: Optional[list[dict]] = None,
     conversation: Optional[list[dict]] = None,
     crawl_hints: Optional[dict] = None,
+    avoid_refs: Optional[list[str]] = None,
 ) -> str:
     parameters = "\n".join(f"  {key} = {value}" for key, value in admitted["parameters"].items())
 
@@ -880,6 +909,17 @@ def _build_prompt(
     rendered, _usable, _total = render_history(history)
     sections.append(f"ACTIONS DÉJÀ EFFECTUÉES :\n{rendered}")
 
+    avoided = [
+        str(r).strip()
+        for r in (avoid_refs or [])
+        if r is not None and str(r).strip()
+    ][:40]
+    if avoided:
+        sections.append(
+            "RÉFS À ÉVITER (déjà covered — ne les re-propose JAMAIS) : "
+            + ", ".join(avoided)
+        )
+
     sections.append("Quelle est la prochaine action ? Réponds avec un seul objet JSON.")
     return "\n\n".join(sections)
 
@@ -1127,27 +1167,28 @@ def plan_next_action(
     screenshot: Optional[str] = None,
     conversation: Optional[list[dict]] = None,
     crawl_hints: Optional[dict] = None,
+    force_screenshot: bool = False,
+    avoid_refs: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     One next action for the device to perform, or an `ask`/`done`.
 
-    Prefers Gemini when configured; falls back to Mistral on any Gemini failure.
+    Cascade lives in `llm_chain` (Gemini → Groq → Ollama → NVIDIA → Mistral).
+    `force_screenshot` skips text-only tiers so a recovery retry keeps vision.
     """
     admitted = admit_task(task)
     elements = page.get("elements") or []
 
-    import gemini_client
+    import llm_chain
     import vision_planner
 
-    can_gemini = gemini_client.gemini_configured()
-    can_mistral = bool(config.MISTRAL_API_KEY or config.get_agent_key("agent8"))
-    if not can_gemini and not can_mistral:
+    if not llm_chain.any_provider_configured("agent8"):
         return {
             "type": "error",
             "reason": "planner_unconfigured",
             "retryable": False,
             "message": "Navi ne peut pas planifier cette étape pour le moment.",
-            "why": "aucune clé LLM (GEMINI/MISTRAL)",
+            "why": "aucune clé LLM (GEMINI/OPENROUTER/OLLAMA/NVIDIA/MISTRAL)",
             "task": admitted,
         }
 
@@ -1160,8 +1201,14 @@ def plan_next_action(
         field_bindings,
         conversation=conversation,
         crawl_hints=crawl_hints,
+        avoid_refs=avoid_refs,
     )
     rendered_history, usable, total = render_history(history)
+
+    images: list[str] = []
+    shot = vision_planner.usable_screenshot(screenshot)
+    if shot:
+        images.append(shot)
 
     print(
         "[navi-agent] plan_input",
@@ -1178,7 +1225,7 @@ def plan_next_action(
             "bindings": len(field_bindings or []),
             "has_conversation": bool(conversation),
             "has_crawl_hints": bool(crawl_hints),
-            "prefer_gemini": can_gemini,
+            "force_screenshot": bool(force_screenshot),
             **vision_planner.describe_for_log(screenshot),
         },
     )
@@ -1193,57 +1240,57 @@ def plan_next_action(
             },
         )
 
-    parsed: Optional[dict] = None
-    provider = "mistral"
+    def mistral_plan(_system: str, _user: str):
+        raw = _call_mistral_planner(prompt, screenshot)
+        return _extract_json(raw)
 
-    if can_gemini:
-        try:
-            images = []
-            shot = vision_planner.usable_screenshot(screenshot)
-            if shot:
-                images.append(shot)
-            parsed = gemini_client.complete_json(
-                SYSTEM_PROMPT,
-                prompt,
-                images_b64=images or None,
-                agent="agent8",
-            )
-            provider = "gemini"
-            print("[navi-agent] plan_provider", {"provider": "gemini"})
-        except Exception as gemini_exc:  # noqa: BLE001
-            print(
-                f"[browser_planner] gemini failed, falling back to mistral: "
-                f"{type(gemini_exc).__name__}: {gemini_exc}"
-            )
-            parsed = None
+    # THE DEVICE ACTS ON THE REASON, so it has to survive the cascade. Without
+    # collecting them, every tier's exception was swallowed and a 429 arrived as
+    # `planner_unavailable` — which the client does not retry. A rate limit is
+    # worth trying again in a moment; an outage is not, and the two must stay
+    # distinguishable.
+    tier_errors: list[BaseException] = []
+    parsed, provider = llm_chain.complete_json(
+        SYSTEM_PROMPT,
+        prompt,
+        agent="agent8",
+        tag="[navi-agent]",
+        max_tokens=400,
+        images_b64=images or None,
+        mistral=mistral_plan,
+        skip_text_only=bool(force_screenshot),
+        errors=tier_errors,
+    )
 
     if parsed is None:
-        if not can_mistral:
-            return _plan_error_from_exc(
-                RuntimeError("Gemini failed and Mistral unavailable"), admitted
+        if provider == "none":
+            # The LAST tier's error, because that is the one the user waited
+            # through; the earlier ones were already recovered from.
+            cause = tier_errors[-1] if tier_errors else RuntimeError(
+                "every planner provider failed"
             )
-        try:
-            raw = _call_mistral_planner(prompt, screenshot)
-            provider = "mistral"
-            print("[navi-agent] plan_provider", {"provider": "mistral"})
-        except Exception as exc:  # noqa: BLE001
-            print(f"[browser_planner] planning failed: {type(exc).__name__}: {exc}")
-            return _plan_error_from_exc(exc, admitted)
-
-        parsed = _extract_json(raw)
-        if parsed is None:
-            return {
-                "type": "error",
-                "reason": "planner_unreadable",
-                "retryable": True,
-                "message": "Navi n'a pas compris la réponse de son planificateur. Réessayer ?",
-                "why": "réponse du modèle illisible",
-                "task": admitted,
-            }
+            return _plan_error_from_exc(cause, admitted)
+        return {
+            "type": "error",
+            "reason": "planner_unreadable",
+            "retryable": True,
+            "message": "Navi n'a pas compris la réponse de son planificateur. Réessayer ?",
+            "why": "réponse du modèle illisible",
+            "task": admitted,
+        }
 
     action = _sanitize(parsed, admitted, elements, field_bindings)
     action["task"] = admitted
     action["provider"] = provider
+    if force_screenshot:
+        action["force_vision_retry"] = True
+    print(
+        "[navi-agent] plan_provider",
+        {
+            "provider": provider,
+            "force_screenshot": bool(force_screenshot),
+        },
+    )
     print(
         "[navi-agent] plan",
         {
@@ -1256,6 +1303,7 @@ def plan_next_action(
             "has_text": bool(action.get("text")),
             "has_value": bool(action.get("value")),
             "elements": len(elements),
+            "force_vision_retry": bool(force_screenshot),
         },
     )
     return action

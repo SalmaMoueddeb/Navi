@@ -26,8 +26,6 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
-  Dimensions,
-  Keyboard,
   Platform,
   ScrollView,
   StyleSheet,
@@ -36,14 +34,17 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { STATUS_COPY, toneColor } from '@/constants/naviAgentStatus';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { tabBarClearancePx } from '@/lib/tabBarClearance';
 import {
   isAgentAwaitingUser,
   routeFor,
   submitUserTurn,
 } from '@/services/NaviBrowserConversation';
+import { useKeyboardOffset } from '@/hooks/useKeyboardOffset';
 import { claimComposer } from '@/services/naviComposerPresence';
 import { terminalActions } from '@/services/calculations/actionNarration';
 import { getMessages, isSending, subscribeMessages } from '@/services/naviChatSession';
@@ -101,10 +102,13 @@ export default function NaviChatDock({
   onAgentPause,
   onAgentResume,
   onAgentDismiss,
+  /** Extra px above the tab bar so the dock does not cover BrowserScreen Adapter. */
+  chromeLift = 0,
 }) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
-  const { colors } = tokens;
+  const { colors, minTouchTarget } = tokens;
+  const insets = useSafeAreaInsets();
 
   const [expanded, setExpanded] = useState(false);
   // Chevron always wins: even when an answer is required, the user can collapse
@@ -113,12 +117,6 @@ export default function NaviChatDock({
   const [messages, setMessages] = useState(getMessages);
   const [busy, setBusy] = useState(isSending);
   const [input, setInput] = useState('');
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
-  // The screen/window gap with NO keyboard up — status and navigation bars.
-  // Captured once at mount so the measurement above compares like with like.
-  const baseChromeRef = useRef(
-    Math.max(0, Dimensions.get('screen').height - Dimensions.get('window').height)
-  );
   const [listening, setListening] = useState(false);
   const [micNotice, setMicNotice] = useState(null);
   const scrollRef = useRef(null);
@@ -127,41 +125,10 @@ export default function NaviChatDock({
   const agentActive = agentIsActive(agentState);
   const live = agentIsLive(agentState);
 
-  // THE KEYBOARD, MEASURED BY OVERLAP (not height − chrome guess).
-  //
-  // The sheet is absolutely positioned, so KeyboardAvoidingView cannot lift it.
-  // `endCoordinates.screenY` is where the keyboard meets the screen; anything
-  // of our window below that line is covered. That stays correct with
-  // edge-to-edge, adjustResize, and the in-between Android 15 behaviour —
-  // the old (screen − window − baseChrome) subtraction often under-counted and
-  // left the composer under the keyboard.
-  useEffect(() => {
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-
-    const onShow = Keyboard.addListener(showEvent, (e) => {
-      const { height: windowH } = Dimensions.get('window');
-      const keyboardTop = e.endCoordinates?.screenY;
-      let overlap = 0;
-      if (typeof keyboardTop === 'number' && Number.isFinite(keyboardTop)) {
-        overlap = Math.max(0, Math.round(windowH - keyboardTop));
-      } else {
-        // Fallback when screenY is missing (rare): compensate only what resize
-        // did not already absorb.
-        const keyboard = e.endCoordinates?.height || 0;
-        const { height: screenH } = Dimensions.get('screen');
-        const alreadyHandled = Math.max(0, screenH - windowH - baseChromeRef.current);
-        overlap = Math.max(0, keyboard - alreadyHandled);
-      }
-      setKeyboardHeight(overlap);
-    });
-
-    const onHide = Keyboard.addListener(hideEvent, () => setKeyboardHeight(0));
-    return () => {
-      onShow.remove();
-      onHide.remove();
-    };
-  }, []);
+  // The same hook the Navi tab uses. The overlap measurement below was written
+  // here first and moved out unchanged — one of the two composers being right
+  // and the other wrong is how this bug stayed hidden.
+  const keyboardHeight = useKeyboardOffset();
 
   useEffect(() => {
     const unsubscribe = subscribeMessages((next) => {
@@ -388,9 +355,12 @@ export default function NaviChatDock({
     </View>
   );
 
-  // Above the tab bar when the keyboard is down; flush above the keyboard when up.
+  // Same footprint as BrowserScreen / NaviTabBar — no double gap.
+  const tabBarClearance = tabBarClearancePx(minTouchTarget, insets.bottom);
   const floatingBottom =
-    keyboardHeight > 0 ? keyboardHeight : Platform.OS === 'ios' ? 88 : 68;
+    keyboardHeight > 0
+      ? keyboardHeight
+      : tabBarClearance + Math.max(0, chromeLift);
 
   const renderVoiceChrome = (floating) => (
     <View
@@ -544,7 +514,7 @@ export default function NaviChatDock({
         style={[
           s.bigMic,
           listening && s.bigMicActive,
-          agentActive && live && !awaitingUserAnswer && s.bigMicCompact,
+          s.bigMicCompact,
         ]}
         onPress={toggleMic}
         accessibilityRole="button"
@@ -553,12 +523,12 @@ export default function NaviChatDock({
       >
         <Ionicons
           name={listening ? 'radio-outline' : 'mic'}
-          size={agentActive && live && !awaitingUserAnswer ? 22 : 28}
+          size={22}
           color={colors.textOnPrimary}
         />
-        {!(agentActive && live && !awaitingUserAnswer) ? (
-          <Text style={s.bigMicLabel}>{listening ? 'J’écoute…' : 'Parler à Navi'}</Text>
-        ) : null}
+        <Text style={s.bigMicLabel} numberOfLines={1}>
+          {listening ? 'J’écoute…' : 'Parler'}
+        </Text>
       </TouchableOpacity>
 
       {floating && awaitingUserAnswer ? renderCompactAnswer() : null}
@@ -678,62 +648,64 @@ function makeStyles(t) {
       left: 12,
       right: 12,
       backgroundColor: c.surface,
-      borderRadius: 18,
+      borderRadius: 14,
       borderWidth: 1,
       borderColor: c.cardBorder,
-      paddingBottom: 12,
+      paddingBottom: 4,
       shadowColor: '#000',
-      shadowOpacity: 0.15,
-      shadowRadius: 12,
-      shadowOffset: { width: 0, height: 4 },
+      shadowOpacity: 0.1,
+      shadowRadius: 6,
+      shadowOffset: { width: 0, height: 2 },
       elevation: 8,
       zIndex: 25,
     },
     voiceChrome: {
       borderBottomWidth: 1,
       borderBottomColor: c.cardBorder,
-      paddingBottom: 10,
+      paddingBottom: 4,
     },
     voiceStatusRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 8,
-      paddingHorizontal: 14,
-      paddingTop: 12,
-      paddingBottom: 8,
-      minHeight: tap,
+      gap: 6,
+      paddingHorizontal: 10,
+      paddingTop: 4,
+      paddingBottom: 2,
+      minHeight: Math.min(tap, 32),
     },
-    voiceStatusText: { flex: 1, fontSize: font(14), color: c.textPrimary, fontWeight: '600' },
+    voiceStatusText: { flex: 1, fontSize: font(12), color: c.textPrimary, fontWeight: '600' },
     dragHandle: {
       alignSelf: 'center',
-      width: 36,
-      height: 4,
+      width: 32,
+      height: 3,
       borderRadius: 2,
       backgroundColor: c.cardBorder,
-      marginTop: 8,
-      marginBottom: 2,
+      marginTop: 4,
+      marginBottom: 0,
     },
     bigMic: {
-      marginHorizontal: 14,
-      marginTop: 8,
+      marginHorizontal: 10,
+      marginTop: 2,
       minHeight: Math.max(tap + 8, 56),
-      borderRadius: 16,
+      borderRadius: 14,
       backgroundColor: c.primary,
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
-      gap: 10,
+      gap: 8,
     },
     bigMicCompact: {
-      minHeight: Math.max(tap, 44),
-      marginTop: 6,
-      borderRadius: 14,
+      minHeight: Math.max(Math.min(tap, 40), 36),
+      marginTop: 2,
+      marginBottom: 2,
+      borderRadius: 10,
+      gap: 6,
     },
     bigMicActive: { backgroundColor: c.error },
     bigMicLabel: {
       color: c.textOnPrimary,
       fontWeight: '700',
-      fontSize: font(16),
+      fontSize: font(13),
     },
 
     sheet: {

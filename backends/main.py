@@ -20,7 +20,7 @@ import agent4_runtime  # noqa: E402
 import agent6_runtime  # noqa: E402
 import config  # noqa: E402
 from navi_client import set_navi_client  # noqa: E402
-from routers import browser, capabilities, chat, profile, voice, web  # noqa: E402
+from routers import browser, capabilities, chat, profile, scan, voice, web  # noqa: E402
 from starlette.middleware.base import BaseHTTPMiddleware  # noqa: E402
 
 
@@ -52,6 +52,7 @@ app.include_router(capabilities.router)
 app.include_router(web.router)
 app.include_router(browser.router)
 app.include_router(voice.router)
+app.include_router(scan.router)
 
 
 def _probe(module_name: str, attribute: str) -> dict:

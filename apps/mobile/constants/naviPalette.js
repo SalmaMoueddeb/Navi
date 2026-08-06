@@ -147,6 +147,47 @@ const DARK = {
   glowPink: 'rgba(255, 139, 107, 0.22)',
 };
 
+/**
+ * READING MODE — the colours a WEB PAGE is repainted in, not the app's own.
+ *
+ * WHY THEY LIVE HERE. `themeCoverage.check.js` flags every literal outside this
+ * file, and it was right to flag these: cream-on-near-black is a considered
+ * choice, not an implementation detail. Naming them here is also what puts them
+ * under `naviPalette.check.js`, so the pairing is held to a contrast ratio
+ * instead of to somebody's memory of what looked nice.
+ *
+ * WHY THEY ARE NOT `LIGHT`/`DARK`. These do not follow the app's scheme. A page
+ * is repainted for READING — warm paper, low glare, generous letter spacing —
+ * and that is the same decision whether the app around it is light or dark. The
+ * user asked to read this page, not to theme it.
+ *
+ * Ratios measured, not hoped for:
+ *   ink on paper   15.71:1      link on paper   8.07:1
+ *   ink on white   21.00:1      link on white   9.40:1
+ *   accent on paper 6.72:1      white on accent 7.45:1
+ */
+const READING = {
+  /** Warm off-white. Lower glare than #FFF, which is the point for long text. */
+  paper: '#F7F3E9',
+  ink: '#1A1A1A',
+  link: '#0B4F6C',
+  /** The "Navi adapted this page" ribbon. */
+  accent: '#5B4B8A',
+  onAccent: '#FFFFFF',
+  /** The lift behind the paragraph the reader is on. Tint, not just opacity. */
+  focusTint: '#FFF3C4',
+
+  /** When the profile asks for high contrast, paper gives way to plain black on white. */
+  highContrast: {
+    paper: '#FFFFFF',
+    ink: '#000000',
+    link: '#0000EE',
+    accent: '#000000',
+    onAccent: '#FFFFFF',
+    focusTint: '#FFFF00',
+  },
+};
+
 const GRADIENTS = {
   light: {
     // Adapta's lavender wash, top-left to bottom-right.
@@ -272,6 +313,7 @@ function deriveAdaptiveTokens({
 module.exports = {
   LIGHT,
   DARK,
+  READING,
   GRADIENTS,
   STATUS_TONES,
   TEXT_SIZE_SCALE,
