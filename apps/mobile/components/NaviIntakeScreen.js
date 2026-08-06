@@ -1,5 +1,5 @@
 import { NaviRadii } from '@/constants/naviDesignSystem';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { submitUserTurn } from '@/services/NaviBrowserConversation';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
@@ -652,7 +652,8 @@ const SUGGESTIONS = [
  * of the conversation is at 22.
  */
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap, fonts: f } = t;
+  const naviType = buildNaviType(f);
   const control = Math.max(38, tap * 0.86);
 
   return StyleSheet.create({
@@ -665,9 +666,9 @@ function makeStyles(t) {
       paddingHorizontal: 18, paddingTop: Platform.OS === 'ios' ? 54 : 38, paddingBottom: 14,
     },
     hLeft: { flex: 1 },
-    hName: { ...NaviType.displaySm, fontSize: font(17), color: c.textPrimary },
+    hName: { ...naviType.displaySm, fontSize: font(17), color: c.textPrimary },
     hStatusText: {
-      ...NaviType.captionSm, fontSize: font(11.5), color: c.textMuted, marginTop: 1,
+      ...naviType.captionSm, fontSize: font(11.5), color: c.textMuted, marginTop: 1,
     },
     hRight: { flexDirection: 'row', gap: 8 },
     headerBtn: {
@@ -683,18 +684,18 @@ function makeStyles(t) {
       paddingHorizontal: 14, minHeight: Math.max(34, tap * 0.7), borderRadius: NaviRadii.pill,
       backgroundColor: sf.glassStrong, borderWidth: StyleSheet.hairlineWidth * 2, borderColor: sf.glassStrongBorder,
     },
-    zoomPillText: { fontFamily: NaviFonts.bold, fontSize: font(12), color: c.accent },
+    zoomPillText: { fontFamily: f.bold, fontSize: font(12), color: c.accent },
 
     // `paddingBottom` is supplied by the caller: it tracks the dock, which moves
     // with the keyboard, so it cannot be a constant here.
     bodyC: { paddingHorizontal: 18, paddingTop: 4 },
     hero: { alignItems: 'center', paddingTop: 12 },
     heroTitle: {
-      ...NaviType.displayLg, fontSize: font(27), lineHeight: font(30),
+      ...naviType.displayLg, fontSize: font(27), lineHeight: font(30),
       color: c.textPrimary, marginTop: 10,
     },
     heroSub: {
-      ...NaviType.body, fontSize: font(15), lineHeight: font(23),
+      ...naviType.body, fontSize: font(15), lineHeight: font(23),
       color: c.textSecondary, textAlign: 'center', marginTop: 8,
     },
 
@@ -708,8 +709,8 @@ function makeStyles(t) {
     previewRow: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 10 },
     previewImg: { width: 52, height: 52, borderRadius: NaviRadii.sm },
     previewInfo: { flex: 1 },
-    previewLabel: { fontFamily: NaviFonts.bold, fontSize: font(13), color: c.textPrimary },
-    previewHint: { fontFamily: NaviFonts.regular, fontSize: font(11), color: c.textMuted, marginTop: 2 },
+    previewLabel: { fontFamily: f.bold, fontSize: font(13), color: c.textPrimary },
+    previewHint: { fontFamily: f.regular, fontSize: font(11), color: c.textMuted, marginTop: 2 },
     previewClose: { padding: 4 },
 
     composerShell: {
@@ -725,7 +726,7 @@ function makeStyles(t) {
       justifyContent: 'center', alignItems: 'center',
     },
     input: {
-      flex: 1, fontFamily: NaviFonts.medium, fontSize: font(14.5),
+      flex: 1, fontFamily: f.medium, fontSize: font(14.5),
       color: c.textPrimary, paddingVertical: 9, maxHeight: font(110),
     },
     actionDisc: {

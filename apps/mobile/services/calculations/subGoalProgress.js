@@ -64,7 +64,8 @@ function sameOrigin(url, site) {
 }
 
 /** A URL that is a search / results page rather than a piece of content. */
-const SEARCH_URL_RE = /[?&](q|query|search|s|k|text|recherche)=|\/search|\/recherche|special:search/i;
+const SEARCH_URL_RE =
+  /[?&](q|query|search|s|k|text|recherche)=|\/search\/result|\/search|\/recherche|special:search/i;
 
 function looksLikeSearchUrl(url) {
   return SEARCH_URL_RE.test(String(url || ''));
@@ -127,8 +128,7 @@ function isStepComplete(goal, context) {
 
     case 'search': {
       if (!submitted) return false;
-      // The page has to have responded to it. `changed` alone would accept a
-      // failed submit that re-rendered the same form.
+      if (looksLikeSearchUrl(afterUrl)) return true;
       const moved = pagePath(beforeUrl) !== pagePath(afterUrl) || queryPart(afterUrl);
       if (state) return state === 'results' || state === 'article';
       // No Agent 6: page moved after submit means the search took effect — even

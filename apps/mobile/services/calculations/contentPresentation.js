@@ -133,4 +133,16 @@ function valueOf(capabilities, name) {
 
 module.exports = {
   presentationFor,
+  /** Cap presentation when adaptation overlap signals a dense layout (BOFIP). */
+  capDenseSitePresentation(presentation, { overlapPairs = 0, keptRatio = 1 } = {}) {
+    const p = { ...presentation };
+    const overlaps = Number(overlapPairs) || 0;
+    const kept = keptRatio == null ? 1 : Number(keptRatio);
+    if (overlaps >= 3 || (kept < 0.85 && overlaps >= 1)) {
+      p.maxFontScale = 1.15;
+      p.lineHeight = Math.min(Number(p.lineHeight) || 1.65, 1.55);
+      p.denseSite = true;
+    }
+    return p;
+  },
 };

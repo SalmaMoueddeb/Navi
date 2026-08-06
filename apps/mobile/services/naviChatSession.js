@@ -217,6 +217,40 @@ export function appendMessage(message) {
   return next.length - 1;
 }
 
+const VOICE_READ_QUESTION = 'Voulez-vous que je le lise à voix haute ?';
+
+/**
+ * Show a heading outline in the dock and ask before TTS (no auto-read).
+ *
+ * @param {string} outline formatted multi-line outline
+ * @returns {{ outlineIndex: number, promptIndex: number }|null}
+ */
+export function presentPageOutlineInChat(outline) {
+  const text = String(outline || '').trim();
+  if (!text) return null;
+  const outlineIndex = appendMessage({
+    role: 'navi',
+    text,
+    hideSpeakButton: true,
+  });
+  const promptIndex = appendMessage({
+    role: 'navi',
+    text: VOICE_READ_QUESTION,
+    voiceReadPrompt: true,
+    voiceReadText: text,
+  });
+  return { outlineIndex, promptIndex };
+}
+
+export function dismissVoiceReadPrompt(promptIndex, { spoke = false } = {}) {
+  if (promptIndex < 0 || promptIndex >= messages.length) return;
+  const patch = { voiceReadPrompt: false };
+  if (!spoke) {
+    patch.text = 'D’accord — le sommaire reste dans la conversation.';
+  }
+  updateMessage(promptIndex, patch);
+}
+
 export function updateMessage(index, patch) {
   if (index < 0 || index >= messages.length) return;
   const next = [...messages];

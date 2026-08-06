@@ -30,7 +30,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Image, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import { markdownToPlainText } from '@/services/calculations/markdown';
 import { isGroupedError } from '@/services/calculations/errorGrouping';
@@ -55,6 +54,8 @@ export default function NaviMessageBubble({
   compact = false,
   onConfirm,
   onReject,
+  onVoiceReadYes,
+  onVoiceReadNo,
   onPickOption,
   onOpenTask,
   /** When true, hide re-admit — an agent is already driving the WebView. */
@@ -113,6 +114,9 @@ export default function NaviMessageBubble({
   // A confirmation is only answerable when there is something concrete to say
   // yes to. Without a site, "Oui, vas-y" would confirm nothing.
   const showConfirm = status === 'needs_clarification' && !!task?.target_site;
+  const showVoiceRead = isNavi && message.voiceReadPrompt && message.voiceReadText;
+  const showSpeakButton =
+    isNavi && !awaitingFirstToken && !message.hideSpeakButton && !message.voiceReadPrompt;
 
   // Who is speaking is carried by two channels the design gives for free —
   // which side the bubble sits on, and whether it is frosted glass or the brand
@@ -203,7 +207,7 @@ export default function NaviMessageBubble({
           />
         )}
 
-        {isNavi && !awaitingFirstToken && (
+        {showSpeakButton && (
           <TouchableOpacity
             style={[s.speakBtn, { minHeight: tokens.minTouchTarget / 1.5 }]}
             onPress={() => naviVoice.chatResponse(message.text)}
@@ -213,6 +217,29 @@ export default function NaviMessageBubble({
             <Ionicons name="volume-medium" size={15} color={colors.accent} />
             <Text style={s.speakBtnText}>Lis-le moi</Text>
           </TouchableOpacity>
+        )}
+
+        {showVoiceRead && (
+          <View style={s.confirmRow}>
+            <TouchableOpacity
+              style={[s.confirmBtn, s.confirmYes, { minHeight: tokens.minTouchTarget }]}
+              onPress={() => onVoiceReadYes?.(message.voiceReadText, message)}
+              accessibilityRole="button"
+              accessibilityLabel="Oui, lire à voix haute"
+            >
+              <Ionicons name="volume-high" size={18} color={colors.textOnPrimary} />
+              <Text style={s.confirmYesText}>Oui</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[s.confirmBtn, s.confirmNo, { minHeight: tokens.minTouchTarget }]}
+              onPress={() => onVoiceReadNo?.(message)}
+              accessibilityRole="button"
+              accessibilityLabel="Non, ne pas lire"
+            >
+              <Ionicons name="close" size={18} color={colors.textPrimary} />
+              <Text style={s.confirmNoText}>Non</Text>
+            </TouchableOpacity>
+          </View>
         )}
 
         {/* Agent 5 asked something. Two buttons beat typing "oui" — especially
@@ -344,7 +371,7 @@ export default function NaviMessageBubble({
  * is talking, which is why the avatar and the "Navi" caption are gone.
  */
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font } = t;
+  const { colors: c, surfaces: sf, font, fonts: f } = t;
   return StyleSheet.create({
     msgRow: { flexDirection: 'row', marginBottom: 12 },
     naviRow: { justifyContent: 'flex-start' },
@@ -403,7 +430,7 @@ function makeStyles(t) {
       borderWidth: StyleSheet.hairlineWidth * 2,
       borderColor: sf.glassSoftBorder,
     },
-    speakBtnText: { fontFamily: NaviFonts.bold, fontSize: font(12), color: c.accent },
+    speakBtnText: { fontFamily: f.bold, fontSize: font(12), color: c.accent },
 
     confirmRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
     confirmBtn: {
@@ -415,13 +442,13 @@ function makeStyles(t) {
       borderRadius: NaviRadii.pill,
     },
     confirmYes: { backgroundColor: c.primary },
-    confirmYesText: { fontFamily: NaviFonts.bold, color: c.textOnPrimary, fontSize: font(14) },
+    confirmYesText: { fontFamily: f.bold, color: c.textOnPrimary, fontSize: font(14) },
     confirmNo: {
       backgroundColor: sf.glassSoft,
       borderWidth: StyleSheet.hairlineWidth * 2,
       borderColor: sf.glassSoftBorder,
     },
-    confirmNoText: { fontFamily: NaviFonts.semibold, color: c.textPrimary, fontSize: font(14) },
+    confirmNoText: { fontFamily: f.semibold, color: c.textPrimary, fontSize: font(14) },
 
     optionsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
     optionChip: {
@@ -432,7 +459,7 @@ function makeStyles(t) {
       borderWidth: StyleSheet.hairlineWidth * 2,
       borderColor: sf.glassSoftBorder,
     },
-    optionChipText: { fontFamily: NaviFonts.semibold, color: c.textPrimary, fontSize: font(13.5) },
+    optionChipText: { fontFamily: f.semibold, color: c.textPrimary, fontSize: font(13.5) },
 
     webTaskBtn: {
       flexDirection: 'row',
@@ -444,10 +471,10 @@ function makeStyles(t) {
       borderRadius: NaviRadii.pill,
       backgroundColor: c.primary,
     },
-    webTaskBtnText: { fontFamily: NaviFonts.bold, color: c.textOnPrimary, fontSize: font(14) },
+    webTaskBtnText: { fontFamily: f.bold, color: c.textOnPrimary, fontSize: font(14) },
     webTaskStartedHint: {
       marginTop: 10,
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13),
       color: c.accent,
     },

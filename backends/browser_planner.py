@@ -1124,7 +1124,14 @@ def _sanitize_shape(
     result: dict[str, Any] = {"type": action_type, "ref": ref, "why": action.get("why")}
 
     if action_type == "type":
-        result["text"] = action.get("text")
+        text = action.get("text")
+        task = admitted.get("task_description") or admitted.get("taskDescription")
+        params = admitted.get("parameters") if isinstance(admitted.get("parameters"), dict) else {}
+        query = params.get("query") if isinstance(params.get("query"), str) else None
+        if task == "search_general" and query and str(query).strip():
+            result["text"] = str(query).strip()
+        else:
+            result["text"] = text
     elif action_type in ("select", "openAndPick"):
         result["value"] = action.get("value")
 

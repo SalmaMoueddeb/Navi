@@ -227,7 +227,52 @@ def _whitelist_css(raw: Any) -> str:
     return f"main, article, [role='main'] {{ {body} !important; }}"[:MAX_CSS_CHARS]
 
 
-def sanitize_adaptation(parsed: Any, offered: Optional[set[str]] = None) -> dict:
+MAX_SUMMARY_LINES = 7
+MAX_OUTLINE_HEADINGS = 7
+
+
+def _clamp_summary_lines(text: str) -> str:
+    """Keep simplifiedSummary within 7 lines for digest display."""
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    if len(lines) <= MAX_SUMMARY_LINES:
+        return "\n".join(lines) if lines else ""
+    return "\n".join(lines[:MAX_SUMMARY_LINES])
+
+
+def build_page_outline(structure: dict[str, Any]) -> list[str]:
+    """
+    Major headings (h1–h3) for on-demand explain — no LLM, no body text.
+    """
+    if not isinstance(structure, dict):
+        return []
+    title = str(structure.get("title") or "").strip().lower()
+    raw = structure.get("headings")
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        text = str(item or "").strip()
+        if len(text) < 3:
+            continue
+        key = text.lower()
+        if key in seen:
+            continue
+        if title and key == title:
+            continue
+        seen.add(key)
+        out.append(text[:200])
+        if len(out) >= MAX_OUTLINE_HEADINGS:
+            break
+    return out
+
+
+def sanitize_adaptation(
+    parsed: Any,
+    offered: Optional[set[str]] = None,
+    *,
+    page_outline: Optional[list[str]] = None,
+) -> dict:
     """A model's proposal, reduced to what may safely be injected."""
     data = parsed if isinstance(parsed, dict) else {}
 
@@ -244,7 +289,9 @@ def sanitize_adaptation(parsed: Any, offered: Optional[set[str]] = None) -> dict
 
     return {
         # ~7 spoken lines ≈ 900–1400 chars; keep headroom without essays.
-        "simplifiedSummary": str(data.get("simplifiedSummary") or "").strip()[:1600],
+        "simplifiedSummary": _clamp_summary_lines(
+            str(data.get("simplifiedSummary") or "").strip()
+        )[:1600],
         "readingLevel": level,
         "layout": {
             "columns": columns,
@@ -256,6 +303,7 @@ def sanitize_adaptation(parsed: Any, offered: Optional[set[str]] = None) -> dict
         "elementsToHideSelectors": _safe_hide_selectors(
             data.get("elementsToHideSelectors"), offered
         ),
+        "pageOutline": list(page_outline or []),
     }
 
 
@@ -425,4 +473,6 @@ def adapt_page(
     # `parsed is None` — every provider down — is a page left alone, not an
     # error. `sanitize_adaptation` turns it into an empty-but-valid adaptation,
     # and the device still applies its deterministic clutter pass on top.
-    return sanitize_adaptation(parsed, offered=offered)
+    outline = build_page_outline(structure)
+    result = sanitize_adaptation(parsed, offered=offered, page_outline=outline)
+    return result

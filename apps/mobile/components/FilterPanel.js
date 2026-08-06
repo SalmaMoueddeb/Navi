@@ -14,7 +14,7 @@ import {
 } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 
 const RATING_OPTIONS = [
@@ -205,7 +205,8 @@ export default function FilterPanel({
  * them.
  */
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap, fonts: f } = t;
+  const naviType = buildNaviType(f);
   return StyleSheet.create({
     backdrop: {
       flex: 1,
@@ -231,7 +232,7 @@ function makeStyles(t) {
       borderBottomColor: sf.hairline,
     },
     title: {
-      ...NaviType.displaySm,
+      ...naviType.displaySm,
       fontSize: font(17),
       color: c.textPrimary,
     },
@@ -246,7 +247,7 @@ function makeStyles(t) {
       paddingTop: 14,
     },
     section: {
-      ...NaviType.eyebrow,
+      ...naviType.eyebrow,
       color: c.accent,
       marginTop: 14,
       marginBottom: 9,
@@ -271,12 +272,12 @@ function makeStyles(t) {
       borderColor: c.primary,
     },
     chipText: {
-      fontFamily: NaviFonts.semibold,
+      fontFamily: f.semibold,
       fontSize: font(13),
       color: c.textSecondary,
     },
     chipTextActive: {
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       color: c.textOnPrimary,
     },
     footer: {
@@ -296,7 +297,7 @@ function makeStyles(t) {
       justifyContent: 'center',
     },
     resetText: {
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(14),
       color: c.textSecondary,
     },
@@ -309,7 +310,7 @@ function makeStyles(t) {
       justifyContent: 'center',
     },
     applyText: {
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(14),
       color: c.textOnPrimary,
     },

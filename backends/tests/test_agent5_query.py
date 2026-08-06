@@ -62,6 +62,7 @@ def feasible(**overrides):
         ("il me faut un médecin généraliste", "médecin généraliste"),
         ("dentiste stp", "dentiste"),
         ("je cherche un sac à dos sur decathlon", "sac à dos"),
+        ("Chercher sur mise à jour des impôts", "mise à jour des impôts"),
         ("search for a laptop on amazon", "laptop"),
     ],
 )
@@ -120,6 +121,15 @@ def test_a_query_the_model_supplied_is_kept(agent):
         feasible(parameters={"query": "cardiologue"}), "cherche un cardiologue"
     )
     assert result["parameters"]["query"] == "cardiologue"
+
+
+def test_model_query_with_command_prefix_is_re_extracted(agent):
+    message = "Chercher sur mise à jour des impôts"
+    payload = feasible(parameters={"query": message})
+    payload["user_goal"] = message
+    result = _ensure_query(payload, message)
+    assert result["parameters"]["query"] == "mise à jour des impôts"
+    assert result["parameters"]["query"] in message
 
 
 def test_a_search_with_no_term_asks_instead_of_launching(agent):

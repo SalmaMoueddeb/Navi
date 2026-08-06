@@ -60,7 +60,9 @@ import {
 import NaviReaderView from '@/components/NaviReaderView';
 import { agentIsBusy } from '@/services/calculations/agentBusy';
 import { tabBarClearancePx } from '@/lib/tabBarClearance';
-import { presentationFor } from '@/services/calculations/contentPresentation';
+import { presentationFor, capDenseSitePresentation } from '@/services/calculations/contentPresentation';
+import { clampLines } from '@/services/calculations/resultDigest';
+import { formatOutline, outlineFromClutter } from '@/services/calculations/pageOutline';
 import { adaptLog, adaptWarn } from '@/services/adaptLog';
 import { estimateStepBudget } from '@/services/calculations/estimateStepBudget';
 import { isMainDocumentHttpFailure } from '@/services/calculations/mainDocumentError';
@@ -70,6 +72,7 @@ import { NaviBrowserAgent } from '@/services/NaviBrowserAgent';
 import { registerBrowserHost, submitUserTurn } from '@/services/NaviBrowserConversation';
 import {
   appendMessage,
+  presentPageOutlineInChat,
   isVoiceConversation,
   clearWebTasksStarted,
   markWebTasksStarted,
@@ -78,7 +81,7 @@ import {
 } from '@/services/naviChatSession';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { subscribePendingTask, takePendingTask } from '@/services/naviTaskHandoff';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import NaviChatDock from './NaviChatDock';
 import NaviErrorRecovery from './NaviErrorRecovery';
@@ -146,7 +149,7 @@ function parseInput(input) {
 // ── Main Component ─────────────────────────
 
 export default function BrowserScreen() {
-  const { tokens } = useNaviTheme();
+  const { tokens, setContentFontFamily } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
   const { colors, minTouchTarget } = tokens;
   const windowSize = useWindowDimensions();
@@ -192,6 +195,10 @@ export default function BrowserScreen() {
   const [suggestReader, setSuggestReader] = useState(false);
   /** Text the "Lire" button speaks after Adapter (summary or fallback). */
   const [adaptReadText, setAdaptReadText] = useState('');
+  const adaptReadTextRef = useRef('');
+  const adaptSummaryRef = useRef('');
+  const [adaptToast, setAdaptToast] = useState(null);
+  const [adaptOverlapPairs, setAdaptOverlapPairs] = useState(0);
   // "You usually adapt this site." A hint on the button, never an action.
   const [adaptationSuggested, setAdaptationSuggested] = useState(false);
   /** Explicit Oui/Non/Plus tard banner after the page finishes loading. */
@@ -240,6 +247,9 @@ export default function BrowserScreen() {
   /** Last injected adaptation script — re-applied after a full document load. */
   const lastAdaptationScriptRef = useRef(null);
   const adaptationOnRef = useRef(false);
+  useEffect(() => {
+    adaptReadTextRef.current = adaptReadText;
+  }, [adaptReadText]);
   useEffect(() => {
     currentUrlRef.current = currentUrl;
   }, [currentUrl]);
@@ -555,6 +565,9 @@ export default function BrowserScreen() {
               }
             })(),
           });
+          if (typeof payload.overlapPairs === 'number') {
+            setAdaptOverlapPairs(payload.overlapPairs);
+          }
           if (payload.suggestReader) {
             setSuggestReader(true);
             adaptLog('suggest_reader', {
@@ -757,42 +770,6 @@ export default function BrowserScreen() {
   }, [speakingBlock]);
 
   /**
-   * "Explain this page."
-   *
-   * Explicitly user-initiated. `analyzePage` redacts before anything leaves the
-   * device and refuses to send at all if the redaction did not hold, so the
-   * failure path here is a plain message rather than a partial send.
-   */
-  const handleExplainPage = useCallback(async () => {
-    if (isAnalyzing) return;
-    setIsAnalyzing(true);
-    setPageSummary(null);
-    try {
-      const snapshot = await captureSnapshot('analysis');
-      if (!snapshot || snapshot.error || !snapshot.html) {
-        setPageSummary({
-          error:
-            'Navi n’a pas pu se brancher sur cette page pour l’expliquer. Vous pouvez continuer à la main.',
-        });
-        return;
-      }
-
-      const result = await analyzePage(snapshot);
-      if (result.ok) {
-        setPageSummary({ summary: result.analysis?.page_summary || null });
-      } else if (result.reason === 'redaction_incomplete') {
-        setPageSummary({
-          error: 'Cette page contient des informations sensibles. Navi ne l’envoie pas.',
-        });
-      } else {
-        setPageSummary({ error: 'L’explication n’est pas disponible pour le moment.' });
-      }
-    } finally {
-      setIsAnalyzing(false);
-    }
-  }, [captureSnapshot, isAnalyzing]);
-
-  /**
    * Rewrite this page around the user — on demand, and undoable.
    *
    * NEVER AUTOMATIC, and the button is the whole reason: a page that
@@ -804,27 +781,127 @@ export default function BrowserScreen() {
    * has to be able to click. The two cannot be on the page at once, which is
    * documented at `naviInjectedScripts.js:8-13` and enforced here.
    */
-  const readingPresentation = useCallback(() => {
+  const readingPresentation = useCallback((fontFamilyOverride) => {
     const caps = getSharedNaviUserStateAgent()?.getLastCapabilities?.() || [];
-    const base = presentationFor({ ...tokens, capabilities: caps, fontFamily: adaptFontFamily });
+    const font =
+      fontFamilyOverride && fontFamilyOverride !== 'system'
+        ? fontFamilyOverride
+        : adaptFontFamily;
+    const base = presentationFor({ ...tokens, capabilities: caps, fontFamily: font });
     const scale = Math.min(2, Math.max(1, (base.fontScale || 1) + adaptFontScaleOffset * 0.1));
-    return {
-      ...base,
-      fontFamily: adaptFontFamily !== 'system' ? adaptFontFamily : base.fontFamily,
-      fontScale: scale,
-    };
-  }, [tokens, adaptFontFamily, adaptFontScaleOffset]);
+    return capDenseSitePresentation(
+      {
+        ...base,
+        fontFamily: font !== 'system' ? font : base.fontFamily,
+        fontScale: scale,
+      },
+      { overlapPairs: adaptOverlapPairs }
+    );
+  }, [tokens, adaptFontFamily, adaptFontScaleOffset, adaptOverlapPairs]);
 
   const speakAdaptText = useCallback((text) => {
     const spoken = String(text || '').trim();
     if (!spoken) return;
     try {
-      // ~7 lines of simple French ≈ 1200–1600 chars; 800 cut mid-summary.
       naviVoice.speak(spoken.slice(0, 1600));
     } catch {
       /* TTS optional */
     }
   }, []);
+
+  const presentOutline = useCallback(
+    (outline) => {
+      const formatted = String(outline || '').trim();
+      if (!formatted) return false;
+      presentPageOutlineInChat(formatted);
+      return true;
+    },
+    []
+  );
+
+  const cacheAdaptOutline = useCallback((headings, pageTitle, clutterMap) => {
+    let outline = formatOutline(headings, pageTitle);
+    if (!outline || outline === `Cette page : ${String(pageTitle || '').trim()}`) {
+      const fallback = outlineFromClutter(clutterMap, pageTitle);
+      if (fallback) outline = fallback;
+    }
+    if (!outline) {
+      outline = 'Page adaptée pour une lecture plus confortable.';
+    }
+    adaptReadTextRef.current = outline;
+    setAdaptReadText(outline);
+    return outline;
+  }, []);
+
+  const promptVoiceReadIfNeeded = useCallback(
+    async (outline) => {
+      if (!isVoiceConversation()) return;
+      try {
+        const heard = await naviVoice.speakThenListen({
+          say: 'Voulez-vous que je le lise à voix haute ?',
+          retries: 1,
+          quietEmptyRetries: 0,
+        });
+        if (!heard.ok) return;
+        if (/^(oui|ok|yes|vas[- ]?y|lise|lis)/i.test(String(heard.text || '').trim())) {
+          speakAdaptText(outline);
+        }
+      } catch {
+        /* voice optional */
+      }
+    },
+    [speakAdaptText]
+  );
+
+  /**
+   * "Explain this page."
+   *
+   * Explicitly user-initiated. `analyzePage` redacts before anything leaves the
+   * device and refuses to send at all if the redaction did not hold, so the
+   * failure path here is a plain message rather than a partial send.
+   */
+  const handleExplainPage = useCallback(async () => {
+    if (isAnalyzing) return;
+    const cached = String(adaptReadTextRef.current || adaptReadText).trim();
+    if (cached) {
+      presentOutline(cached);
+      return;
+    }
+    setIsAnalyzing(true);
+    try {
+      const snapshot = await captureSnapshot('analysis');
+      if (!snapshot || snapshot.error || !snapshot.html) {
+        appendMessage({
+          role: 'navi',
+          text:
+            'Navi n’a pas pu se brancher sur cette page pour l’expliquer. Vous pouvez continuer à la main.',
+        });
+        return;
+      }
+
+      const result = await analyzePage(snapshot);
+      if (result.ok) {
+        const summary = clampLines(result.analysis?.page_summary || '', 7);
+        if (summary) {
+          adaptReadTextRef.current = summary;
+          setAdaptReadText(summary);
+          presentOutline(summary);
+        }
+      } else if (result.reason === 'redaction_incomplete') {
+        appendMessage({
+          role: 'navi',
+          text: 'Cette page contient des informations sensibles. Navi ne l’envoie pas.',
+        });
+      } else {
+        appendMessage({
+          role: 'navi',
+          text: 'L’explication n’est pas disponible pour le moment.',
+        });
+      }
+    } finally {
+      setIsAnalyzing(false);
+    }
+  }, [adaptReadText, captureSnapshot, isAnalyzing, presentOutline]);
 
   const handleAdaptPage = useCallback(async (source = 'tap') => {
     adaptLog(typeof source === 'string' ? source : 'tap', {
@@ -855,6 +932,8 @@ export default function BrowserScreen() {
       setAdaptationOn(false);
       setSuggestReader(false);
       setAdaptReadText('');
+      adaptSummaryRef.current = '';
+      setContentFontFamily(null);
       rememberAdaptationChoice(currentUrlRef.current, 'off');
       adaptLog('undo_done');
       return;
@@ -862,10 +941,24 @@ export default function BrowserScreen() {
 
     setIsAdapting(true);
     setPageSummary(null);
-    // Adapter = grand texte + couleurs + sans animation + voix.
+    let profileFont = adaptFontFamily;
+    if (profileFont === 'system') {
+      const caps = getSharedNaviUserStateAgent()?.getLastCapabilities?.() || [];
+      const derived = presentationFor({
+        ...tokens,
+        capabilities: caps,
+        fontFamily: 'system',
+      }).fontFamily;
+      if (derived && derived !== 'system') {
+        profileFont = derived;
+        setAdaptFontFamily(derived);
+        setContentFontFamily(derived);
+      }
+    }
+    // Adapter = grand texte + couleurs + sans animation — pas de lecture auto.
     const presentation = {
-      ...readingPresentation(),
-      speak: true,
+      ...readingPresentation(profileFont),
+      speak: false,
       reduceMotion: true,
     };
     const adaptTokens = { ...tokens, reduceMotion: true };
@@ -901,6 +994,7 @@ export default function BrowserScreen() {
         hideSample: hides.slice(0, 5),
       });
       webViewRef.current.injectJavaScript(script);
+      webViewRef.current.injectJavaScript(NAVI_AGENT_SCRIPT);
       setAdaptationOn(true);
       return true;
     };
@@ -933,13 +1027,6 @@ export default function BrowserScreen() {
       const instant = localClutterAdaptation(clutterMap);
       injectAdaptation(instant, 'instant_local');
 
-      const fallbackRead =
-        clutterMap
-          .map((b) => b?.textSample)
-          .filter(Boolean)
-          .slice(0, 3)
-          .join('. ') || 'Page adaptée pour une lecture plus confortable.';
-
       adaptLog('snapshot_request');
       const snapshot = await captureSnapshot('analysis');
       if (!snapshot || snapshot.error || !snapshot.html) {
@@ -947,15 +1034,13 @@ export default function BrowserScreen() {
           error: snapshot?.error || 'no_html',
           hasSnapshot: !!snapshot,
         });
-        setAdaptReadText(fallbackRead);
-        setPageSummary({
-          summary: adaptationFailureMessage('degraded'),
-        });
-        adaptLog('speak_auto', { chars: fallbackRead.length, reason: 'snapshot_fail' });
-        speakAdaptText(fallbackRead);
+        const outlineText = cacheAdaptOutline([], '', clutterMap);
+        setAdaptToast('Page adaptée (lecture seule)');
+        adaptLog('adapt_done', { chars: outlineText.length, reason: 'snapshot_fail' });
         return;
       }
       adaptLog('snapshot_ok', { htmlChars: String(snapshot.html).length });
+      const resolvedTitle = String(snapshot.title || '').trim();
 
       const caps = getSharedNaviUserStateAgent()?.getLastCapabilities?.() || [];
       adaptLog('model_request', { caps: caps.length, clutter: clutterMap.length });
@@ -972,12 +1057,9 @@ export default function BrowserScreen() {
           status: result.status,
           localOnly: !!result.localOnly,
         });
-        setAdaptReadText(fallbackRead);
-        setPageSummary({
-          error: adaptationFailureMessage(result.reason || 'unavailable'),
-        });
-        adaptLog('speak_auto', { chars: fallbackRead.length, reason: 'model_fail' });
-        speakAdaptText(fallbackRead);
+        const outlineText = cacheAdaptOutline([], resolvedTitle, clutterMap);
+        setAdaptToast('Page adaptée (lecture seule)');
+        adaptLog('adapt_done', { chars: outlineText.length, reason: 'model_fail' });
         return;
       }
 
@@ -986,6 +1068,7 @@ export default function BrowserScreen() {
         fromCache: !!result.fromCache,
         localOnly: !!result.localOnly,
         hides: result.adaptation?.elementsToHideSelectors?.length || 0,
+        outlineItems: result.adaptation?.pageOutline?.length || 0,
         summaryChars: String(result.adaptation?.simplifiedSummary || '').length,
         readingLevel: result.adaptation?.readingLevel,
       });
@@ -993,21 +1076,20 @@ export default function BrowserScreen() {
       injectAdaptation(result.adaptation, 'model_merged');
       rememberAdaptationChoice(currentUrlRef.current, 'on');
 
-      const summary = String(result.adaptation.simplifiedSummary || '').trim();
-      const toRead = summary || fallbackRead;
-      setAdaptReadText(toRead);
-      if (result.localOnly) {
-        setPageSummary({
-          summary: adaptationFailureMessage('local_only'),
-        });
-      } else if (summary) {
-        setPageSummary({ summary });
-      }
-      adaptLog('speak_auto', { chars: toRead.length, reason: 'adapt_done' });
-      speakAdaptText(toRead);
+      adaptSummaryRef.current = clampLines(
+        String(result.adaptation.simplifiedSummary || '').trim(),
+        7
+      );
+      const outlineText = cacheAdaptOutline(
+        result.adaptation?.pageOutline,
+        resolvedTitle,
+        clutterMap
+      );
+      setAdaptToast('Page adaptée');
+      setTimeout(() => setAdaptToast(null), 2800);
+      adaptLog('adapt_done', { chars: outlineText.length, cached: true });
     } catch (err) {
       adaptWarn('exception', err?.message || String(err));
-      setPageSummary({ error: adaptationFailureMessage('unavailable') });
       setAdaptationOn(true);
     } finally {
       setIsAdapting(false);
@@ -1016,23 +1098,23 @@ export default function BrowserScreen() {
   }, [
     adaptationOn,
     agentBusy,
+    cacheAdaptOutline,
     captureClutterMap,
     captureSnapshot,
     isAdapting,
     readingPresentation,
-    speakAdaptText,
     tokens,
   ]);
 
   /**
-   * BOFiP demo step 4 — re-speak the adapted summary, or adapt first.
-   * Does not invent fiscal advice beyond Adapter's simplifiedSummary.
+   * Re-show the heading outline on demand — no auto TTS (user opts in via chips).
    */
   const explainAdaptedPage = useCallback(async () => {
-    const existing = String(adaptReadText || '').trim();
+    const existing = String(adaptReadTextRef.current || adaptReadText).trim();
     if (adaptationOnRef.current && existing) {
-      speakAdaptText(existing);
-      return { ok: true, message: existing.slice(0, 500) };
+      presentOutline(existing);
+      await promptVoiceReadIfNeeded(existing);
+      return { ok: true, skipChatReply: true };
     }
     if (agentBusy) {
       return {
@@ -1042,12 +1124,17 @@ export default function BrowserScreen() {
       };
     }
     await handleAdaptPage('voice_explain');
+    const after = String(adaptReadTextRef.current || '').trim();
+    if (after) {
+      presentOutline(after);
+      await promptVoiceReadIfNeeded(after);
+    }
     return {
       ok: true,
-      message:
-        'Page adaptée. Le résumé simple est lu à voix haute — redites « explique-moi » pour le réécouter.',
+      skipChatReply: true,
+      message: after || 'Page adaptée. Dites « explique-moi » pour voir le sommaire.',
     };
-  }, [adaptReadText, agentBusy, handleAdaptPage, speakAdaptText]);
+  }, [adaptReadText, agentBusy, handleAdaptPage, presentOutline, promptVoiceReadIfNeeded]);
 
   const handleAdaptPromptYes = useCallback(() => {
     adaptLog('prompt_yes');
@@ -1518,7 +1605,9 @@ export default function BrowserScreen() {
                 onPress={() => {
                   const order = ['system', 'dyslexia', 'atkinson'];
                   const idx = order.indexOf(adaptFontFamily);
-                  setAdaptFontFamily(order[(idx + 1) % order.length]);
+                  const next = order[(idx + 1) % order.length];
+                  setAdaptFontFamily(next);
+                  setContentFontFamily(next);
                 }}
                 style={s.adaptControlBtnWide}
                 accessibilityLabel="Changer la police"
@@ -1595,6 +1684,14 @@ export default function BrowserScreen() {
           ) : null}
         </GlassCard>
       </View>
+
+      {adaptToast ? (
+        <View style={s.adaptToast} pointerEvents="none">
+          <Text style={s.adaptToastText} numberOfLines={1}>
+            {adaptToast}
+          </Text>
+        </View>
+      ) : null}
 
       {hasError && errorInfo ? (
         <NaviErrorRecovery
@@ -1837,7 +1934,8 @@ export default function BrowserScreen() {
  * screen where they read web pages.
  */
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap, fonts: f } = t;
+  const naviType = buildNaviType(f);
   return StyleSheet.create({
     container: {
       flex: 1,
@@ -1860,7 +1958,7 @@ function makeStyles(t) {
       marginBottom: 28,
     },
     welcomeTitle: {
-      ...NaviType.displayLg,
+      ...naviType.displayLg,
       fontSize: font(27),
       lineHeight: font(31),
       color: c.textPrimary,
@@ -1882,7 +1980,7 @@ function makeStyles(t) {
     },
     searchInput: {
       flex: 1,
-      fontFamily: NaviFonts.medium,
+      fontFamily: f.medium,
       fontSize: font(15),
       color: c.textPrimary,
       padding: 0,
@@ -1908,7 +2006,7 @@ function makeStyles(t) {
     },
     suggestionText: {
       flex: 1,
-      fontFamily: NaviFonts.medium,
+      fontFamily: f.medium,
       fontSize: font(14.5),
       color: c.textSecondary,
     },
@@ -1918,7 +2016,7 @@ function makeStyles(t) {
       marginTop: 8,
     },
     sectionTitle: {
-      ...NaviType.eyebrow,
+      ...naviType.eyebrow,
       color: c.textMuted,
       marginBottom: 14,
       marginLeft: 4,
@@ -1944,7 +2042,7 @@ function makeStyles(t) {
       borderColor: sf.glassBorder,
     },
     popularName: {
-      fontFamily: NaviFonts.semibold,
+      fontFamily: f.semibold,
       fontSize: font(11),
       color: c.textSecondary,
       textAlign: 'center',
@@ -1998,7 +2096,7 @@ function makeStyles(t) {
     },
     miniUrlText: {
       flex: 1,
-      fontFamily: NaviFonts.semibold,
+      fontFamily: f.semibold,
       fontSize: font(13),
       color: c.textSecondary,
     },
@@ -2077,6 +2175,23 @@ function makeStyles(t) {
     },
     adaptPromptBtnText: {
       fontSize: font(14),
+      fontWeight: '600',
+      color: c.textPrimary,
+    },
+    adaptToast: {
+      position: 'absolute',
+      top: 72,
+      alignSelf: 'center',
+      zIndex: 20,
+      paddingHorizontal: 14,
+      paddingVertical: 8,
+      borderRadius: 20,
+      backgroundColor: c.surfaceAlt,
+      borderWidth: StyleSheet.hairlineWidth,
+      borderColor: c.border,
+    },
+    adaptToastText: {
+      fontSize: font(13),
       fontWeight: '600',
       color: c.textPrimary,
     },
@@ -2244,7 +2359,7 @@ function makeStyles(t) {
       marginBottom: 10,
     },
     summaryTitle: {
-      ...NaviType.displaySm,
+      ...naviType.displaySm,
       flex: 1,
       fontSize: font(16),
       color: c.textPrimary,
@@ -2256,7 +2371,7 @@ function makeStyles(t) {
       justifyContent: 'center',
     },
     summaryText: {
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(14.5),
       lineHeight: font(22.5),
       color: c.textPrimary,

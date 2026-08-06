@@ -19,7 +19,6 @@ import {
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts } from '@/constants/naviFonts';
 import NaviListeningOverlay from './ui/NaviListeningOverlay';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import {
@@ -406,7 +405,7 @@ export default function NaviFloatingMic({
 }
 
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font, minTouchTarget } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget, fonts: f } = t;
   const size = Math.max(56, minTouchTarget);
 
   return StyleSheet.create({
@@ -430,7 +429,7 @@ function makeStyles(t) {
       minWidth: 170,
       alignItems: 'center',
     },
-    hintText: { color: c.background, fontSize: font(12), fontFamily: NaviFonts.semibold },
+    hintText: { color: c.background, fontSize: font(12), fontFamily: f.semibold },
     transcriptBubble: {
       top: undefined,
       bottom: size + 10,
@@ -440,7 +439,7 @@ function makeStyles(t) {
     transcriptText: {
       color: c.background,
       fontSize: font(13),
-      fontFamily: NaviFonts.medium,
+      fontFamily: f.medium,
       lineHeight: font(18),
       textAlign: 'center',
     },

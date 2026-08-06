@@ -26,8 +26,10 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { useMemo } from 'react';
+
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import GlassCard from './GlassCard';
 
 /** Bar height + the 14pt it floats above the safe area. Screens pad by this. */
@@ -70,6 +72,7 @@ export default function NaviTabBar({ state, descriptors, navigation }) {
   const insets = useSafeAreaInsets();
   const { tokens } = useNaviTheme();
   const { surfaces, minTouchTarget } = tokens;
+  const naviType = useMemo(() => buildNaviType(tokens.fonts), [tokens.fonts]);
 
   const height = Math.max(72, minTouchTarget + 28);
 
@@ -131,7 +134,7 @@ export default function NaviTabBar({ state, descriptors, navigation }) {
               <Text
                 numberOfLines={1}
                 style={[
-                  active ? NaviType.tabActive : NaviType.tab,
+                  active ? naviType.tabActive : naviType.tab,
                   { color: active ? surfaces.tabActive : surfaces.tabInactive },
                 ]}
               >

@@ -503,7 +503,12 @@ function deriveAdaptiveTokens({
   systemScheme = 'light',
   systemFontScale = 1,
   systemReduceMotion = false,
+  capabilities = null,
+  contentFontFamily = null,
 } = {}) {
+  const { presentationFor } = require('../services/calculations/contentPresentation');
+  const { buildAppFonts, fontKeyFromPresentation } = require('../services/calculations/appFonts');
+
   const prefs = preferences || {};
   const adapt = adaptation || {};
 
@@ -542,6 +547,15 @@ function deriveAdaptiveTokens({
       ? prefs.reduceMotion
       : systemReduceMotion || adapt.reduceMotion === true;
 
+  const caps = Array.isArray(capabilities) ? capabilities : [];
+  const presentationOpts = { capabilities: caps };
+  if (contentFontFamily != null && contentFontFamily !== '') {
+    presentationOpts.fontFamily = contentFontFamily;
+  }
+  const presentation = presentationFor(presentationOpts);
+  const fontFamily = fontKeyFromPresentation(presentation);
+  const fonts = buildAppFonts(fontFamily);
+
   return {
     scheme,
     colors,
@@ -553,6 +567,8 @@ function deriveAdaptiveTokens({
     highContrast,
     reduceMotion,
     profileId: adapt.profile_id || adapt.profileId || null,
+    fontFamily,
+    fonts,
     /** Scale a base font size by the effective factor. */
     font: (size) => Math.round(size * fontScale),
   };

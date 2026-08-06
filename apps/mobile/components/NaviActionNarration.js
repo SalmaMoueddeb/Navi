@@ -10,7 +10,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import React, { useEffect, useMemo, useRef } from 'react';
 import { Animated, StyleSheet, Text, View } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import NaviOrb from './ui/NaviOrb';
 
 /** Above this many steps the segment row is bucketed rather than one-per-step. */
@@ -164,7 +164,8 @@ export default function NaviActionNarration({ agentState, meta, statusColor }) {
 }
 
 function makeStyles(t) {
-  const { colors: c, font } = t;
+  const { colors: c, font, fonts: f } = t;
+  const naviType = buildNaviType(f);
   return StyleSheet.create({
     container: {
       paddingHorizontal: 14,
@@ -188,7 +189,7 @@ function makeStyles(t) {
       gap: 7,
     },
     narration: {
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13),
       color: c.textPrimary,
       lineHeight: font(17),
@@ -203,7 +204,7 @@ function makeStyles(t) {
       borderRadius: 999,
     },
     stepCounter: {
-      ...NaviType.eyebrow,
+      ...naviType.eyebrow,
       color: c.accent,
     },
   });

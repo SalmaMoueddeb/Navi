@@ -24,7 +24,7 @@ import {
   setScanDocument,
 } from '@/services/scanSession';
 import { NaviRadii } from '@/constants/naviDesignSystem';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as DocumentPicker from 'expo-document-picker';
@@ -117,6 +117,7 @@ export default function OcrScreen() {
   const { tokens } = useNaviTheme();
   const { colors, surfaces, gradients } = tokens;
   const presentation = useMemo(() => presentationFor(tokens), [tokens]);
+  const naviType = useMemo(() => buildNaviType(tokens.fonts), [tokens.fonts]);
   const s = useMemo(
     () => makeStyles(tokens, presentation),
     [tokens, presentation]
@@ -377,7 +378,7 @@ export default function OcrScreen() {
       <View style={s.screen}>
         <NaviScreenBackground box={window} />
         <ScrollView contentContainerStyle={s.menuContent}>
-          <Text style={[NaviType.displayLg, s.title]}>Scanner</Text>
+          <Text style={[naviType.displayLg, s.title]}>Scanner</Text>
           <Text style={s.subtitle}>Pointe vers tout ce que tu préfères ne pas lire.</Text>
 
           {/* Source picker. The active segment carries the gradient AND the
@@ -437,7 +438,7 @@ export default function OcrScreen() {
             <View style={s.introHead}>
               <NaviOrb size={30} mode="idle" />
               <View style={{ flex: 1 }}>
-                <Text style={[NaviType.displaySm, s.introTitle]}>Comment ça marche</Text>
+                <Text style={[naviType.displaySm, s.introTitle]}>Comment ça marche</Text>
                 <Text style={s.introMeta}>Photo, ordonnance, courrier — tout se lit</Text>
               </View>
             </View>
@@ -539,7 +540,7 @@ export default function OcrScreen() {
           >
             <Ionicons name="arrow-back" size={20} color={colors.accent} />
           </TouchableOpacity>
-          <Text style={[NaviType.displaySm, s.resultTitle]}>Résultat</Text>
+          <Text style={[naviType.displaySm, s.resultTitle]}>Résultat</Text>
           <View style={{ width: 40 }} />
         </View>
 
@@ -601,7 +602,7 @@ export default function OcrScreen() {
           <View style={s.introHead}>
             <NaviOrb size={30} mode={loading ? 'thinking' : speaking ? 'speaking' : 'idle'} />
             <View style={{ flex: 1 }}>
-              <Text style={[NaviType.displaySm, s.introTitle]}>Texte reconnu</Text>
+              <Text style={[naviType.displaySm, s.introTitle]}>Texte reconnu</Text>
               <Text style={s.introMeta}>
                 {loading ? 'Navi analyse le document…' : 'En clair, à ta taille de lecture'}
               </Text>
@@ -747,7 +748,8 @@ function AdaptedBody({ doc, styles: s }) {
  * scanner because print is hard to read should not receive the result in 15pt.
  */
 function makeStyles(t, presentation) {
-  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap, fonts: f } = t;
+  const naviType = buildNaviType(f);
   // The reading scale on top of the theme's own. `font()` already carries the
   // user's text-size preference; `scale`/`lh` are the document-reading profile,
   // and they apply only to the scanned text — not to the app chrome around it.
@@ -764,7 +766,7 @@ function makeStyles(t, presentation) {
     },
     title: { fontSize: font(27), lineHeight: font(31), color: c.textPrimary },
     subtitle: {
-      fontFamily: NaviFonts.regular, fontSize: font(13.5),
+      fontFamily: f.regular, fontSize: font(13.5),
       color: c.textSecondary, marginTop: 4, marginBottom: 18,
     },
 
@@ -779,8 +781,8 @@ function makeStyles(t, presentation) {
       height: Math.max(42, tap - 2), borderRadius: 16,
       alignItems: 'center', justifyContent: 'center',
     },
-    segmentText: { fontFamily: NaviFonts.bold, fontSize: font(12.5) },
-    segmentTextIdle: { fontFamily: NaviFonts.semibold, fontSize: font(12.5) },
+    segmentText: { fontFamily: f.bold, fontSize: font(12.5) },
+    segmentTextIdle: { fontFamily: f.semibold, fontSize: font(12.5) },
 
     dropZone: {
       height: 186, borderRadius: 26, overflow: 'hidden',
@@ -789,8 +791,8 @@ function makeStyles(t, presentation) {
       borderWidth: StyleSheet.hairlineWidth * 2, borderColor: sf.glassBorder,
       marginBottom: 14,
     },
-    dropText: { fontFamily: NaviFonts.bold, fontSize: font(14), color: c.textPrimary, marginTop: 4 },
-    dropHint: { fontFamily: NaviFonts.regular, fontSize: font(12), color: c.textSecondary },
+    dropText: { fontFamily: f.bold, fontSize: font(14), color: c.textPrimary, marginTop: 4 },
+    dropHint: { fontFamily: f.regular, fontSize: font(12), color: c.textSecondary },
     // The design's two corner brackets: blue top-left, pink bottom-right.
     bracket: { position: 'absolute', width: 26, height: 26, borderWidth: 2 },
     bracketTL: {
@@ -805,10 +807,10 @@ function makeStyles(t, presentation) {
     introHead: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 14 },
     introTitle: { fontSize: font(15), color: c.textPrimary },
     introMeta: {
-      fontFamily: NaviFonts.semibold, fontSize: font(11), color: c.textMuted, marginTop: 2,
+      fontFamily: f.semibold, fontSize: font(11), color: c.textMuted, marginTop: 2,
     },
     introBody: {
-      fontFamily: NaviFonts.regular, fontSize: font(14.5),
+      fontFamily: f.regular, fontSize: font(14.5),
       lineHeight: font(22.5), color: c.textPrimary,
     },
 
@@ -837,7 +839,7 @@ function makeStyles(t, presentation) {
       alignItems: 'center',
     },
     scanGuide: { alignSelf: 'center', width: 280, height: 180, justifyContent: 'center', alignItems: 'center' },
-    scanText: { color: 'rgba(255,255,255,0.85)', fontFamily: NaviFonts.semibold, fontSize: font(13), marginTop: 8 },
+    scanText: { color: 'rgba(255,255,255,0.85)', fontFamily: f.semibold, fontSize: font(13), marginTop: 8 },
     corner: { position: 'absolute', width: 30, height: 30, borderColor: c.accent, borderWidth: 3 },
     cornerTL: { top: 0, left: 0, borderRightWidth: 0, borderBottomWidth: 0, borderTopLeftRadius: 8 },
     cornerTR: { top: 0, right: 0, borderLeftWidth: 0, borderBottomWidth: 0, borderTopRightRadius: 8 },
@@ -888,7 +890,7 @@ function makeStyles(t, presentation) {
     previewImg: { width: '100%', height: '100%' },
     textCard: { marginBottom: 14 },
     loadingWrap: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10 },
-    loadingText: { fontFamily: NaviFonts.semibold, fontSize: font(14), color: c.textSecondary },
+    loadingText: { fontFamily: f.semibold, fontSize: font(14), color: c.textSecondary },
     resultActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
     ghostBtn: {
       flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
@@ -896,20 +898,20 @@ function makeStyles(t, presentation) {
       backgroundColor: sf.glass,
       borderWidth: StyleSheet.hairlineWidth * 2, borderColor: sf.glassStrongBorder,
     },
-    ghostBtnText: { fontFamily: NaviFonts.bold, fontSize: font(13.5), color: c.textSecondary },
+    ghostBtnText: { fontFamily: f.bold, fontSize: font(13.5), color: c.textSecondary },
 
     // THE DOCUMENT ITSELF, and the only text on this screen that takes the
     // reading scale on top of the app's. Someone who opened the scanner because
     // the print was too small must not be handed the result at chrome size.
     docTitle: {
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(20) * scale,
       color: c.textPrimary,
       marginBottom: 10,
       lineHeight: font(20) * scale * lh,
     },
     docSummary: {
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(15) * scale,
       color: c.textSecondary,
       marginBottom: 14,
@@ -918,18 +920,18 @@ function makeStyles(t, presentation) {
     factsWrap: { marginBottom: 16, gap: 8 },
     factRow: { marginBottom: 4 },
     factLabel: {
-      fontFamily: NaviFonts.semibold,
+      fontFamily: f.semibold,
       fontSize: font(12) * scale,
       color: c.textMuted,
     },
     factValue: {
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(16) * scale,
       color: c.textPrimary,
       lineHeight: font(16) * scale * lh,
     },
     blockHeading: {
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(17) * scale,
       color: c.textPrimary,
       marginTop: 14,
@@ -937,7 +939,7 @@ function makeStyles(t, presentation) {
       lineHeight: font(17) * scale * lh,
     },
     recognizedText: {
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(15) * scale,
       color: c.textPrimary,
       lineHeight: font(15) * scale * lh,

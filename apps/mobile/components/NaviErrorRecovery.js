@@ -15,7 +15,7 @@ import {
   View,
 } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import NaviScreenBackground from './ui/NaviScreenBackground';
 
@@ -269,7 +269,8 @@ export default function NaviErrorRecovery({
  * to be copied or read back, not sentences.
  */
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap, fonts: f } = t;
+  const naviType = buildNaviType(f);
   const mono = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
 
   return StyleSheet.create({
@@ -297,7 +298,7 @@ function makeStyles(t) {
     },
     bannerTitle: {
       flex: 1,
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13),
       color: c.textPrimary,
     },
@@ -331,12 +332,12 @@ function makeStyles(t) {
     bannerBtnPrimaryText: {
       color: c.textOnPrimary,
       fontSize: font(12),
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
     },
     bannerBtnSecondaryText: {
       color: c.textPrimary,
       fontSize: font(12),
-      fontFamily: NaviFonts.semibold,
+      fontFamily: f.semibold,
     },
 
     container: {
@@ -362,7 +363,7 @@ function makeStyles(t) {
       borderColor: sf.glassBorder,
     },
     title: {
-      ...NaviType.displayLg,
+      ...naviType.displayLg,
       fontSize: font(24),
       lineHeight: font(28),
       color: c.textPrimary,
@@ -370,7 +371,7 @@ function makeStyles(t) {
       marginBottom: 12,
     },
     description: {
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(15),
       color: c.textSecondary,
       textAlign: 'center',
@@ -414,7 +415,7 @@ function makeStyles(t) {
     actionButtonPrimaryText: {
       color: c.textOnPrimary,
       fontSize: font(16),
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
     },
     actionButtonSecondary: {
       backgroundColor: sf.glass,
@@ -424,7 +425,7 @@ function makeStyles(t) {
     actionButtonSecondaryText: {
       color: c.textSecondary,
       fontSize: font(16),
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
     },
     errorCode: {
       fontSize: font(12),

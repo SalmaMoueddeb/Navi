@@ -677,13 +677,17 @@ def _remember_user_text(candidate: dict, user_text: str) -> dict:
 # le plus loin, pour que « je veux chercher X » parte après « chercher ».
 _QUERY_LEAD_INS = [
     "cherche des informations",
-    "cherche des infos",
-    "renseigne-moi sur",
-    "renseigne moi sur",
-    "informations sur",
-    "des infos sur",
-    "infos sur",
-    "cherche moi",
+  "cherche des infos",
+  "renseigne-moi sur",
+  "renseigne moi sur",
+  "informations sur",
+  "des infos sur",
+  "infos sur",
+  "chercher sur",
+  "cherche sur",
+  "rechercher sur",
+  "recherche sur",
+  "cherche moi",
     "cherche-moi",
     "trouve moi",
     "trouve-moi",
@@ -1024,8 +1028,19 @@ def _ensure_query(result: dict, user_text: str) -> dict:
     parameters = clean
 
     query = parameters.get("query")
+    user_goal = str(result.get("user_goal") or user_text or "").strip()
     if isinstance(query, str) and query.strip():
-        parameters["query"] = query.strip()
+        q = query.strip()
+        # The model sometimes copies the whole sentence into `query`. Re-extract
+        # so the device only types the subject (BOFIP: « Chercher sur mise… »).
+        reextracted = _extract_query(q)
+        if reextracted and reextracted != q:
+            q = reextracted
+        elif user_goal and _normalize(q) == _normalize(user_goal):
+            from_goal = _extract_query(user_goal)
+            if from_goal:
+                q = from_goal
+        parameters["query"] = q
         result["parameters"] = parameters
         logger.info(
             "[navi-agent] ensure_query source=model task=%s has_query=1",

@@ -52,12 +52,15 @@ export function resolveReadingSettings(tokens = {}, presentation = {}) {
   const fontScale = readingMode
     ? Math.max(tokenScale, presScale, READING_FLOOR_SCALE)
     : Math.max(tokenScale, presScale);
+  const maxScale = Number(presentation.maxFontScale);
+  const cappedScale =
+    Number.isFinite(maxScale) && maxScale > 0 ? Math.min(fontScale, maxScale) : fontScale;
   const lineHeight =
     Number(presentation.lineHeight) ||
-    (fontScale >= 1.45 ? 1.85 : fontScale >= 1.25 ? 1.7 : 1.6);
+    (cappedScale >= 1.45 ? 1.85 : cappedScale >= 1.25 ? 1.7 : 1.6);
   const simplify = presentation.simplify || 'offer';
   return {
-    fontScale,
+    fontScale: cappedScale,
     lineHeight,
     simplify,
     readingMode,
@@ -108,7 +111,8 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     (reading.readingMode &&
       (reading.simplify === 'default' || reading.simplify === 'offer'))
   );
-  const increasedSpacing = !!(
+  const denseSite = !!presentation.denseSite;
+  const increasedSpacing = !denseSite && !!(
     reading.readingMode ||
     layout.increasedSpacing ||
     reading.fontScale >= 1.2

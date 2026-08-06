@@ -124,6 +124,7 @@ export function mergePageHides(deterministicSelectors, modelAdaptation) {
   }
   return {
     simplifiedSummary: String(model.simplifiedSummary || ''),
+    pageOutline: Array.isArray(model.pageOutline) ? model.pageOutline : [],
     readingLevel: model.readingLevel || 'standard',
     layout: model.layout || {
       columns: 1,
@@ -143,6 +144,7 @@ export function localClutterAdaptation(blocks) {
   const { selectors } = deterministicClutter(blocks);
   return {
     simplifiedSummary: '',
+    pageOutline: [],
     readingLevel: 'standard',
     layout: {
       columns: 1,

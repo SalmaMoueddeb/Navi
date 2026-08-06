@@ -37,7 +37,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { STATUS_COPY, toneColor } from '@/constants/naviAgentStatus';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { tabBarClearancePx } from '@/lib/tabBarClearance';
@@ -49,7 +49,7 @@ import {
 import { useKeyboardOffset } from '@/hooks/useKeyboardOffset';
 import { claimComposer } from '@/services/naviComposerPresence';
 import { terminalActions } from '@/services/calculations/actionNarration';
-import { getMessages, isSending, subscribeMessages } from '@/services/naviChatSession';
+import { getMessages, isSending, subscribeMessages, dismissVoiceReadPrompt } from '@/services/naviChatSession';
 import NaviActionNarration from './NaviActionNarration';
 import NaviMessageBubble from './NaviMessageBubble';
 import naviVoice from './NaviVoice';
@@ -126,6 +126,10 @@ export default function NaviChatDock({
 
   const agentActive = agentIsActive(agentState);
   const live = agentIsLive(agentState);
+  const isTerminal =
+    agentActive &&
+    !live &&
+    ['blocked', 'error', 'budget', 'refused', 'stopped'].includes(agentState?.status);
 
   // The same hook the Navi tab uses. The overlap measurement below was written
   // here first and moved out unchanged — one of the two composers being right
@@ -319,6 +323,23 @@ export default function NaviChatDock({
     if (text) setInput(text);
   }, []);
 
+  const handleVoiceReadYes = useCallback((spokenText, message) => {
+    const idx = messages.findIndex((m) => m === message);
+    if (spokenText) {
+      try {
+        naviVoice.speak(String(spokenText).slice(0, 1600));
+      } catch {
+        /* TTS optional */
+      }
+    }
+    if (idx >= 0) dismissVoiceReadPrompt(idx, { spoke: true });
+  }, [messages]);
+
+  const handleVoiceReadNo = useCallback((message) => {
+    const idx = messages.findIndex((m) => m === message);
+    if (idx >= 0) dismissVoiceReadPrompt(idx, { spoke: false });
+  }, [messages]);
+
   const renderCompactAnswer = () => (
     <View style={s.compactComposer}>
       <TextInput
@@ -381,7 +402,10 @@ export default function NaviChatDock({
         )}
         <Text
           style={s.voiceStatusText}
-          numberOfLines={awaitingUserAnswer || isHandoff ? 3 : 1}
+          numberOfLines={
+            isTerminal ? 2 : awaitingUserAnswer || isHandoff ? 3 : 1
+          }
+          ellipsizeMode="tail"
         >
           {statusLine}
         </Text>
@@ -408,7 +432,7 @@ export default function NaviChatDock({
 
       {/* One compact action row for terminal states — no stacked Fermer below. */}
       {agentActive && !live ? (
-        <View style={s.agentActions}>
+        <View style={[s.agentActions, isTerminal && s.agentActionsTerminal]}>
           {terminalActions(agentState.status).map((cta) => (
             <TouchableOpacity
               key={cta.id}
@@ -579,6 +603,8 @@ export default function NaviChatDock({
               agentLive={live}
               onConfirm={() => send('oui')}
               onReject={() => send('non')}
+              onVoiceReadYes={handleVoiceReadYes}
+              onVoiceReadNo={handleVoiceReadNo}
               onPickOption={(option) => send(option)}
               onOpenTask={onOpenTask}
               onMessageSelect={(text) => {
@@ -642,7 +668,8 @@ export default function NaviChatDock({
 }
 
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap, fonts: f } = t;
+  const naviType = buildNaviType(f);
   return StyleSheet.create({
     // Floats over a live web page, so it uses the design's strong glass and a
     // long purple shadow: it has to read as Navi rather than as part of the
@@ -679,7 +706,7 @@ function makeStyles(t) {
     },
     voiceStatusText: {
       flex: 1,
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13.5),
       color: c.textPrimary,
     },
@@ -710,7 +737,7 @@ function makeStyles(t) {
     bigMicActive: { backgroundColor: c.error },
     bigMicLabel: {
       color: c.textOnPrimary,
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(15.5),
     },
 
@@ -742,15 +769,19 @@ function makeStyles(t) {
     },
     progressFill: { height: '100%', borderRadius: 999 },
     agentSteps: {
-      ...NaviType.eyebrow,
+      ...naviType.eyebrow,
       color: c.accent,
     },
     agentActions: {
       flexDirection: 'row',
-      flexWrap: 'wrap',
+      flexWrap: 'nowrap',
       gap: 8,
       paddingHorizontal: 16,
       marginBottom: 4,
+    },
+    agentActionsTerminal: {
+      marginBottom: 0,
+      paddingHorizontal: 12,
     },
     agentBtn: {
       flexDirection: 'row',
@@ -763,7 +794,7 @@ function makeStyles(t) {
     agentBtnPrimary: { backgroundColor: c.primary },
     agentBtnPrimaryText: {
       color: c.textOnPrimary,
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13),
     },
     agentBtnSecondary: {
@@ -773,20 +804,20 @@ function makeStyles(t) {
     },
     agentBtnSecondaryText: {
       color: c.textPrimary,
-      fontFamily: NaviFonts.semibold,
+      fontFamily: f.semibold,
       fontSize: font(13),
     },
     agentBtnDanger: { backgroundColor: c.error },
     agentBtnDangerText: {
       color: c.textOnPrimary,
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13),
     },
 
     transcript: { flexGrow: 0 },
     transcriptContent: { paddingHorizontal: 16, paddingBottom: 8 },
     empty: {
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(14),
       color: c.textMuted,
       paddingVertical: 16,
@@ -815,7 +846,7 @@ function makeStyles(t) {
       borderWidth: StyleSheet.hairlineWidth * 2,
       borderColor: sf.glassSoftBorder,
       color: c.textPrimary,
-      fontFamily: NaviFonts.medium,
+      fontFamily: f.medium,
       fontSize: font(14.5),
     },
     sendBtn: {
@@ -834,7 +865,7 @@ function makeStyles(t) {
     micNotice: {
       paddingHorizontal: 16,
       paddingTop: 6,
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(13),
       color: c.textMuted,
     },

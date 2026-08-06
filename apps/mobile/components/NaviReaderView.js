@@ -54,8 +54,8 @@ export default function NaviReaderView({
   const presentation = useMemo(() => presentationFor(tokens), [tokens]);
   const palette = presentation.theme === 'highContrast' ? READING.highContrast : READING;
   const s = useMemo(
-    () => makeStyles(presentation, palette),
-    [presentation, palette]
+    () => makeStyles(presentation, palette, tokens.fontFamily),
+    [presentation, palette, tokens.fontFamily]
   );
 
   // Which paragraph the reader is on. Same idea as `focusMode` in the page —
@@ -173,10 +173,10 @@ export default function NaviReaderView({
   );
 }
 
-function makeStyles(presentation, palette) {
+function makeStyles(presentation, palette, fontFamilyKey) {
   const base = 17 * (presentation.fontScale || 1);
   const line = presentation.lineHeight || 1.6;
-  const family = resolveNativeFontFamily(presentation.fontFamily);
+  const family = resolveNativeFontFamily(fontFamilyKey ?? presentation.fontFamily);
   const tap = Math.max(44, presentation.minTouchTarget || 44);
 
   return StyleSheet.create({

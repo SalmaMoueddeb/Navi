@@ -55,6 +55,7 @@ export function useNaviTheme() {
   if (!context) {
     // A screen rendered outside the provider still has to render. Falling back
     // to the accessible defaults is strictly better than crashing.
+    const { buildAppFonts } = require('@/services/calculations/appFonts');
     return {
       tokens: deriveAdaptiveTokens(),
       preferences: DEFAULT_PREFERENCES,
@@ -63,6 +64,8 @@ export function useNaviTheme() {
       setPreference: async () => {},
       respondToProposal: async () => {},
       applyLocalAdaptation: async () => {},
+      setContentFontFamily: () => {},
+      fonts: buildAppFonts('system'),
     };
   }
   return context;
@@ -90,6 +93,8 @@ export function NaviAdaptationProvider({ children }) {
   const [preferences, setPreferences] = useState(DEFAULT_PREFERENCES);
   const [adaptation, setAdaptation] = useState(null);
   const [proposal, setProposal] = useState(null);
+  const [contentFontFamily, setContentFontFamilyState] = useState(null);
+  const [capabilitiesTick, setCapabilitiesTick] = useState(0);
   const [systemFontScale, setSystemFontScale] = useState(1);
   const [systemReduceMotion, setSystemReduceMotion] = useState(false);
 
@@ -163,6 +168,7 @@ export function NaviAdaptationProvider({ children }) {
   const refreshProfile = useCallback(async () => {
     const profile = await naviApiSafeGet('/api/v1/profile/me');
     if (profile) applyServerProfile(profile);
+    setCapabilitiesTick((n) => n + 1);
     return profile;
   }, [applyServerProfile]);
 
@@ -280,12 +286,25 @@ export function NaviAdaptationProvider({ children }) {
       const merged = mergeAdaptations(local, null);
       setAdaptation(merged);
       await writeJson(ADAPTATION_KEY, merged);
+      setCapabilitiesTick((n) => n + 1);
       return merged;
     },
     []
   );
 
+  const setContentFontFamily = useCallback((fontKey) => {
+    setContentFontFamilyState(fontKey == null || fontKey === '' ? null : fontKey);
+  }, []);
+
   // --- tokens -------------------------------------------------------------------
+
+  const capabilities = useMemo(() => {
+    try {
+      return getSharedNaviUserStateAgent()?.getLastCapabilities?.() || [];
+    } catch {
+      return [];
+    }
+  }, [capabilitiesTick, adaptation]);
 
   const tokens = useMemo(
     () =>
@@ -295,8 +314,18 @@ export function NaviAdaptationProvider({ children }) {
         systemScheme,
         systemFontScale,
         systemReduceMotion,
+        capabilities,
+        contentFontFamily,
       }),
-    [adaptation, preferences, systemScheme, systemFontScale, systemReduceMotion]
+    [
+      adaptation,
+      preferences,
+      systemScheme,
+      systemFontScale,
+      systemReduceMotion,
+      capabilities,
+      contentFontFamily,
+    ]
   );
 
   /**
@@ -321,6 +350,7 @@ export function NaviAdaptationProvider({ children }) {
   const value = useMemo(
     () => ({
       tokens,
+      fonts: tokens.fonts,
       preferences,
       adaptation,
       proposal,
@@ -328,6 +358,8 @@ export function NaviAdaptationProvider({ children }) {
       respondToProposal,
       applyLocalAdaptation,
       refreshProfile,
+      setContentFontFamily,
+      contentFontFamily,
     }),
     [
       tokens,
@@ -338,6 +370,8 @@ export function NaviAdaptationProvider({ children }) {
       respondToProposal,
       applyLocalAdaptation,
       refreshProfile,
+      setContentFontFamily,
+      contentFontFamily,
     ]
   );
 

@@ -137,5 +137,6 @@ module.exports = {
   narrateAction,
   shouldShowSteps,
   terminalActions,
+  tidyLabel,
   MAX_LABEL,
 };

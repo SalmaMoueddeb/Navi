@@ -23,13 +23,7 @@ import React, { useMemo } from 'react';
 import { Linking, StyleSheet, Text, View } from 'react-native';
 
 import { parseMarkdown } from '@/services/calculations/markdown';
-import { NaviDisplayFonts, NaviFonts } from '@/constants/naviFonts';
-
-/** Display face, shifted up a weight: headings start at 600 and bold to 700. */
-const HEADING_FAMILY = {
-  regular: NaviDisplayFonts.semibold,
-  bold: NaviDisplayFonts.bold,
-};
+import { useNaviFonts } from '@/hooks/useNaviFonts';
 
 // Multipliers on the caller's base size. Relative rather than absolute so a user
 // on "grand texte" gets a proportionally larger heading, not the same one.
@@ -49,6 +43,11 @@ export default function NaviMarkdownText({
   // when the reply has no links; see `hasLinks` below.
   accessibilityLabel,
 }) {
+  const fonts = useNaviFonts();
+  const headingFamily = useMemo(
+    () => ({ regular: fonts.displaySemibold, bold: fonts.displayBold }),
+    [fonts]
+  );
   const blocks = useMemo(() => parseMarkdown(text), [text]);
 
   // A reply with links must NOT be collapsed into one accessibility node, or a
@@ -67,7 +66,7 @@ export default function NaviMarkdownText({
   if (blocks.length === 0) {
     return text ? (
       <Text
-        style={[{ fontFamily: NaviFonts.regular, fontSize, lineHeight, color }, style]}
+        style={[{ fontFamily: fonts.regular, fontSize, lineHeight, color }, style]}
         accessible={!hasLinks}
         accessibilityLabel={hasLinks ? undefined : accessibilityLabel}
       >
@@ -90,7 +89,7 @@ export default function NaviMarkdownText({
    * over the parent Text's (RN resolves the innermost declaration), and every
    * heading would silently fall back to body Manrope.
    */
-  const renderSpans = (spans, inheritedColor, family = NaviFonts) =>
+  const renderSpans = (spans, inheritedColor, family = fonts) =>
     spans.map((span, index) => {
       // Manrope ships each weight as its own file, so bold is a different
       // FAMILY, not a `fontWeight` — setting the number instead would leave
@@ -189,7 +188,7 @@ export default function NaviMarkdownText({
                 lineHeight: lineHeight * scale,
                 // Headings inside a reply take the display face, the same as
                 // every other heading in the app.
-                fontFamily: NaviDisplayFonts.semibold,
+                fontFamily: fonts.displaySemibold,
                 letterSpacing: -0.02 * fontSize * scale,
                 color,
                 marginTop: isFirst ? 0 : lineHeight / 2,
@@ -199,7 +198,7 @@ export default function NaviMarkdownText({
               {/* A heading's baseline weight is 600, not 400 — Sora regular is
                   far too light to read as a heading — so plain runs take the
                   semibold cut and **bold** runs step up to 700. */}
-              {renderSpans(block.spans, color, HEADING_FAMILY)}
+              {renderSpans(block.spans, color, headingFamily)}
             </Text>
           );
         }
@@ -239,6 +238,7 @@ export default function NaviMarkdownText({
                     fontSize,
                     lineHeight,
                     color: accentColor,
+                    fontFamily: fonts.bold,
                     // Wide enough for "10." — a numbered list that reflows its
                     // text column at item ten looks like two lists.
                     minWidth: fontSize * (block.ordered ? 1.5 : 0.9),
@@ -293,7 +293,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'transparent',
   },
   listRow: { flexDirection: 'row', alignItems: 'flex-start' },
-  listMarker: { fontFamily: NaviFonts.bold },
+  listMarker: {},
   listText: { flex: 1 },
   quote: { borderLeftWidth: 3 },
   rule: { height: StyleSheet.hairlineWidth, opacity: 0.6 },

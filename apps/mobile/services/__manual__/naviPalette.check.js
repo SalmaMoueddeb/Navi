@@ -141,6 +141,28 @@ Object.entries(STATUS_TONES).forEach(([name, tone]) => {
   assert.strictEqual(t.fontScale, 1);
   assert.strictEqual(t.minTouchTarget, BASE_TOUCH_TARGET, '44pt is the base, not an adaptation');
   assert.strictEqual(t.reduceMotion, false);
+  assert.strictEqual(t.fontFamily, 'system');
+  assert.strictEqual(t.fonts.regular, 'Manrope_400Regular');
+}
+
+// Low reading_comfort → dyslexia stack app-wide.
+{
+  const t = deriveAdaptiveTokens({
+    capabilities: [{ name: 'reading_comfort', value: 0.3 }],
+  });
+  assert.strictEqual(t.fontFamily, 'dyslexia');
+  assert.strictEqual(t.fonts.regular, 'OpenDyslexic_Regular');
+  assert.strictEqual(t.fonts.displayBold, 'OpenDyslexic_Bold');
+}
+
+// Session chip override beats profile.
+{
+  const t = deriveAdaptiveTokens({
+    capabilities: [{ name: 'reading_comfort', value: 0.2 }],
+    contentFontFamily: 'system',
+  });
+  assert.strictEqual(t.fontFamily, 'system');
+  assert.strictEqual(t.fonts.regular, 'Manrope_400Regular');
 }
 
 // An explicit preference beats an accepted adaptation. This is the rule the

@@ -28,9 +28,9 @@ import { useEffect, useRef } from 'react';
 import { Animated, Easing, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { NaviFonts } from '@/constants/naviFonts';
-import { useVoiceStatus } from '@/hooks/useVoiceStatus';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { useVoiceStatus } from '@/hooks/useVoiceStatus';
+import { buildAppFonts } from '@/services/calculations/appFonts';
 import NaviOrb from './ui/NaviOrb';
 
 /**
@@ -158,7 +158,8 @@ export default function VoiceStatusIndicator({ compact = false }) {
 }
 
 function makeStyles(tokens, compact) {
-  const { font } = tokens;
+  const { font, fonts: rawFonts } = tokens;
+  const f = rawFonts || buildAppFonts('system');
 
   return StyleSheet.create({
     container: compact
@@ -187,7 +188,7 @@ function makeStyles(tokens, compact) {
         },
     label: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 },
     text: {
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(14),
       flexShrink: 1,
     },

@@ -213,8 +213,10 @@ export async function submitUserTurn(
           reply =
             outcome.message ||
             'Adaptez d’abord la page, puis redemandez une explication simple.';
-        } else {
+        } else if (!outcome?.skipChatReply) {
           reply = outcome?.message || 'Voici une explication plus simple.';
+        } else {
+          return { route: 'explain_voice' };
         }
       } catch {
         reply = 'Je n’ai pas pu reformuler cette page pour le moment.';

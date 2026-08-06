@@ -25,7 +25,7 @@ import {
 } from '@/services/calculations/voiceAuthFlow';
 import { isNegative, markVoicePreferred } from '@/services/naviVoiceSession';
 import { correctAuthField } from '@/services/voice/correctUtterance';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import NaviOrb from './ui/NaviOrb';
 import NaviScreenBackground from './ui/NaviScreenBackground';
@@ -574,7 +574,8 @@ export default NaviAuthScreen;
  * hardcoding 44 would throw away the whole point of measuring.
  */
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap, fonts: f } = t;
+  const naviType = buildNaviType(f);
 
   return StyleSheet.create({
     container: { flex: 1 },
@@ -601,7 +602,7 @@ function makeStyles(t) {
       borderColor: sf.glassBorder,
     },
     speechText: {
-      ...NaviType.body,
+      ...naviType.body,
       fontSize: font(15),
       color: c.textPrimary,
       textAlign: 'center',
@@ -631,8 +632,8 @@ function makeStyles(t) {
       borderWidth: StyleSheet.hairlineWidth * 2,
       borderColor: sf.glassStrongBorder,
     },
-    tabText: { fontFamily: NaviFonts.semibold, fontSize: font(13.5), color: c.textSecondary },
-    tabTextActive: { fontFamily: NaviFonts.extrabold, color: c.accent },
+    tabText: { fontFamily: f.semibold, fontSize: font(13.5), color: c.textSecondary },
+    tabTextActive: { fontFamily: f.extrabold, color: c.accent },
 
     form: { width: '100%', gap: 13 },
     voiceGuideBtn: {
@@ -650,7 +651,7 @@ function makeStyles(t) {
     // Listening changes the icon as well as the fill, so the state is not
     // carried on colour alone.
     voiceGuideBtnActive: { backgroundColor: c.primary, borderColor: c.primary },
-    voiceGuideText: { fontFamily: NaviFonts.bold, color: c.accent, fontSize: font(14.5) },
+    voiceGuideText: { fontFamily: f.bold, color: c.accent, fontSize: font(14.5) },
     voiceGuideTextActive: { color: c.textOnPrimary },
 
     inputWrap: {
@@ -666,14 +667,14 @@ function makeStyles(t) {
     inputIcon: { marginRight: 10 },
     input: {
       flex: 1,
-      fontFamily: NaviFonts.medium,
+      fontFamily: f.medium,
       fontSize: font(15),
       color: c.textPrimary,
       paddingVertical: 14,
     },
     eyeBtn: { minWidth: tap, minHeight: tap, alignItems: 'center', justifyContent: 'center' },
     forgotBtn: { alignSelf: 'flex-end', minHeight: tap, justifyContent: 'center' },
-    forgotText: { fontFamily: NaviFonts.bold, fontSize: font(13), color: c.accent },
+    forgotText: { fontFamily: f.bold, fontSize: font(13), color: c.accent },
 
     submitBtn: {
       minHeight: Math.max(56, tap + 8),
@@ -681,11 +682,11 @@ function makeStyles(t) {
       alignItems: 'center',
       justifyContent: 'center',
     },
-    submitText: { color: '#fff', fontFamily: NaviFonts.bold, fontSize: font(16) },
+    submitText: { color: '#fff', fontFamily: f.bold, fontSize: font(16) },
 
     divider: { flexDirection: 'row', alignItems: 'center', gap: 12, marginVertical: 8 },
     dividerLine: { flex: 1, height: StyleSheet.hairlineWidth * 2, backgroundColor: sf.hairline },
-    dividerText: { fontFamily: NaviFonts.semibold, fontSize: font(12.5), color: c.textMuted },
+    dividerText: { fontFamily: f.semibold, fontSize: font(12.5), color: c.textMuted },
 
     socialRow: { flexDirection: 'row', justifyContent: 'center', gap: 14 },
     socialBtn: {

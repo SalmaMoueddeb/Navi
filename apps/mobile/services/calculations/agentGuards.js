@@ -108,8 +108,15 @@ const TERMINAL_PATTERNS = [
  * means something has gone wrong — a misread page, or a page trying to steer the
  * agent.
  */
+// Form-field clears are not account-deletion actions — « Effacer la saisie » on
+// a search widget must not block the adjacent Rechercher button.
+const FORM_FIELD_CLEAR_RE =
+  /effacer\s+la\s+saisie|vider\s+(le\s+)?champ|clear\s+(the\s+)?(field|input|search)|reset\s+(the\s+)?field/i;
+
+const SEARCH_CONTROL_RE = /recherch|search\b|lancer\s+la\s+recherche/i;
+
 const FORBIDDEN_PATTERNS = [
-  /\bdelete\b|supprimer|effacer/i,
+  /\bdelete\b|supprimer|\beffacer\b/i,
   /close (my )?account|supprimer (mon|le) compte|fermer (mon|le) compte/i,
   /\bunsubscribe\b|desabonner|resilier/i,
   /change (my )?password|changer (mon|le) mot de passe|modifier le mot de passe/i,
@@ -145,6 +152,8 @@ const ACTION_TYPES = new Set([
 const { normalizeText, normalizeIdentifier } = require('./textNormalize');
 const { boundRefForValue } = require('./fieldBinding');
 const { SUB_GOAL_ACTIONS } = require('./estimateStepBudget');
+const { tidyLabel } = require('./actionNarration');
+const { normalizeSearchQuery } = require('./searchQuery');
 
 /** A request longer than this is a session, not a request. Mirrors `MAX_SUB_GOALS`. */
 const MAX_SUB_GOALS = 8;
@@ -191,6 +200,26 @@ function matchesAny(patterns, ...texts) {
   const haystack = texts.filter(Boolean).join(' ');
   if (!haystack) return false;
   return patterns.some((pattern) => pattern.test(haystack));
+}
+
+function matchesForbidden(patterns, label, name, href, { taskDescription } = {}) {
+  const haystack = [label, name, href].filter(Boolean).join(' ');
+  if (!haystack) return false;
+  if (FORM_FIELD_CLEAR_RE.test(haystack)) return false;
+  if (taskDescription === 'search_general' && SEARCH_CONTROL_RE.test(haystack)) {
+    return false;
+  }
+  return patterns.some((pattern) => pattern.test(haystack));
+}
+
+function blockedActionMessage(element, task) {
+  if (task?.taskDescription === 'search_general') {
+    return 'Navi ne peut pas faire cette action sur ce bouton.';
+  }
+  const short = tidyLabel(element?.label || element?.name);
+  return short
+    ? `Navi ne fait pas cela tout seul : « ${short} ».`
+    : 'Navi ne peut pas faire cette action sur ce bouton.';
 }
 
 /**
@@ -299,6 +328,16 @@ function admitTask(agent5Output) {
     if (typeof value === 'string' && value.trim()) parameters[key] = value.trim();
   }
 
+  const userGoal =
+    typeof agent5Output.user_goal === 'string' && agent5Output.user_goal.trim()
+      ? agent5Output.user_goal.trim().slice(0, 500)
+      : null;
+
+  if (taskDescription === 'search_general' && parameters.query) {
+    const normalized = normalizeSearchQuery(parameters.query, userGoal || '');
+    if (normalized) parameters.query = normalized;
+  }
+
   return {
     admitted: true,
     task: {
@@ -321,10 +360,7 @@ function admitTask(agent5Output) {
       // NOT AUTHORISED VALUES. `allowedValues` above is unchanged and remains
       // the only thing `checkAction` will let the planner type. These describe
       // what the user asked for; they are never a source of text for a field.
-      userGoal:
-        typeof agent5Output.user_goal === 'string' && agent5Output.user_goal.trim()
-          ? agent5Output.user_goal.trim().slice(0, 500)
-          : null,
+      userGoal,
       successCriteria:
         typeof agent5Output.success_criteria === 'string' &&
         agent5Output.success_criteria.trim()
@@ -402,11 +438,8 @@ function checkAction(action, { elements = [], task = null, bindings = null } = {
     );
   }
 
-  if (matchesAny(FORBIDDEN_PATTERNS, label, name, href)) {
-    return block(
-      'forbidden_action',
-      `Navi ne fait pas cela tout seul : « ${element.label || element.name || 'cette action'} ».`
-    );
+  if (matchesForbidden(FORBIDDEN_PATTERNS, label, name, href, { taskDescription: task.taskDescription })) {
+    return block('forbidden_action', blockedActionMessage(element, task));
   }
 
   // EVERY ACTION THAT CLICKS CROSSES THIS, and `openAndPick` clicks.
@@ -517,11 +550,18 @@ const MAX_USER_VALUE_CHARS = 120;
  * TERMINAL_PATTERNS all still run on the action that would use the value.
  * Authorising the word "confirmer" does not authorise clicking a pay button.
  */
-function admitUserValue(text, { count = 0, allowedValues = null } = {}) {
+function admitUserValue(
+  text,
+  { count = 0, allowedValues = null, taskDescription = null, userGoal = null } = {}
+) {
   const refuse = (reason) => ({ admitted: false, reason });
 
-  const trimmed = String(text == null ? '' : text).trim();
+  let trimmed = String(text == null ? '' : text).trim();
   if (!trimmed) return refuse('empty');
+  if (taskDescription === 'search_general') {
+    const extracted = normalizeSearchQuery(trimmed, userGoal || '');
+    if (extracted) trimmed = extracted;
+  }
   if (trimmed.length > MAX_USER_VALUE_CHARS) return refuse('too_long');
   if (count >= MAX_USER_VALUES) return refuse('budget_exhausted');
 

@@ -48,7 +48,8 @@ import { naviRequest } from '@/lib/naviApi';
 import { naviConfig } from '@/lib/naviConfig';
 import { claimBusy } from '@/lib/naviBusy';
 import { analyzePage } from '@/services/NaviPageAnalysis';
-import { admitTask, admitUserValue, checkAction, isSameSite } from '@/services/calculations/agentGuards';
+import { admitTask, admitUserValue, checkAction, isSameSite, normalizeText } from '@/services/calculations/agentGuards';
+import { normalizeSearchQuery } from '@/services/calculations/searchQuery';
 import { detectChallenge } from '@/services/calculations/challengeDetection';
 import {
   findConsentButton,
@@ -131,6 +132,8 @@ const ACTION_TIMEOUT_MS = 8000;
 // eight-second dead wait into a quarter of a second with a true reason.
 const ACTION_NAV_POLL_MS = 250;
 const SETTLE_MS = 700;
+/** After a search submit, wait for navigation before judging the click. */
+const SEARCH_SETTLE_MS = 2200;
 /** Auto page-down when a ref is missing / not yet rendered (infinite scroll). */
 const MAX_SCROLL_RECOVERIES = 3;
 
@@ -1014,6 +1017,24 @@ export class NaviBrowserAgent {
     return true;
   }
 
+  _coerceSearchAction(action) {
+    if (!this._task || this._task.taskDescription !== 'search_general') return action;
+    const query = String(this._task.parameters?.query || '').trim();
+    if (!query || action?.type !== 'type') return action;
+    return { ...action, text: query };
+  }
+
+  _isSearchSubmitAction(action, snapshot) {
+    if (!this._task || this._task.taskDescription !== 'search_general') return false;
+    if (action?.type !== 'click' && action?.type !== 'submit') return false;
+    const target = (snapshot?.elements || []).find(
+      (el) => String(el?.ref) === String(action.ref)
+    );
+    if (!target) return action.type === 'submit';
+    const haystack = `${target.label || ''} ${target.name || ''} ${target.type || ''}`;
+    return /recherch|search|submit/i.test(haystack) || target.type === 'submit';
+  }
+
   /**
    * Perform one action in the page, and know why if no answer comes back.
    *
@@ -1254,24 +1275,35 @@ export class NaviBrowserAgent {
   _authorizeUserValue(text) {
     if (!this._task) return;
 
-    // The decision itself lives in `agentGuards`, next to the bound it widens,
-    // so a reviewer reading the typing rule sees its one exception rather than
-    // having to find it in a control loop three files away.
     const admission = admitUserValue(text, {
       count: this._userValueCount,
       allowedValues: this._task.allowedValues,
+      taskDescription: this._task.taskDescription,
+      userGoal: this._task.userGoal,
     });
     if (!admission.admitted) return;
 
     this._userValueCount += 1;
+    if (this._task.taskDescription === 'search_general' && admission.key.startsWith('reponse_utilisateur')) {
+      const normalized = normalizeSearchQuery(admission.value, this._task.userGoal || '');
+      if (normalized && normalized !== admission.value) {
+        admission.value = normalized;
+        admission.normalized = normalizeText(normalized);
+      }
+      this._task.parameters.query = admission.value;
+    }
     this._task.parameters[admission.key] = admission.value;
     this._task.allowedValues.add(admission.normalized);
+    const nextParams = {
+      ...(this._agent5Output?.parameters || {}),
+      [admission.key]: admission.value,
+    };
+    if (this._task.taskDescription === 'search_general') {
+      nextParams.query = admission.value;
+    }
     this._agent5Output = {
       ...this._agent5Output,
-      parameters: {
-        ...(this._agent5Output?.parameters || {}),
-        [admission.key]: admission.value,
-      },
+      parameters: nextParams,
     };
   }
 
@@ -1530,6 +1562,7 @@ export class NaviBrowserAgent {
     const current = this.getCurrentUrl?.() || null;
     if (current && isSameSite(current, this._task.targetSite)) {
       this._debug('reused_page', { url: String(current).slice(0, 120), site: this._task.targetSite });
+      await this._snapshotWhenReady('elements', { quiet: true });
       return;
     }
     this.navigate?.(startUrl);
@@ -2153,6 +2186,8 @@ export class NaviBrowserAgent {
           continue;
         }
 
+        action = this._coerceSearchAction(action);
+
         const guard = checkAction(action, {
           elements: snapshot.elements || [],
           task: this._task,
@@ -2273,11 +2308,12 @@ export class NaviBrowserAgent {
             this._recordStep(action, { ok: false }, { blocked: guard.reason });
 
             if (guard.reason === 'value_not_in_parameters') {
-              // The planner wanted to type something nobody authorised. That is
-              // the guard working — and it is also, almost always, a piece of
-              // information the user simply has not been asked for yet. Asking
-              // for it turns the block into the question it implies, instead of
-              // ending the run with a message the user cannot act on.
+              const query = String(this._task?.parameters?.query || '').trim();
+              if (query && action.type === 'type') {
+                this._task.allowedValues.add(normalizeText(query));
+                unchangedStreak = 0;
+                continue;
+              }
               const field = labelForAction(action, snapshot);
               const answer = await this._askUser(
                 field
@@ -2478,6 +2514,9 @@ export class NaviBrowserAgent {
         }
 
         const result = await this._performAction(action);
+        if (result?.ok && this._isSearchSubmitAction(action, snapshot)) {
+          await sleep(SEARCH_SETTLE_MS);
+        }
         if (result?.error === 'covered' && action.ref) {
           this._coveredRefs = this._coveredRefs || new Set();
           this._coveredRefs.add(String(action.ref));

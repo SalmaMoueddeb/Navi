@@ -16,7 +16,7 @@ import {
   View,
 } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 
 /**
@@ -139,7 +139,8 @@ export default function NaviResultSummary({
  * it acted on kept in monospace so a URL never reads as prose.
  */
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap, fonts: f } = t;
+  const naviType = buildNaviType(f);
   return StyleSheet.create({
     card: {
       backgroundColor: sf.glass,
@@ -176,12 +177,12 @@ function makeStyles(t) {
       gap: 3,
     },
     title: {
-      ...NaviType.displaySm,
+      ...naviType.displaySm,
       fontSize: font(16),
       color: c.textPrimary,
     },
     subtitle: {
-      fontFamily: NaviFonts.semibold,
+      fontFamily: f.semibold,
       fontSize: font(11.5),
       color: c.textMuted,
     },
@@ -211,7 +212,7 @@ function makeStyles(t) {
     },
     resultText: {
       flex: 1,
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(14),
       color: c.textPrimary,
       lineHeight: font(20),
@@ -226,7 +227,7 @@ function makeStyles(t) {
       marginTop: 4,
     },
     expandText: {
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13.5),
       color: c.accent,
     },
@@ -252,7 +253,7 @@ function makeStyles(t) {
     actionBtnPrimaryText: {
       color: c.textOnPrimary,
       fontSize: font(13.5),
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
     },
     actionBtnSecondary: {
       backgroundColor: sf.glassSoft,
@@ -262,7 +263,7 @@ function makeStyles(t) {
     actionBtnSecondaryText: {
       color: c.textSecondary,
       fontSize: font(13.5),
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
     },
     siteBadge: {
       flexDirection: 'row',

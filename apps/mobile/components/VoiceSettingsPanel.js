@@ -6,7 +6,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useEffect, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Switch, Text, View } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import naviNarrator from '@/services/NaviNarrator';
 import {
@@ -33,7 +33,7 @@ function nearest(steps, value) {
 
 export default function VoiceSettingsPanel() {
   const { tokens } = useNaviTheme();
-  const { colors, surfaces, font, minTouchTarget } = tokens;
+  const { colors, surfaces, font, minTouchTarget, fonts: f } = tokens;
   const s = useMemo(() => makeStyles(tokens), [tokens]);
   const [prefs, setPrefs] = useState(getVoicePreferences());
 
@@ -70,6 +70,7 @@ export default function VoiceSettingsPanel() {
         colors={colors}
         surfaces={surfaces}
         font={font}
+        fonts={f}
         minTouchTarget={minTouchTarget}
       />
       <Toggle
@@ -80,6 +81,7 @@ export default function VoiceSettingsPanel() {
         colors={colors}
         surfaces={surfaces}
         font={font}
+        fonts={f}
         minTouchTarget={minTouchTarget}
       />
       <Toggle
@@ -90,6 +92,7 @@ export default function VoiceSettingsPanel() {
         colors={colors}
         surfaces={surfaces}
         font={font}
+        fonts={f}
         minTouchTarget={minTouchTarget}
         isLast={false}
       />
@@ -118,7 +121,7 @@ export default function VoiceSettingsPanel() {
               <Text
                 style={{
                   color: active ? colors.textOnPrimary : colors.textSecondary,
-                  fontFamily: active ? NaviFonts.bold : NaviFonts.semibold,
+                  fontFamily: active ? f.bold : f.semibold,
                   fontSize: font(13),
                 }}
               >
@@ -152,7 +155,7 @@ export default function VoiceSettingsPanel() {
                 style={{
                   color: active ? colors.textOnPrimary : colors.textSecondary,
                   fontSize: font(13),
-                  fontFamily: active ? NaviFonts.bold : NaviFonts.semibold,
+                  fontFamily: active ? f.bold : f.semibold,
                 }}
               >
                 {rate.toFixed(2)}x
@@ -185,7 +188,7 @@ export default function VoiceSettingsPanel() {
                 style={{
                   color: active ? colors.textOnPrimary : colors.textSecondary,
                   fontSize: font(13),
-                  fontFamily: active ? NaviFonts.bold : NaviFonts.semibold,
+                  fontFamily: active ? f.bold : f.semibold,
                 }}
               >
                 {pitch.toFixed(1)}
@@ -207,7 +210,7 @@ export default function VoiceSettingsPanel() {
         accessibilityRole="button"
         accessibilityLabel="Tester la voix"
       >
-        <Text style={{ color: colors.textOnPrimary, fontFamily: NaviFonts.bold, fontSize: font(15) }}>
+        <Text style={{ color: colors.textOnPrimary, fontFamily: f.bold, fontSize: font(15) }}>
           Tester la voix
         </Text>
       </Pressable>
@@ -215,7 +218,7 @@ export default function VoiceSettingsPanel() {
   );
 }
 
-function Toggle({ label, hint, value, onChange, colors, surfaces, font, minTouchTarget, isLast = false }) {
+function Toggle({ label, hint, value, onChange, colors, surfaces, font, minTouchTarget, fonts: f, isLast = false }) {
   return (
     <View
       style={[
@@ -231,7 +234,7 @@ function Toggle({ label, hint, value, onChange, colors, surfaces, font, minTouch
         <Text
           style={{
             color: colors.textPrimary,
-            fontFamily: NaviFonts.bold,
+            fontFamily: f.bold,
             fontSize: font(14),
             flex: 1,
             paddingRight: 12,
@@ -250,7 +253,7 @@ function Toggle({ label, hint, value, onChange, colors, surfaces, font, minTouch
         <Text
           style={{
             color: colors.textMuted,
-            fontFamily: NaviFonts.regular,
+            fontFamily: f.regular,
             fontSize: font(11.5),
             marginTop: 3,
           }}
@@ -268,7 +271,8 @@ function Toggle({ label, hint, value, onChange, colors, surfaces, font, minTouch
  * an opaque `surface` card at 16pt, which read as a component from a different
  * app wedged into the middle of the settings list.
  */
-function makeStyles() {
+function makeStyles(t) {
+  const naviType = buildNaviType(t.fonts);
   return StyleSheet.create({
     card: {
       borderRadius: 32,
@@ -281,9 +285,9 @@ function makeStyles() {
       gap: 9,
       marginBottom: 8,
     },
-    title: { fontFamily: NaviType.displaySm.fontFamily },
+    title: { fontFamily: naviType.displaySm.fontFamily },
     sectionLabel: {
-      ...NaviType.eyebrow,
+      ...naviType.eyebrow,
       marginTop: 18,
       marginBottom: 9,
     },

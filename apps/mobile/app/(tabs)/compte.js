@@ -3,7 +3,7 @@ import GlassCard from '@/components/ui/GlassCard';
 import NaviScreenBackground from '@/components/ui/NaviScreenBackground';
 import { NAVI_TAB_BAR_SPACE } from '@/components/ui/NaviTabBar';
 import VoiceSettingsPanel from '@/components/VoiceSettingsPanel';
-import { naviFontFamily, NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { supabase } from '@/lib/supabase';
 import {
@@ -93,10 +93,11 @@ const ADAPTATION_OPTIONS = [
 /** The design's uppercase accent eyebrow, above every card. */
 function Eyebrow({ children, tone = 'accent', tokens, style }) {
   const { colors } = tokens;
+  const naviType = useMemo(() => buildNaviType(tokens.fonts), [tokens.fonts]);
   return (
     <Text
       style={[
-        NaviType.eyebrow,
+        naviType.eyebrow,
         { color: tone === 'accent' ? colors.accent : colors.textMuted },
         style,
       ]}
@@ -107,7 +108,8 @@ function Eyebrow({ children, tone = 'accent', tokens, style }) {
 }
 
 function ChoiceRow({ label, hint, options, selected, onSelect, tokens, isLast }) {
-  const { colors, surfaces, minTouchTarget, font } = tokens;
+  const { colors, surfaces, minTouchTarget, font, fonts: f } = tokens;
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
   return (
     <View
       style={[
@@ -145,7 +147,7 @@ function ChoiceRow({ label, hint, options, selected, onSelect, tokens, isLast })
               <Text
                 style={{
                   color: active ? colors.textOnPrimary : colors.textSecondary,
-                  fontFamily: naviFontFamily(active ? '700' : '600'),
+                  fontFamily: active ? f.bold : f.semibold,
                   fontSize: font(13),
                 }}
               >
@@ -161,6 +163,7 @@ function ChoiceRow({ label, hint, options, selected, onSelect, tokens, isLast })
 
 function ToggleRow({ label, hint, value, onChange, tokens, isLast }) {
   const { colors, surfaces, minTouchTarget, font } = tokens;
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
   return (
     <View
       style={[
@@ -194,6 +197,7 @@ function ToggleRow({ label, hint, value, onChange, tokens, isLast }) {
  */
 function TraitBar({ name, valueLabel, ratio, tokens }) {
   const { colors, surfaces, gradients, font } = tokens;
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
   return (
     <View>
       <View style={s.traitHead}>
@@ -235,8 +239,10 @@ export default function CompteScreen() {
   } = useNaviTheme();
 
   // Token destructuring (UI design system + theme scheme)
-  const { colors, surfaces, gradients, minTouchTarget, font, scheme } = tokens;
+  const { colors, surfaces, gradients, minTouchTarget, font, scheme, fonts: f } = tokens;
   const window = useWindowDimensions();
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
+  const naviType = useMemo(() => buildNaviType(tokens.fonts), [tokens.fonts]);
 
   // Dynamic Shadows for redesign cards
   const cardShadow = scheme === 'dark' ? NaviShadowsDark.cardGlass : NaviShadows.cardGlass;
@@ -427,7 +433,7 @@ export default function CompteScreen() {
             <View style={s.profileInfo}>
               <Text
                 numberOfLines={1}
-                style={[NaviType.displayMd, { color: colors.textPrimary, fontSize: font(21) }]}
+                style={[naviType.displayMd, { color: colors.textPrimary, fontSize: font(21) }]}
               >
                 {userName}
               </Text>
@@ -477,7 +483,7 @@ export default function CompteScreen() {
               { backgroundColor: surfaces.glassSoft, borderColor: surfaces.glassSoftBorder },
             ]}
           >
-            <Text style={{ ...NaviType.body, fontSize: font(15), lineHeight: font(22.5), color: colors.textPrimary }}>
+            <Text style={{ ...naviType.body, fontSize: font(15), lineHeight: font(22.5), color: colors.textPrimary }}>
               Ton rendez-vous est confirmé pour mardi à 14h20.
             </Text>
           </View>
@@ -504,7 +510,7 @@ export default function CompteScreen() {
                   <Text
                     style={{
                       color: active ? colors.textOnPrimary : colors.textSecondary,
-                      fontFamily: naviFontFamily(active ? '700' : '600'),
+                      fontFamily: active ? f.bold : f.semibold,
                       fontSize: font(13),
                     }}
                   >
@@ -627,13 +633,13 @@ export default function CompteScreen() {
                     onPress={() => respondToProposal('accepted')}
                     style={[s.choice, { backgroundColor: colors.primary, minHeight: minTouchTarget, paddingHorizontal: 16 }]}
                   >
-                    <Text style={{ color: '#fff', fontFamily: NaviFonts.semibold }}>Accepter</Text>
+                    <Text style={{ color: '#fff', fontFamily: f.semibold }}>Accepter</Text>
                   </Pressable>
                   <Pressable
                     onPress={() => respondToProposal('refused')}
                     style={[s.choice, { borderColor: colors.cardBorder, minHeight: minTouchTarget, paddingHorizontal: 16 }]}
                   >
-                    <Text style={{ color: colors.textPrimary, fontFamily: NaviFonts.regular }}>Refuser</Text>
+                    <Text style={{ color: colors.textPrimary, fontFamily: f.regular }}>Refuser</Text>
                   </Pressable>
                 </View>
               </View>
@@ -717,7 +723,7 @@ export default function CompteScreen() {
                   onPress={runLabPreview}
                   style={[s.choice, { backgroundColor: colors.primary, minHeight: minTouchTarget, flex: 1 }]}
                 >
-                  <Text style={{ color: '#fff', fontFamily: NaviFonts.semibold }}>Aperçu</Text>
+                  <Text style={{ color: '#fff', fontFamily: f.semibold }}>Aperçu</Text>
                 </Pressable>
                 <Pressable
                   onPress={applyLabLocal}
@@ -775,7 +781,10 @@ export default function CompteScreen() {
   );
 }
 
-const s = StyleSheet.create({
+function makeStyles(t) {
+  const { fonts: f } = t;
+  const naviType = buildNaviType(f);
+  return StyleSheet.create({
   screen: { flex: 1 },
   container: { flex: 1 },
   content: {
@@ -793,9 +802,9 @@ const s = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  avatarText: { fontFamily: NaviType.displayMd.fontFamily, fontSize: 20 },
+  avatarText: { fontFamily: naviType.displayMd.fontFamily, fontSize: 20 },
   profileInfo: { flex: 1 },
-  profileEmail: { marginTop: 2, fontFamily: NaviFonts.semibold },
+  profileEmail: { marginTop: 2, fontFamily: f.semibold },
 
   cardShell: { marginBottom: 14 },
   cardPad: { padding: 20 },
@@ -811,7 +820,7 @@ const s = StyleSheet.create({
     paddingHorizontal: 20,
   },
   listPad: { paddingHorizontal: 20 },
-  cardSub: { marginTop: 6, marginBottom: 14, fontFamily: NaviFonts.regular },
+  cardSub: { marginTop: 6, marginBottom: 14, fontFamily: f.regular },
   sectionLabel: { marginLeft: 4, marginBottom: 10, marginTop: 6 },
 
   sample: {
@@ -822,16 +831,16 @@ const s = StyleSheet.create({
   },
 
   traitHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 6 },
-  traitName: { fontFamily: NaviFonts.bold, flex: 1 },
-  traitValue: { fontFamily: NaviFonts.bold },
+  traitName: { fontFamily: f.bold, flex: 1 },
+  traitValue: { fontFamily: f.bold },
   traitTrack: { height: 7, borderRadius: 999, overflow: 'hidden' },
-  traitFoot: { marginTop: 14, fontFamily: NaviFonts.regular },
-  emptyTrait: { fontFamily: NaviFonts.regular, lineHeight: 20 },
+  traitFoot: { marginTop: 14, fontFamily: f.regular },
+  emptyTrait: { fontFamily: f.regular, lineHeight: 20 },
 
   row: { paddingVertical: 15, gap: 10 },
   toggleHeader: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  rowLabel: { fontFamily: NaviFonts.bold },
-  rowHint: { lineHeight: 17, fontFamily: NaviFonts.regular },
+  rowLabel: { fontFamily: f.bold },
+  rowHint: { lineHeight: 17, fontFamily: f.regular },
   choices: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   choice: {
     flexDirection: 'row',
@@ -855,9 +864,9 @@ const s = StyleSheet.create({
     marginTop: 10,
     borderWidth: StyleSheet.hairlineWidth * 2,
   },
-  logoutText: { fontFamily: NaviFonts.bold },
+  logoutText: { fontFamily: f.bold },
   versionRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, marginTop: 20 },
-  version: { textAlign: 'center', fontFamily: NaviFonts.regular },
+  version: { textAlign: 'center', fontFamily: f.regular },
   labStepper: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 6 },
   labBtn: {
     width: 36,
@@ -867,5 +876,6 @@ const s = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  labValue: { minWidth: 56, textAlign: 'center', fontFamily: NaviFonts.semibold },
-});
+  labValue: { minWidth: 56, textAlign: 'center', fontFamily: f.semibold },
+  });
+}

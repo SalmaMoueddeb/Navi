@@ -122,3 +122,41 @@ export const NaviType = {
   /** 16px, 700 — the label inside a gradient button. */
   button: { fontFamily: NaviFonts.bold, fontSize: 16 },
 };
+
+/**
+ * Type ramp with profile-driven font families (body + display).
+ *
+ * @param {ReturnType<import('@/services/calculations/appFonts').buildAppFonts>} fonts
+ */
+export function buildNaviType(fonts) {
+  const f = fonts || NaviFonts;
+  const d = fonts
+    ? {
+        regular: fonts.displayRegular,
+        medium: fonts.displayMedium,
+        semibold: fonts.displaySemibold,
+        bold: fonts.displayBold,
+      }
+    : NaviDisplayFonts;
+  return {
+    displayXL: { fontFamily: d.semibold, fontSize: 34, lineHeight: 36, letterSpacing: -1 },
+    displayLg: { fontFamily: d.semibold, fontSize: 27, lineHeight: 30, letterSpacing: -0.55 },
+    displayMd: { fontFamily: d.semibold, fontSize: 21, lineHeight: 26, letterSpacing: -0.42 },
+    displaySm: { fontFamily: d.semibold, fontSize: 17, lineHeight: 22, letterSpacing: -0.17 },
+    body: { fontFamily: f.regular, fontSize: 15, lineHeight: 22.5 },
+    bodyStrong: { fontFamily: f.bold, fontSize: 15, lineHeight: 22.5 },
+    bodySm: { fontFamily: f.regular, fontSize: 13.5, lineHeight: 19.5 },
+    caption: { fontFamily: f.bold, fontSize: 12.5, lineHeight: 17 },
+    captionSm: { fontFamily: f.semibold, fontSize: 11.5, lineHeight: 16 },
+    eyebrow: {
+      fontFamily: f.extrabold,
+      fontSize: 10,
+      lineHeight: 14,
+      letterSpacing: 1.1,
+      textTransform: 'uppercase',
+    },
+    tab: { fontFamily: f.bold, fontSize: 11, letterSpacing: 0.11 },
+    tabActive: { fontFamily: f.extrabold, fontSize: 11, letterSpacing: 0.11 },
+    button: { fontFamily: f.bold, fontSize: 16 },
+  };
+}
