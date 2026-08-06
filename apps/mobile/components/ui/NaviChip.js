@@ -12,7 +12,7 @@
 import { Pressable, StyleSheet, Text } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import { NaviType } from '@/constants/naviFonts';
 
 export default function NaviChip({ label, onPress, selected = false, style, accessibilityHint }) {

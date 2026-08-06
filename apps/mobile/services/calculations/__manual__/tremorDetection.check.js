@@ -86,7 +86,11 @@ assert.ok(aligned, 'a 3s burst must align');
 assert.ok(aligned.count >= 16, 'aligned grid must be long enough to score');
 assert.ok(aligned.gyroDegPerSec, 'gyroscope channels must survive alignment');
 assert.strictEqual(alignBurst([], [], RATE), null, 'no samples means no burst');
-assert.strictEqual(computeDeviceTremorIndex(null), null, 'no burst means no reading');
+assert.strictEqual(
+  computeDeviceTremorIndex(null).rejected,
+  true,
+  'no burst means rejected reading'
+);
 
 const accelOnlyBurst = buildBurst({ tremorDeg: 3, withGyro: false });
 assert.strictEqual(accelOnlyBurst.gyroDegPerSec, null, 'a missing gyroscope leaves null channels');
@@ -101,14 +105,23 @@ assert.strictEqual(isHeldInHand(null).held, false);
 // A phone lying flat on a buzzing surface must produce no reading at all, even
 // though the accelerometer is oscillating hard in the tremor band.
 const onTable = buildBurst({ tremorDeg: 3, baseXDeg: 0.5, baseYDeg: 1 });
-assert.strictEqual(computeDeviceTremorIndex(onTable), null, 'a flat vibrating phone is not a hand');
+assert.strictEqual(
+  computeDeviceTremorIndex(onTable).rejected,
+  true,
+  'a flat vibrating phone is not a hand'
+);
 
 // --- the gait gate -------------------------------------------------------------
 
 // Walking while scrolling: the phone IS held, so the gravity gate passes. Only
 // the amount of slow motion gives it away.
 const walking = computeDeviceTremorIndex(buildBurst({ tremorDeg: 1, slowDeg: 10, slowHz: 2 }));
-assert.strictEqual(walking, null, 'a window taken while walking is unmeasurable, not calm');
+assert.strictEqual(
+  walking.rejected,
+  true,
+  'a window taken while walking is unmeasurable, not calm'
+);
+assert.strictEqual(walking.rejectReason, 'grossMotion');
 
 // --- correlation ---------------------------------------------------------------
 
@@ -125,7 +138,7 @@ assert.ok(peakCorrelation(wave, unrelated, 4) < 0.7, 'different frequencies do n
 // --- confirmed tremor ----------------------------------------------------------
 
 const confirmed = computeDeviceTremorIndex(buildBurst({ tremorDeg: 3, tremorHz: 8 }));
-assert.ok(confirmed, 'a held hand with 8Hz oscillation must produce a reading');
+assert.ok(confirmed && !confirmed.rejected, 'a held hand with 8Hz oscillation must produce a reading');
 assert.ok(confirmed.index > 0.2, `index should be well above zero, got ${confirmed.index}`);
 assert.ok(Math.abs(confirmed.frequencyHz - 8) < 2, `frequency should be ~8Hz, got ${confirmed.frequencyHz}`);
 assert.strictEqual(confirmed.agreement, true, 'accelerometer and gyroscope must agree here');
@@ -137,7 +150,7 @@ assert.ok(confirmed.grossMotionDeg < 3, 'a still hold has little slow motion');
 // --- accelerometer only --------------------------------------------------------
 
 const accelOnly = computeDeviceTremorIndex(buildBurst({ tremorDeg: 3, withGyro: false }));
-assert.ok(accelOnly, 'a device without a gyroscope still reports');
+assert.ok(accelOnly && !accelOnly.rejected, 'a device without a gyroscope still reports');
 assert.ok(accelOnly.index > 0.2, 'the index survives without the gyroscope');
 assert.strictEqual(accelOnly.agreement, null, 'there is nothing to agree with');
 assert.ok(accelOnly.confidence < confirmed.confidence, 'but it is less confident than a confirmed reading');
@@ -148,14 +161,14 @@ assert.deepStrictEqual(accelOnly.sensors, ['accelerometer']);
 // The accelerometer oscillates at 8Hz while the gyroscope sees 13Hz: whatever
 // this is, it is not a wrist rotating at 8Hz.
 const disagreeing = computeDeviceTremorIndex(buildBurst({ tremorDeg: 3, tremorHz: 8, gyroHz: 13, gyroDeg: 3 }));
-assert.ok(disagreeing, 'the reading is still reported');
+assert.ok(disagreeing && !disagreeing.rejected, 'the reading is still reported');
 assert.strictEqual(disagreeing.agreement, false, 'but not as agreement');
 assert.ok(disagreeing.confidence < 0.3, `confidence must drop, got ${disagreeing.confidence}`);
 
 // --- a genuinely steady hand ---------------------------------------------------
 
 const steady = computeDeviceTremorIndex(buildBurst({ tremorDeg: 0 }));
-assert.ok(steady, 'a qualified window always reports, even when calm');
+assert.ok(steady && !steady.rejected, 'a qualified window always reports, even when calm');
 assert.strictEqual(steady.index, 0, 'no oscillation means an index of exactly zero');
 
 // --- regression: the bug this module exists to fix -----------------------------

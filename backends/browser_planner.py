@@ -36,6 +36,11 @@ _AGENT5 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Agent5")
 if _AGENT5 not in sys.path:
     sys.path.append(_AGENT5)
 
+# Imported rather than restated: the device's budget table, Agent 5's schema and
+# this admission gate must agree on what a step may be, or a step that one layer
+# accepts is dropped without comment by the next.
+from schemas import MAX_SUB_GOALS, VALID_SUB_GOAL_ACTIONS  # noqa: E402
+
 # Mirrors agentGuards.js. Kept in both places deliberately: the device must be
 # able to refuse without asking, and the server must refuse without trusting.
 ACTIONABLE_INTENTS = {"direct_navigation", "specific_task"}
@@ -57,7 +62,14 @@ PLANNABLE_ACTIONS = {
 
 # Enough page to plan with, not enough to bury the instruction. A list this long
 # already means the planner should be scrolling or narrowing, not reading further.
-MAX_ELEMENTS_IN_PROMPT = 60
+#
+# KEEP THIS >= `MAX_ELEMENTS_TO_SEND` IN `snapshotCap.js`. The device caps at 80
+# and this capped at 60, so twenty elements were dropped here on every single
+# call — silently, after the device had already decided which eighty mattered.
+# Two caps in two repositories, disagreeing, with only the lower one visible in
+# the prompt: the boulanger run asked "où est le champ de recherche ?" about a
+# page whose search field had been discarded on this line.
+MAX_ELEMENTS_IN_PROMPT = 80
 
 SYSTEM_PROMPT = """Tu es Agent 8, le planificateur de navigation de Navi.
 
@@ -105,6 +117,10 @@ RÈGLES ABSOLUES :
    label ou placeholder matche, sinon "ask".
 6. Si tu ne vois pas comment avancer, réponds "ask" avec une question précise,
    ou "done" si la tâche semble terminée. Ne devine pas.
+   Les éléments interactifs listés font AUTORITÉ sur un résumé Agent 6 qui parle
+   d'« erreur » ou de page cassée : s'il y a un champ de recherche ou des liens
+   utiles dans ÉLÉMENTS, continue (type/click) — ne réponds PAS "ask" seulement
+   parce qu'Agent 6 a dit que la page est en erreur.
 7. Quand l'utilisateur vient de répondre à une question, sa réponse a été
    ajoutée aux paramètres autorisés. Recopie-la EXACTEMENT telle qu'elle
    apparaît dans la liste des paramètres : ne la reformate pas, ne la traduis
@@ -126,10 +142,17 @@ RÈGLES ABSOLUES :
 11. Si l'action que tu envisages est identique à la dernière de l'historique et
    qu'elle a réussi, c'est qu'elle est déjà faite. Passe à l'étape suivante, ou
    réponds "done" si le but est atteint.
-12. RECHERCHE PRODUIT. Si les paramètres contiennent "query" (ex. « aspirateur »)
-   et qu'un champ de recherche est visible, tape IMMÉDIATEMENT ce terme puis
-   lance la recherche (click sur le bouton, ou submit). Ne demande JAMAIS à
+12. RECHERCHE. Si les paramètres contiennent "query" (ex. « aspirateur »)
+   et qu'un champ de recherche est visible, ET que l'historique n'a PAS encore
+   lancé cette recherche avec succès, tape IMMÉDIATEMENT ce terme puis lance
+   la recherche (click sur le bouton, ou submit). Ne demande JAMAIS à
    l'utilisateur où cliquer ni de reformuler le produit déjà fourni.
+   EXCEPTION — NE PAS RE-CHERCHER : si l'historique montre déjà un type+submit
+   (ou click « rechercher ») réussi pour cette query, OU si la page actuelle
+   est déjà une page de résultats / un article de contenu (ex. URL /wiki/…,
+   site_type informational, titre ou corps qui répond à la requête), alors
+   N'utilise PAS le champ de recherche du bandeau. Ouvre un résultat pertinent
+   s'il reste à le faire, sinon réponds "done".
 13. TRI / MOINS CHER. Si l'utilisateur demande les moins chers / prix croissant,
    clique un contrôle de TRI (« Prix croissant », « Moins cher »). N'utilise
    PAS les champs de filtre min/max prix vides — ce n'est pas un tri.
@@ -140,8 +163,76 @@ RÈGLES ABSOLUES :
 15. NAVIGATION INTRA-SITE. Pour changer de page sur le MÊME site : préfère
    "click" sur un lien avec href, ou "navigate" vers une URL du même domaine
    que la page actuelle. N'utilise PAS "navigate" vers un autre domaine.
+16. LES ÉTAPES DEMANDÉES FONT AUTORITÉ. Quand la section « ÉTAPES DEMANDÉES »
+   est présente, elle décrit la demande complète, dans l'ordre.
+   - Une étape marquée [FAIT] est FAITE. Ne la refais JAMAIS, même si la page
+     semble t'inviter à le faire. Un champ de recherche visible sur une page de
+     résultats n'est pas une invitation à relancer la recherche.
+   - Travaille sur la PREMIÈRE étape [À FAIRE], celle que la flèche « → »
+     désigne. N'anticipe pas les suivantes.
+   - Quand elles sont toutes [FAIT], ou quand « C'EST RÉUSSI QUAND » est
+     visiblement vrai à l'écran, réponds "done".
+   - Ajoute "sub_goal": <numéro de l'étape> à ton action, pour dire sur
+     laquelle tu travailles.
+17. ÉTAPE "open_result" : il s'agit d'ouvrir un RÉSULTAT — clique un lien de
+   la liste (un élément <a> avec un href vers une page de contenu). N'utilise
+   pas le champ de recherche, ne retape pas la requête : elle a déjà été
+   lancée, c'est pour cela que ces résultats sont à l'écran.
+   Sur un site documentaire (ex. bofip.impots.gouv.fr, service-public.fr),
+   préfère le premier résultat de liste pertinent au bandeau de recherche.
+18. Ne re-propose JAMAIS une ref listée comme covered (historique ou section
+   RÉFS À ÉVITER). Choisis un autre produit, un lien parent, ou "navigate"
+   same-site si un href est disponible. Un overlay n'est pas un refus de
+   la tâche.
 
 Réponds uniquement avec l'objet JSON."""
+
+
+def _clean_goal_text(value: Any, limit: int) -> Optional[str]:
+    """Trimmed and length-capped, or None. Empty string is not a value."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text[:limit] if text else None
+
+
+def _admit_sub_goals(raw: Any) -> list[dict]:
+    """
+    The steps of the request, as the prompt will render them.
+
+    RE-VALIDATED HERE EVEN THOUGH AGENT 5 ALREADY NORMALISED THEM, for the same
+    reason `admit_task` re-checks the task type: this endpoint is reachable by
+    anything holding a token, and a planner that rendered whatever list it was
+    handed would put arbitrary caller text into its own prompt.
+
+    Unusable entries are dropped rather than raising — a request with one broken
+    step should still be planned from the steps that are good.
+    """
+    if not isinstance(raw, list):
+        return []
+
+    admitted: list[dict] = []
+    for entry in raw[:MAX_SUB_GOALS]:
+        if not isinstance(entry, dict):
+            continue
+        action = str(entry.get("action") or "").strip().lower()
+        if action not in VALID_SUB_GOAL_ACTIONS:
+            continue
+        what = _clean_goal_text(entry.get("what"), 200)
+        if not what:
+            continue
+        admitted.append(
+            {
+                "order": len(admitted) + 1,
+                "action": action,
+                "what": what,
+                # The DEVICE owns this: it is worked out from what actually
+                # happened on the page (`subGoalProgress`), not from the
+                # planner's own opinion of its progress. Read here, never set.
+                "done": bool(entry.get("done", False)),
+            }
+        )
+    return admitted
 
 
 class PlanRefused(Exception):
@@ -207,12 +298,28 @@ def admit_task(task: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, str) and value.strip()
     }
 
+    # THE SHAPE THIS RETURNS IS THE ONLY THING THE PROMPT EVER SEES.
+    #
+    # It is rebuilt key by key rather than copied, which is right — an admission
+    # gate that passed through whatever it was handed would not be a gate. But
+    # it also means anything not named here is dropped SILENTLY, on every call,
+    # and the only symptom is a planner that seems not to have understood. Two
+    # fields have to be added below for the goal to survive the trip; if a third
+    # is ever added upstream, this is the line it dies on.
     return {
         "task_description": description,
         "target_site": target_site,
         "intent_type": task["intent_type"],
         "confidence": confidence,
         "parameters": parameters,
+        # NOT TYPEABLE. These describe the goal; `parameters` above is still the
+        # only source of text the planner may put into a field, and `_sanitize`
+        # plus `agentGuards.checkAction` on the device both enforce that
+        # unchanged. Same standing as `user_input`: instruction from the user,
+        # never content from the page.
+        "user_goal": _clean_goal_text(task.get("user_goal"), 500),
+        "success_criteria": _clean_goal_text(task.get("success_criteria"), 300),
+        "sub_goals": _admit_sub_goals(task.get("sub_goals")),
     }
 
 
@@ -250,6 +357,12 @@ def _describe_elements(elements: list[dict]) -> str:
             bits.append("disabled")
         if not element.get("inViewport"):
             bits.append("hors-écran")
+        if element.get("inShadow"):
+            bits.append("shadow")
+        if element.get("inFrame"):
+            bits.append("iframe")
+        if element.get("customHost"):
+            bits.append("customHost:search")
         lines.append("  - " + " ".join(bits))
 
     if len(elements) > MAX_ELEMENTS_IN_PROMPT:
@@ -436,6 +549,12 @@ def _normalize_history_entry(entry: dict) -> Optional[dict]:
     if changed is None:
         changed = result.get("changed")
 
+    covered_by = entry.get("coveredBy") or result.get("coveredBy")
+    covered_by_selector = (
+        entry.get("coveredBySelector") or result.get("coveredBySelector")
+    )
+    covered_by_text = entry.get("coveredByText") or result.get("coveredByText")
+
     return {
         "type": str(kind),
         "ref": None if ref is None else str(ref),
@@ -448,6 +567,9 @@ def _normalize_history_entry(entry: dict) -> Optional[dict]:
         # the planner that a scroll achieved nothing.
         "changed": changed if isinstance(changed, bool) else None,
         "question": entry.get("question") or action.get("question"),
+        "covered_by": covered_by,
+        "covered_by_selector": covered_by_selector,
+        "covered_by_text": covered_by_text,
     }
 
 
@@ -505,6 +627,15 @@ def render_history(history: Optional[list[dict]]) -> tuple[str, int, int]:
             outcome = f"refusé ({normalized['blocked']})"
         else:
             outcome = normalized["error"] or "échec"
+            if normalized["error"] == "covered":
+                cover = (
+                    normalized.get("covered_by_selector")
+                    or normalized.get("covered_by")
+                    or ""
+                )
+                cover_text = normalized.get("covered_by_text") or ""
+                detail = " ".join(p for p in (cover, cover_text) if p).strip()
+                outcome = f"covered by {detail}" if detail else "covered"
 
         lines.append(f"  {index + 1}. {normalized['type']}{target}{typed} -> {outcome}")
 
@@ -518,6 +649,9 @@ def _build_prompt(
     analysis: Optional[dict],
     user_input: Optional[str] = None,
     field_bindings: Optional[list[dict]] = None,
+    conversation: Optional[list[dict]] = None,
+    crawl_hints: Optional[dict] = None,
+    avoid_refs: Optional[list[str]] = None,
 ) -> str:
     parameters = "\n".join(f"  {key} = {value}" for key, value in admitted["parameters"].items())
 
@@ -525,6 +659,48 @@ def _build_prompt(
         f"TÂCHE : {admitted['task_description']} sur {admitted['target_site']}",
         f"PARAMÈTRES AUTORISÉS (les seules valeurs saisissables) :\n{parameters or '  (aucun)'}",
     ]
+
+    # WHAT THE USER ASKED FOR, ABOVE EVERYTHING EXCEPT THE TASK TYPE.
+    #
+    # The task line above describes ONE action. « Ouvre Wikipedia et cherche
+    # "Rome wars", puis ouvre le premier lien » arrived as `search_general` with
+    # `query = Rome wars`, and that is a complete, accurate description of a
+    # different request. Standing on a page of results with "search for Rome
+    # wars" as its whole instruction, the planner did the only thing left and
+    # searched again — six times, until the budget ran out.
+    #
+    # INSTRUCTION, NOT CONTENT, like `user_input` below: it comes from the
+    # device, nothing on the page can reach it, and `PARAMÈTRES AUTORISÉS` above
+    # is still the only text that may be typed anywhere.
+    if admitted.get("user_goal"):
+        goal_lines = [f"OBJECTIF (les mots de l'utilisateur) : « {admitted['user_goal']} »"]
+        if admitted.get("success_criteria"):
+            goal_lines.append(f"C'EST RÉUSSI QUAND : {admitted['success_criteria']}")
+        sections.append("\n".join(goal_lines))
+
+    # THE STEP LIST, AND WHY IT IS THE PART THAT STOPS THE LOOP.
+    #
+    # `done` is decided on the DEVICE, from what actually happened on the page —
+    # not from the planner's own account of its progress, which is the thing in
+    # question. So this list is evidence, and "ne relance pas une recherche déjà
+    # faite" becomes a rule the model can check rather than infer.
+    sub_goals = admitted.get("sub_goals") or []
+    if sub_goals:
+        rendered_goals = "\n".join(
+            f"  {goal['order']}. [{'FAIT' if goal.get('done') else 'À FAIRE'}] {goal['what']}"
+            f"  ({goal['action']})"
+            for goal in sub_goals
+        )
+        remaining = [goal for goal in sub_goals if not goal.get("done")]
+        if remaining:
+            nxt = remaining[0]
+            tail = (
+                f"\n  → L'étape à faire MAINTENANT est la n°{nxt['order']} "
+                f"({nxt['action']}) : {nxt['what']}."
+            )
+        else:
+            tail = "\n  → Toutes les étapes sont faites. Réponds \"done\"."
+        sections.append("ÉTAPES DEMANDÉES :\n" + rendered_goals + tail)
 
     # WHAT THE USER JUST SAID, ABOVE THE PAGE AND BELOW THE TASK.
     #
@@ -549,6 +725,45 @@ def _build_prompt(
             "dans les paramètres autorisés ci-dessus."
         )
 
+    # Recent chat turns — follow the latest goal; do not restart a search already typed.
+    if conversation:
+        lines = []
+        for turn in conversation[-6:]:
+            if not isinstance(turn, dict):
+                continue
+            role = str(turn.get("role") or "?").strip()[:20]
+            text = str(turn.get("text") or "").strip().replace("\n", " ")[:200]
+            if text:
+                lines.append(f"  [{role}] {text}")
+        if lines:
+            sections.append(
+                "CONVERSATION RÉCENTE :\n"
+                + "\n".join(lines)
+                + "\n  Suis le dernier objectif utilisateur. "
+                "Ne relance pas une recherche déjà faite si le champ est filled."
+            )
+
+    if crawl_hints and isinstance(crawl_hints, dict):
+        notes = str(crawl_hints.get("notes") or "").strip()[:400]
+        flows = crawl_hints.get("main_flows") or []
+        guesses = crawl_hints.get("search_selectors_guess") or []
+        hint_bits = []
+        if notes:
+            hint_bits.append(f"  notes: {notes}")
+        if isinstance(flows, list) and flows:
+            hint_bits.append(
+                "  flux: " + "; ".join(str(f)[:80] for f in flows[:5])
+            )
+        if isinstance(guesses, list) and guesses:
+            hint_bits.append(
+                "  indices recherche: " + "; ".join(str(g)[:60] for g in guesses[:5])
+            )
+        if hint_bits:
+            sections.append(
+                "INDICES SITE (crawl, orientation seulement — tu n'agis que via refs) :\n"
+                + "\n".join(hint_bits)
+            )
+
     sections.append(
         f"PAGE ACTUELLE : {page.get('url', '?')}\nTitre : {page.get('title', '?')}"
     )
@@ -563,6 +778,45 @@ def _build_prompt(
             sections.append(f"TYPE DE PAGE (Agent 6) : {site_type}")
         if summary:
             sections.append(f"RÉSUMÉ DE LA PAGE (Agent 6) : {summary}")
+
+        # WHERE WE ARE, RELATIVE TO THE GOAL — the observation that turns the
+        # stop rule from something the model must infer into something it can
+        # check. Rule 12 already said "ne relance pas une recherche si la page
+        # actuelle est déjà une page de résultats", and asked the model to work
+        # that out from a URL and an element list. `page_state` says it.
+        progress = analysis.get("goal_progress")
+        if isinstance(progress, dict):
+            state = progress.get("page_state") or "other"
+            verdict = (
+                "OUI — le contenu demandé est à l'écran"
+                if progress.get("answers_user_goal")
+                else "pas encore"
+            )
+            lines = [
+                f"ÉTAT VIS-À-VIS DE L'OBJECTIF (Agent 6) : {verdict}",
+                f"  nature de la page : {state}",
+            ]
+            if progress.get("reason"):
+                lines.append(f"  pourquoi : {str(progress['reason'])[:200]}")
+
+            items = progress.get("result_items") or []
+            if items:
+                # Named so the planner can click one by its label instead of
+                # reaching for the search box again.
+                rendered_items = "\n".join(
+                    f"    - {str(item.get('title') or '')[:80]}"
+                    for item in items[:5]
+                    if isinstance(item, dict) and item.get("title")
+                )
+                if rendered_items:
+                    lines.append("  résultats visibles :\n" + rendered_items)
+
+            if state == "results":
+                lines.append(
+                    "  → La recherche a DÉJÀ abouti. N'utilise pas le champ de "
+                    "recherche : ouvre un résultat, ou réponds \"done\"."
+                )
+            sections.append("\n".join(lines))
 
         # THE PART THAT ACTUALLY CHANGES A PLAN.
         #
@@ -654,6 +908,17 @@ def _build_prompt(
 
     rendered, _usable, _total = render_history(history)
     sections.append(f"ACTIONS DÉJÀ EFFECTUÉES :\n{rendered}")
+
+    avoided = [
+        str(r).strip()
+        for r in (avoid_refs or [])
+        if r is not None and str(r).strip()
+    ][:40]
+    if avoided:
+        sections.append(
+            "RÉFS À ÉVITER (déjà covered — ne les re-propose JAMAIS) : "
+            + ", ".join(avoided)
+        )
 
     sections.append("Quelle est la prochaine action ? Réponds avec un seul objet JSON.")
     return "\n\n".join(sections)
@@ -828,7 +1093,68 @@ def _sanitize(
         confidence = min(confidence, 0.3)
 
     result["confidence"] = confidence
+
+    # WHICH STEP THE MODEL THINKS IT IS ON — carried through, but a HINT and
+    # nothing more. The device decides what is actually done by looking at the
+    # page (`subGoalProgress`), because "have I finished?" is exactly the
+    # question a model that has lost the plot answers wrongly. Kept for the log
+    # and as a tie-break, clamped to a step that exists so a stray number cannot
+    # mark anything.
+    sub_goal = action.get("sub_goal") if isinstance(action, dict) else None
+    try:
+        sub_goal = int(sub_goal)
+    except (TypeError, ValueError):
+        sub_goal = None
+    if sub_goal is not None and 1 <= sub_goal <= len(admitted.get("sub_goals") or []):
+        result["sub_goal"] = sub_goal
+
     return result
+
+
+def _plan_error_from_exc(exc: BaseException, admitted: dict[str, Any]) -> dict[str, Any]:
+    detail = f"{type(exc).__name__}: {exc}"[:200]
+    lower = detail.lower()
+    if "429" in lower or "rate limit" in lower or "rate_limited" in lower:
+        return {
+            "type": "error",
+            "reason": "planner_rate_limited",
+            "retryable": True,
+            "retry_after": 2,
+            "message": (
+                "Le planificateur est trop sollicité pour le moment. "
+                "Navi réessaie dans un instant."
+            ),
+            "why": detail,
+            "task": admitted,
+        }
+    return {
+        "type": "error",
+        "reason": "planner_unavailable",
+        "retryable": True,
+        "message": (
+            "Navi a un souci de connexion avec son planificateur. "
+            "Nouvelle tentative en cours…"
+        ),
+        "why": detail,
+        "task": admitted,
+    }
+
+
+def _call_mistral_planner(prompt: str, screenshot: Optional[str]) -> str:
+    import vision_planner
+    from mistral_client import make_client
+
+    client = make_client(config.get_agent_key("agent8"))
+    response = client.chat.complete(
+        model=config.AGENT8_MODEL,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": vision_planner.build_content(prompt, screenshot)},
+        ],
+        temperature=0.1,
+        max_tokens=400,
+    )
+    return response.choices[0].message.content
 
 
 def plan_next_action(
@@ -839,47 +1165,51 @@ def plan_next_action(
     user_input: Optional[str] = None,
     field_bindings: Optional[list[dict]] = None,
     screenshot: Optional[str] = None,
+    conversation: Optional[list[dict]] = None,
+    crawl_hints: Optional[dict] = None,
+    force_screenshot: bool = False,
+    avoid_refs: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     One next action for the device to perform, or an `ask`/`done`.
 
-    Raises `PlanRefused` when the task is not admissible. Any other failure —
-    no API key, a model outage, unparseable output — becomes an `ask`, because
-    the user is sitting in front of a half-finished form and needs to be told
-    something they can act on.
+    Cascade lives in `llm_chain` (Gemini → Groq → Ollama → NVIDIA → Mistral).
+    `force_screenshot` skips text-only tiers so a recovery retry keeps vision.
     """
     admitted = admit_task(task)
     elements = page.get("elements") or []
 
-    if not config.MISTRAL_API_KEY:
-        # Misconfiguration, not a question and not worth retrying — the key will
-        # not appear between two calls.
+    import llm_chain
+    import vision_planner
+
+    if not llm_chain.any_provider_configured("agent8"):
         return {
             "type": "error",
             "reason": "planner_unconfigured",
             "retryable": False,
             "message": "Navi ne peut pas planifier cette étape pour le moment.",
-            "why": "MISTRAL_API_KEY absente",
+            "why": "aucune clé LLM (GEMINI/OPENROUTER/OLLAMA/NVIDIA/MISTRAL)",
             "task": admitted,
         }
 
-    import vision_planner
-
     prompt = _build_prompt(
-        admitted, page, history or [], analysis, user_input, field_bindings
+        admitted,
+        page,
+        history or [],
+        analysis,
+        user_input,
+        field_bindings,
+        conversation=conversation,
+        crawl_hints=crawl_hints,
+        avoid_refs=avoid_refs,
     )
     rendered_history, usable, total = render_history(history)
 
-    # THE LOG THAT WOULD HAVE CAUGHT RC1 ON ITS FIRST RUN.
-    #
-    # Both sides already logged the action the planner PRODUCED, and both agreed,
-    # and both were downstream of the bug. Nothing logged what the planner was
-    # GIVEN — so a history rendering as `None -> échec` was invisible for as long
-    # as it existed. The rule this encodes: when a decision is wrong, log the
-    # thing the decision was made from.
-    #
-    # Lengths and counts only. The rendered history carries refs and character
-    # counts by construction (see `render_history`), never typed text.
+    images: list[str] = []
+    shot = vision_planner.usable_screenshot(screenshot)
+    if shot:
+        images.append(shot)
+
     print(
         "[navi-agent] plan_input",
         {
@@ -893,12 +1223,13 @@ def plan_next_action(
             "has_analysis": analysis is not None,
             "has_user_input": bool(user_input),
             "bindings": len(field_bindings or []),
+            "has_conversation": bool(conversation),
+            "has_crawl_hints": bool(crawl_hints),
+            "force_screenshot": bool(force_screenshot),
             **vision_planner.describe_for_log(screenshot),
         },
     )
 
-    # A contract violation, not a bad day. Loud, because the symptom downstream is
-    # a model that looks stupid rather than an error anyone would go looking for.
     if total and not usable:
         print(
             "[navi-agent] WARNING plan_input_history_unusable",
@@ -909,74 +1240,36 @@ def plan_next_action(
             },
         )
 
-    try:
-        from mistral_client import make_client
+    def mistral_plan(_system: str, _user: str):
+        raw = _call_mistral_planner(prompt, screenshot)
+        return _extract_json(raw)
 
-        client = make_client(config.get_agent_key("agent8"))
-        response = client.chat.complete(
-            # Agent 8's own model, not Agent 5's. This call happens once per
-            # step — the most frequent in the system — and it returns one JSON
-            # action from a closed vocabulary.
-            model=config.AGENT8_MODEL,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                # A plain string when there is no screenshot, so the text
-                # path is byte-for-byte what it was. Image + text when there is
-                # one — same model, same call, same parsing downstream.
-                {"role": "user", "content": vision_planner.build_content(prompt, screenshot)},
-            ],
-            # Planning is a decision, not a composition. Variety here only means
-            # a different wrong button on retry.
-            temperature=0.1,
-            max_tokens=400,
-        )
-        raw = response.choices[0].message.content
-    except Exception as exc:  # noqa: BLE001
-        print(f"[browser_planner] planning failed: {type(exc).__name__}: {exc}")
-        # AN OUTAGE IS NOT A QUESTION.
-        #
-        # This used to return `{"type": "ask", "why": "SDKError"}` — so a model
-        # failure arrived at the device as a 200 carrying a valid plan. The
-        # client's transport retry (502/503/504/timeout) could not see it,
-        # because nothing had failed at the transport layer; instead the loop
-        # parked, spent ask budget, and asked the user a question no answer could
-        # resolve. Three times, in the log that prompted this.
-        #
-        # `type: "error"` with `retryable` lets the device do the one useful
-        # thing — retry, then stop and say why. Rate limits get their own reason
-        # so the client backs off instead of asking the user.
-        detail = f"{type(exc).__name__}: {exc}"[:200]
-        lower = detail.lower()
-        if "429" in lower or "rate limit" in lower or "rate_limited" in lower:
-            return {
-                "type": "error",
-                "reason": "planner_rate_limited",
-                "retryable": True,
-                "retry_after": 2,
-                "message": (
-                    "Le planificateur est trop sollicité pour le moment. "
-                    "Navi réessaie dans un instant."
-                ),
-                "why": detail,
-                "task": admitted,
-            }
-        return {
-            "type": "error",
-            "reason": "planner_unavailable",
-            "retryable": True,
-            "message": (
-                "Navi a un souci de connexion avec son planificateur. "
-                "Nouvelle tentative en cours…"
-            ),
-            "why": detail,
-            "task": admitted,
-        }
+    # THE DEVICE ACTS ON THE REASON, so it has to survive the cascade. Without
+    # collecting them, every tier's exception was swallowed and a 429 arrived as
+    # `planner_unavailable` — which the client does not retry. A rate limit is
+    # worth trying again in a moment; an outage is not, and the two must stay
+    # distinguishable.
+    tier_errors: list[BaseException] = []
+    parsed, provider = llm_chain.complete_json(
+        SYSTEM_PROMPT,
+        prompt,
+        agent="agent8",
+        tag="[navi-agent]",
+        max_tokens=400,
+        images_b64=images or None,
+        mistral=mistral_plan,
+        skip_text_only=bool(force_screenshot),
+        errors=tier_errors,
+    )
 
-    parsed = _extract_json(raw)
     if parsed is None:
-        # Also an infrastructure failure rather than a question: the model
-        # answered, the answer was not JSON. Retrying is worth one attempt —
-        # temperature is 0.1, but "not JSON" is usually a truncation.
+        if provider == "none":
+            # The LAST tier's error, because that is the one the user waited
+            # through; the earlier ones were already recovered from.
+            cause = tier_errors[-1] if tier_errors else RuntimeError(
+                "every planner provider failed"
+            )
+            return _plan_error_from_exc(cause, admitted)
         return {
             "type": "error",
             "reason": "planner_unreadable",
@@ -988,17 +1281,29 @@ def plan_next_action(
 
     action = _sanitize(parsed, admitted, elements, field_bindings)
     action["task"] = admitted
+    action["provider"] = provider
+    if force_screenshot:
+        action["force_vision_retry"] = True
+    print(
+        "[navi-agent] plan_provider",
+        {
+            "provider": provider,
+            "force_screenshot": bool(force_screenshot),
+        },
+    )
     print(
         "[navi-agent] plan",
         {
             "site": admitted.get("target_site"),
             "task": admitted.get("task_description"),
+            "provider": provider,
             "type": action.get("type"),
             "ref": action.get("ref"),
             "why": (action.get("why") or "")[:120],
             "has_text": bool(action.get("text")),
             "has_value": bool(action.get("value")),
             "elements": len(elements),
+            "force_vision_retry": bool(force_screenshot),
         },
     )
     return action

@@ -36,6 +36,18 @@ export function isBusy() {
   return claims.size > 0;
 }
 
+/**
+ * Is one PARTICULAR thing busy?
+ *
+ * `isBusy` answers "may I interrupt", which is what the adaptation prompt
+ * needed. The tab bar asks a narrower question — "is the browser agent driving
+ * the page right now" — because it hides itself while that is true, and hiding
+ * navigation because a chat reply is streaming would strand the user.
+ */
+export function isClaimed(reason) {
+  return claims.has(reason);
+}
+
 export function subscribeBusy(listener) {
   listeners.add(listener);
   return () => listeners.delete(listener);

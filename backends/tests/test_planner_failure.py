@@ -61,14 +61,49 @@ def with_key(monkeypatch):
     monkeypatch.setattr(config, "MISTRAL_API_KEY", "test-key", raising=False)
 
 
+# EVERY TIER OFF, NOT JUST TWO.
+#
+# These tests were written when the planner was Gemini -> Mistral, so disabling
+# those two meant "no provider". The chain is now Gemini -> Groq -> Ollama ->
+# NVIDIA -> Mistral, and with real keys in the ambient .env they stopped testing
+# the planner and started making live API calls -- burning quota on every run and
+# passing or failing on somebody else's rate limit.
+def _no_providers(monkeypatch):
+    """Neutralise every tier so the planner is exercised offline and for free."""
+    import config
+    import gemini_client
+
+    monkeypatch.setattr(gemini_client, "gemini_configured", lambda: False)
+    monkeypatch.setattr(gemini_client, "gemini_configured_for", lambda _a: False)
+    monkeypatch.setattr(gemini_client, "gemini_cooling_down", lambda: True)
+    for name in ("openrouter", "groq", "ollama", "nvidia"):
+        try:
+            module = __import__(f"{name}_client")
+        except ImportError:
+            continue
+        monkeypatch.setattr(
+            module, f"{name}_configured_for", lambda _a: False, raising=False
+        )
+    monkeypatch.setattr(config, "MISTRAL_API_KEY", None, raising=False)
+
+
 def _raise_on_plan(monkeypatch, exc):
-    """Make the model call fail the way an outage does."""
+    """
+    Make the model call fail the way an outage does.
+
+    All the free tiers are switched off first: this is about what the PLANNER
+    does when the model it reached is down, and a live Groq answering in the
+    middle would test somebody else's quota instead.
+    """
     import mistral_client
+
+    _no_providers(monkeypatch)
 
     def boom(*_args, **_kwargs):
         raise exc
 
     monkeypatch.setattr(mistral_client, "make_client", boom)
+    monkeypatch.setattr(config, "MISTRAL_API_KEY", "test-key", raising=False)
 
 
 # --- the semantic lock -----------------------------------------------------

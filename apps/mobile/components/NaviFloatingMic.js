@@ -38,6 +38,19 @@ export default function NaviFloatingMic({
   style,
   /** When true (main app), keep listening across turns. */
   enableConversation = true,
+  /**
+   * Run the engine, draw nothing.
+   *
+   * THIS COMPONENT IS TWO THINGS, and only one of them was ever wanted on the
+   * browser screen: it owns the wake word, the background listener and the
+   * conversation loop, AND it drew a floating button on top of everything.
+   * That button covered the chat composer and the send control it sat beside —
+   * the collision the redesign exists to remove.
+   *
+   * The bottom bar has a docked mic now (`BrowserScreen`), so on that screen
+   * this runs headless: same engine, no second button, no overlay.
+   */
+  headless = false,
 }) {
   const [isListening, setIsListening] = useState(false);
   // Opening the mic is async — permissions, then tearing down the wake session.
@@ -152,6 +165,7 @@ export default function NaviFloatingMic({
         setIsListening(false);
         setMicReady(false);
         setHeard('');
+        flash('Micro en veille');
       },
       onUtterance: async (text) => {
         const trimmed = String(text || '').trim();
@@ -311,6 +325,10 @@ export default function NaviFloatingMic({
   const active = isListening || inConversation;
 
   if (composerOpen && !active) return null;
+
+  // Hooks above have already run — the engine, the wake listener and the
+  // conversation loop are all live. Only the drawing is skipped.
+  if (headless) return null;
 
   return (
     <>

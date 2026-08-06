@@ -7,7 +7,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Switch, Text, View } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { NaviFonts, NaviType } from '@/constants/naviFonts';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import naviNarrator from '@/services/NaviNarrator';
 import {
   getVoicePreferences,

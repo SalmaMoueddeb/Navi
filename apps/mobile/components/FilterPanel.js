@@ -15,7 +15,7 @@ import {
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { NaviFonts, NaviType } from '@/constants/naviFonts';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 
 const RATING_OPTIONS = [
   { label: 'Toutes', value: null },

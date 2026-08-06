@@ -24,6 +24,20 @@ const MAX_STEP_BUDGET = 16;
 const MIN_STEP_BUDGET = 3;
 
 /**
+ * Extra passes the loop may take while a recovery is outstanding.
+ *
+ * SEPARATE FROM THE BUDGET ON PURPOSE. An action that achieved nothing is not
+ * progress toward the goal, so billing it to `stepBudget` both overstates how
+ * much was done and — the bug this fixes — leaves nothing to pay for the
+ * recovery it just triggered. `use_vision` decided on the last step used to be
+ * discarded by the loop condition before it could run.
+ *
+ * Two, not more: the reserve is for getting unstuck once or twice, and a page
+ * that will not move after two recoveries is one the user should be handed back.
+ */
+const RECOVERY_RESERVE = 2;
+
+/**
  * Steps per goal shape.
  *
  *   navigate         open a site and stop. Arriving is the whole request.
@@ -38,6 +52,47 @@ const BUDGET_BY_SHAPE = {
   filtered_search: 8,
   transact: 14,
 };
+
+/**
+ * Steps per sub-goal, when Agent 5 broke the request into steps.
+ *
+ * SMALLER THAN `BUDGET_BY_SHAPE` FOR THE SAME WORD, and that is deliberate:
+ * these are summed. A whole request that is one search gets 6; a `search` that
+ * is one of three named steps gets 4, because the navigate before it and the
+ * open_result after it are being paid for separately.
+ */
+const BUDGET_BY_SUB_GOAL = {
+  navigate: 2,
+  search: 4,
+  filter: 2,
+  sort: 2,
+  open_result: 2,
+  fill: 3,
+  read: 1,
+};
+
+/** What Agent 5 is allowed to put in `sub_goals[].action`. */
+const SUB_GOAL_ACTIONS = Object.keys(BUDGET_BY_SUB_GOAL);
+
+/**
+ * The sub-goals of a request, if it has any that we can use.
+ *
+ * Returns [] rather than throwing for anything malformed: this whole field is
+ * optional, an older Agent 5 does not send it, and a request with a broken
+ * `sub_goals` must fall through to the shape heuristic rather than fail.
+ */
+function usableSubGoals(agent5Output) {
+  const raw = agent5Output && agent5Output.sub_goals;
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  return raw
+    .filter(
+      (entry) =>
+        entry &&
+        typeof entry === 'object' &&
+        SUB_GOAL_ACTIONS.includes(String(entry.action))
+    )
+    .slice(0, MAX_STEP_BUDGET);
+}
 
 /** Tasks whose whole purpose is to look at something. */
 const SEARCH_TASKS = new Set([
@@ -76,6 +131,11 @@ function typeableParams(agent5Output) {
 function goalShape(agent5Output) {
   if (!agent5Output || typeof agent5Output !== 'object') return 'search';
 
+  // A request Agent 5 broke into steps describes itself, and no heuristic over
+  // the task label can beat that. Reported as `multi` so the log says why the
+  // budget is what it is — `estimateStepBudget` sums the parts.
+  if (usableSubGoals(agent5Output).length > 1) return 'multi';
+
   const task = agent5Output.task_description;
   const params = typeableParams(agent5Output);
   const filters = params.filter(([key]) => !QUERY_KEYS.has(String(key).toLowerCase()));
@@ -102,6 +162,21 @@ function goalShape(agent5Output) {
  * @returns {number} integer in [MIN_STEP_BUDGET, MAX_STEP_BUDGET]
  */
 function estimateStepBudget(agent5Output) {
+  // MULTI-GOAL REQUESTS ARE SUMMED, NOT COLLAPSED.
+  //
+  // « Ouvre Wikipedia et cherche "Rome wars", puis ouvre le premier lien » was
+  // classified `search_general`, which meant one search — 6 steps — for three
+  // pieces of work. The agent spent all six re-running the search and was cut
+  // off before it could open anything. Paying for each named step is the fix.
+  const subGoals = usableSubGoals(agent5Output);
+  if (subGoals.length > 1) {
+    const summed = subGoals.reduce(
+      (total, entry) => total + (BUDGET_BY_SUB_GOAL[String(entry.action)] || 2),
+      0
+    );
+    return Math.min(MAX_STEP_BUDGET, Math.max(MIN_STEP_BUDGET, summed));
+  }
+
   const budget = BUDGET_BY_SHAPE[goalShape(agent5Output)] ?? BUDGET_BY_SHAPE.search;
   return Math.min(MAX_STEP_BUDGET, Math.max(MIN_STEP_BUDGET, budget));
 }
@@ -138,7 +213,11 @@ module.exports = {
   estimateStepBudget,
   estimateStepBudgetFromInstruction,
   goalShape,
+  usableSubGoals,
   BUDGET_BY_SHAPE,
+  BUDGET_BY_SUB_GOAL,
+  SUB_GOAL_ACTIONS,
   MAX_STEP_BUDGET,
   MIN_STEP_BUDGET,
+  RECOVERY_RESERVE,
 };

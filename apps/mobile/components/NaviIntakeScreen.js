@@ -1,4 +1,4 @@
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import { NaviFonts, NaviType } from '@/constants/naviFonts';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { submitUserTurn } from '@/services/NaviBrowserConversation';

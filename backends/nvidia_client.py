@@ -1,0 +1,156 @@
+"""
+NVIDIA NIM (OpenAI-compatible) text client for the llm_chain cascade.
+
+Timeout 20s. Absent key/model → callers skip. Never log the API key.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Optional
+
+import httpx
+
+import config
+
+_JSON_FENCE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_TIMEOUT_S = 20.0
+
+_disabled = False
+_disabled_logged = False
+
+
+def reset_for_tests() -> None:
+    global _disabled, _disabled_logged
+    _disabled = False
+    _disabled_logged = False
+
+
+def _looks_configured(value: str | None) -> bool:
+    if not value or not str(value).strip():
+        return False
+    lowered = str(value).strip().lower()
+    if lowered.startswith("your-") or lowered.startswith("xxx"):
+        return False
+    if "changeme" in lowered or "replace_me" in lowered or lowered == "todo":
+        return False
+    return True
+
+
+def nvidia_configured() -> bool:
+    if _disabled:
+        return False
+    getter = getattr(config, "get_nvidia_key", None)
+    key = getter() if callable(getter) else getattr(config, "NVIDIA_API_KEY", None)
+    model = (getattr(config, "NVIDIA_MODEL", None) or "").strip()
+    return _looks_configured(key) and bool(model)
+
+
+def nvidia_configured_for(agent: str) -> bool:
+    return nvidia_configured()
+
+
+def nvidia_model() -> str:
+    return (getattr(config, "NVIDIA_MODEL", None) or "google/gemma-4-31b-it").strip()
+
+
+def _extract_json(raw: str) -> Optional[dict]:
+    if not raw:
+        return None
+    text = raw.strip()
+    fence = _JSON_FENCE.search(text)
+    if fence:
+        text = fence.group(1).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _disable() -> None:
+    global _disabled, _disabled_logged
+    _disabled = True
+    if not _disabled_logged:
+        _disabled_logged = True
+        print("[nvidia_client] key rejected (401/403); disabled for this process")
+
+
+def _headers() -> dict[str, str]:
+    getter = getattr(config, "get_nvidia_key", None)
+    key = (getter() if callable(getter) else getattr(config, "NVIDIA_API_KEY", None)) or ""
+    return {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+    }
+
+
+def _base_url() -> str:
+    return (
+        getattr(config, "NVIDIA_BASE_URL", None) or "https://integrate.api.nvidia.com/v1"
+    ).rstrip("/")
+
+
+def complete_json(
+    system: str,
+    user: str,
+    *,
+    temperature: float = 0.1,
+    max_tokens: int = 1200,
+    agent: str = "agent8",
+) -> dict[str, Any]:
+    """Call NVIDIA NIM and parse JSON. Raises so llm_chain can fall through."""
+    if not nvidia_configured_for(agent):
+        raise RuntimeError("nvidia not configured")
+
+    system_text = system or ""
+    if "json" not in f"{system_text} {user}".lower():
+        system_text = (
+            f"{system_text}\n\nRéponds uniquement avec un objet JSON valide."
+        ).strip()
+
+    payload = {
+        "model": nvidia_model(),
+        "messages": [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": user},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+
+    try:
+        response = httpx.post(
+            f"{_base_url()}/chat/completions",
+            headers=_headers(),
+            json=payload,
+            timeout=_TIMEOUT_S,
+        )
+    except httpx.TimeoutException as exc:
+        raise RuntimeError(f"nvidia timeout after {_TIMEOUT_S}s") from exc
+
+    if response.status_code in (401, 403):
+        _disable()
+        raise RuntimeError(f"nvidia auth failed: HTTP {response.status_code}")
+    if response.status_code == 429:
+        raise RuntimeError(f"nvidia rate limited: {(response.text or '')[:200]}")
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"nvidia HTTP {response.status_code}: {(response.text or '')[:200]}"
+        )
+
+    data = response.json()
+    try:
+        raw = data["choices"][0]["message"]["content"] or ""
+    except (KeyError, IndexError, TypeError) as exc:
+        raise RuntimeError("nvidia response missing content") from exc
+
+    parsed = _extract_json(raw)
+    if parsed is None:
+        raise RuntimeError("nvidia response not JSON")
+    return parsed

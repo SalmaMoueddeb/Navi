@@ -5,6 +5,7 @@ const {
   STATUS_TONES,
   AA_TEXT,
   AA_LARGE,
+  READING,
   BASE_TOUCH_TARGET,
   MAX_FONT_SCALE,
   MIN_FONT_SCALE,
@@ -291,5 +292,46 @@ Object.entries(STATUS_TONES).forEach(([name, tone]) => {
     });
   });
 }
+
+// --- reading mode: the colours a web PAGE is repainted in --------------------
+//
+// These are not the app's scheme. A page is repainted for reading — warm paper,
+// low glare, generous spacing — and that decision is the same whether the app
+// around it is light or dark. They are asserted here because the alternative is
+// that "cream looked nice" goes unchecked on the one surface where the user is
+// doing nothing but reading.
+
+[READING, READING.highContrast].forEach((set) => {
+  const label = set === READING ? 'reading' : 'reading/highContrast';
+
+  const ink = contrastRatio(set.ink, set.paper);
+  assert.ok(
+    ink >= AA_TEXT,
+    `${label}: ink on paper is ${ink.toFixed(2)}:1, needs ${AA_TEXT}:1`
+  );
+
+  // A link the user cannot distinguish from body text is a link they cannot
+  // find, which on an adapted page is the difference between reading and using.
+  const link = contrastRatio(set.link, set.paper);
+  assert.ok(
+    link >= AA_TEXT,
+    `${label}: link on paper is ${link.toFixed(2)}:1, needs ${AA_TEXT}:1`
+  );
+
+  // The ribbon says "Navi changed this page". If it cannot be read, the user
+  // has no way to know why the site suddenly looks different.
+  const ribbon = contrastRatio(set.onAccent, set.accent);
+  assert.ok(
+    ribbon >= AA_TEXT,
+    `${label}: ribbon text is ${ribbon.toFixed(2)}:1, needs ${AA_TEXT}:1`
+  );
+});
+
+// High contrast must actually BE higher, or the setting is a placebo.
+assert.ok(
+  contrastRatio(READING.highContrast.ink, READING.highContrast.paper) >
+    contrastRatio(READING.ink, READING.paper),
+  'high-contrast reading must exceed the default pairing'
+);
 
 console.log('naviPalette.check.js — all assertions passed');

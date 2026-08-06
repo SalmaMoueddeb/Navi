@@ -10,9 +10,14 @@
  * the cheapest results, those steps are rule-shaped: find the search box /
  * "prix croissant" control and act. Skipping a round-trip is faster and more
  * reliable than asking the user to repeat "aspirateur".
+ *
+ * BINDINGS WIN. On directory sites (med.tn) fieldBinding may map `query` to a
+ * specialty field while findSearchField prefers a header searchbox — typing the
+ * wrong box triggers wrong_field forever. Prefer boundRef when present.
  */
 
 const { normalizeIdentifier } = require('./textNormalize');
+const { boundRefForValue } = require('./fieldBinding');
 
 /** Labels that mean "type a search here". */
 const SEARCH_FIELD_RE =
@@ -28,6 +33,15 @@ const CHEAPEST_SORT_RE =
 
 /** Facet / filter boxes we must not treat as the main search field. */
 const FACET_RE = /filtr|facet|\btri\b|\bsort\b|\bmin\b|\bmax\b|slider|budget|fourchette/;
+
+const SHOPPING_TASKS = new Set([
+  'buy_product',
+  'buy_backpack',
+  'compare_prices',
+  'add_to_cart',
+]);
+
+const DIRECTORY_TASKS = new Set(['search_professional', 'search_general']);
 
 /**
  * User asked for cheapest / least expensive results (typos included).
@@ -79,6 +93,11 @@ function findSearchField(elements = []) {
       score += 1;
     }
     if (role === 'combobox' && SEARCH_FIELD_RE.test(text)) score += 2;
+    // Closed-shadow search widgets (e.g. boulanger bl-search) stamped as hosts.
+    if (el.customHost || tag === 'bl-search') score += 5;
+    if (tag.indexOf('search') !== -1 || /\bsearch\b/.test(String(el.id || '').toLowerCase())) {
+      score += 3;
+    }
     // Prefer empty / not-yet-filled search boxes.
     if (el.filled) score -= 2;
 
@@ -179,6 +198,12 @@ function historyHasSearchSubmit(history) {
   );
 }
 
+function elementByRef(elements, ref) {
+  if (ref == null) return null;
+  const key = String(ref);
+  return (elements || []).find((el) => el && String(el.ref) === key) || null;
+}
+
 /**
  * One shopping action the device can take without calling the planner, or null.
  *
@@ -192,7 +217,12 @@ function suggestShoppingAction({
   steps = 0,
   queryTyped = false,
   searchSubmitted = false,
+  bindings = [],
+  taskDescription = null,
+  disabled = false,
 } = {}) {
+  if (disabled) return null;
+
   const query =
     (typeof parameters.query === 'string' && parameters.query.trim()) ||
     (typeof parameters.produit === 'string' && parameters.produit.trim()) ||
@@ -202,6 +232,12 @@ function suggestShoppingAction({
     detectCheapestIntent(userInput || '') ||
     detectCheapestIntent(parameters.tri || '') ||
     detectCheapestIntent(parameters.sort || '');
+
+  const task = String(taskDescription || '');
+  const shoppingShaped =
+    SHOPPING_TASKS.has(task) ||
+    !!(typeof parameters.produit === 'string' && parameters.produit.trim());
+  const directoryShaped = DIRECTORY_TASKS.has(task);
 
   // 1) Cheapest / sort — after a search is underway or when the user just asked.
   if (wantCheapest) {
@@ -218,8 +254,29 @@ function suggestShoppingAction({
   }
 
   // 2) Search bootstrap — type the authorised query, then submit.
+  // Directory tasks (Wikipedia, search_general, search_professional) keep an
+  // empty header searchbox on result/article pages; device-side re-bootstrap
+  // would send the user back to search. Leave those entirely to the planner.
+  if (directoryShaped && !shoppingShaped) {
+    return null;
+  }
+
   if (query && steps < 6 && !searchSubmitted) {
-    const field = findSearchField(elements);
+    const boundRef = boundRefForValue(bindings, query);
+
+    let field = null;
+    if (boundRef) {
+      field = elementByRef(elements, boundRef);
+    }
+    if (!field) {
+      field = findSearchField(elements);
+    }
+    // If binding exists but points elsewhere than findSearchField, keep binding.
+    if (boundRef && field && String(field.ref) !== String(boundRef)) {
+      const boundEl = elementByRef(elements, boundRef);
+      if (boundEl) field = boundEl;
+    }
+
     const alreadyTyped =
       queryTyped || historyHasTypeQuery(history, query) || !!(field && field.filled);
 
@@ -269,6 +326,18 @@ function normalizeShoppingFollowUp(text) {
   return out;
 }
 
+/**
+ * Whether a successful action means "search was launched" — planner or heuristic.
+ * Used so Wikipedia/directory sessions do not re-bootstrap after a result opens.
+ */
+function marksSearchSubmitted(action, result) {
+  if (!result?.ok || !action) return false;
+  if (action.type === 'submit') return true;
+  if (action.type !== 'click') return false;
+  const why = String(action.why || '');
+  return /lancer la recherche|soumettre|submit|rechercher|search/i.test(why);
+}
+
 module.exports = {
   detectCheapestIntent,
   findSearchField,
@@ -277,4 +346,5 @@ module.exports = {
   suggestShoppingAction,
   normalizeShoppingFollowUp,
   isFacetControl,
+  marksSearchSubmitted,
 };

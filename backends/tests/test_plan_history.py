@@ -200,6 +200,15 @@ def test_the_prompt_forbids_refilling_a_filled_field():
     assert "jamais deux fois" in lowered
 
 
+def test_rule12_forbids_research_after_success_or_on_content():
+    """Wikipedia articles keep an empty searchbox — Rule 12 must not re-search."""
+    prompt = browser_planner.SYSTEM_PROMPT
+    lowered = prompt.lower()
+    assert "ne pas re-chercher" in lowered or "ne pas rechercher" in lowered
+    assert "/wiki" in lowered or "informational" in lowered
+    assert "done" in lowered
+
+
 # --- field bindings in the prompt ------------------------------------------
 #
 # The planner used to be handed two unrelated lists — the authorised values, and

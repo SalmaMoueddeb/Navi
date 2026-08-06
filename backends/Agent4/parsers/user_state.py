@@ -20,8 +20,8 @@ allowed to accumulate but never to act on a single sample.
 
 WHICH DIRECTION EACH NUMBER RUNS. This is the part that is easy to invert, so it
 is stated per row: `motor_precision` and `reading_comfort` are higher-is-better,
-while `tremor_index`, `visual_zoom_reliance` and `cognitive_load_index` are
-higher-is-worse. Two of the six mappings are inversions.
+while `tremor_index`, `visual_zoom_reliance`, `mistap_rate`, `zoom_rate` and
+`hesitation_rate` are higher-is-worse.
 """
 
 from datetime import datetime
@@ -106,16 +106,6 @@ def parse_user_state_output(
             {"reading_comfort": comfort},
         )
 
-    # detail_processing_affinity (higher is better) → visual_load. INVERTED.
-    if "detail_processing_affinity" in values:
-        affinity = values["detail_processing_affinity"]
-        add(
-            "visual_load",
-            _clamp01(1.0 - affinity),
-            "detail_processing",
-            {"detail_processing_affinity": affinity},
-        )
-
     # tremor_index (higher is worse) → touch_target.
     if "tremor_index" in values:
         tremor = values["tremor_index"]
@@ -127,23 +117,44 @@ def parse_user_state_output(
             target = "normal"
         add("touch_target", target, "tremor", {"tremor_index": tremor})
 
-    # visual_zoom_reliance (higher is worse) → font_scale.
-    if "visual_zoom_reliance" in values:
-        reliance = values["visual_zoom_reliance"]
+    # mistap_rate / low touch_accuracy → larger touch targets.
+    if "mistap_rate" in values:
+        mistap = values["mistap_rate"]
+        if mistap >= TREMOR_LARGE_TARGET:
+            add("touch_target", "large", "mistap_rate", {"mistap_rate": mistap})
+        elif mistap >= TREMOR_MEDIUM_TARGET:
+            add("touch_target", "medium", "mistap_rate", {"mistap_rate": mistap})
+
+    if "touch_accuracy" in values:
+        accuracy = values["touch_accuracy"]
+        # Higher accuracy is better — invert into struggle for touch sizing.
+        struggle = _clamp01(1.0 - accuracy)
+        if struggle >= TREMOR_LARGE_TARGET:
+            add("touch_target", "large", "touch_accuracy", {"touch_accuracy": accuracy})
+        elif struggle >= TREMOR_MEDIUM_TARGET:
+            add("touch_target", "medium", "touch_accuracy", {"touch_accuracy": accuracy})
+
+    # visual_zoom_reliance / zoom_rate (higher is worse) → font_scale.
+    zoom = None
+    if "zoom_rate" in values:
+        zoom = values["zoom_rate"]
+    elif "visual_zoom_reliance" in values:
+        zoom = values["visual_zoom_reliance"]
+    if zoom is not None:
         scale = round(
-            min(FONT_SCALE_MAX, max(FONT_SCALE_MIN, 1.0 + reliance * ZOOM_RELIANCE_STEP)), 2
+            min(FONT_SCALE_MAX, max(FONT_SCALE_MIN, 1.0 + zoom * ZOOM_RELIANCE_STEP)), 2
         )
-        add("font_scale", scale, "zoom_reliance", {"visual_zoom_reliance": reliance})
+        add("font_scale", scale, "zoom", {"zoom": zoom})
 
-    # cognitive_load_index (higher is worse) → pacing. Only ever slows things
-    # down: there is no observation here that justifies speeding an interface up.
-    if "cognitive_load_index" in values:
-        load = values["cognitive_load_index"]
+    # hesitation_rate / slow reaction → pacing slow.
+    if "hesitation_rate" in values:
+        load = values["hesitation_rate"]
         if load >= COGNITIVE_LOAD_SLOW:
-            add("pacing", "slow", "cognitive_load", {"cognitive_load_index": load})
+            add("pacing", "slow", "hesitation_rate", {"hesitation_rate": load})
 
-    # struggle_score_composite is deliberately NOT mapped. It is computed from
-    # the axes above, so merging it as well would count the same evidence twice
-    # and let one bad session move the profile as if it were two.
+    if "reaction_time_ms" in values:
+        ms = values["reaction_time_ms"]
+        if ms >= 800:
+            add("pacing", "slow", "reaction_time_ms", {"reaction_time_ms": ms})
 
     return signals

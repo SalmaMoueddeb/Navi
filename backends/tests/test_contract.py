@@ -73,10 +73,12 @@ CAPABILITY_TYPES = {
     "motor_precision": 1,
     "tremor_index": 2,
     "reading_comfort": 3,
-    "detail_processing_affinity": 4,
+    "touch_accuracy": 4,
     "visual_zoom_reliance": 5,
-    "cognitive_load_index": 6,
-    "struggle_score_composite": 7,
+    "reaction_time_ms": 6,
+    "mistap_rate": 7,
+    "zoom_rate": 8,
+    "hesitation_rate": 9,
 }
 
 
@@ -192,6 +194,28 @@ def test_user_b_cannot_see_user_a_capabilities(client):
     )
     body = client.get("/api/v1/capabilities", headers=auth(USER_B)).json()
     assert body["capabilities"] == []
+
+
+def test_extension_rate_names_persist_not_unknown(client):
+    """Web-extension auto-detect writes first-class rate rows."""
+    response = client.post(
+        "/api/v1/capabilities/sync",
+        json={
+            "source": "extension_autodetect",
+            "capabilities": [
+                {"name": "mistap_rate", "value": 0.42, "trend": "stable"},
+                {"name": "zoom_rate", "value": 0.31, "trend": "stable"},
+                {"name": "hesitation_rate", "value": 0.55, "trend": "stable"},
+            ],
+        },
+        headers=auth(USER_A),
+    )
+    body = response.json()
+    assert body["unknown"] == []
+    assert body["updated"] == 3
+    assert (USER_A, "mistap_rate") in store.capabilities
+    assert (USER_A, "zoom_rate") in store.capabilities
+    assert (USER_A, "hesitation_rate") in store.capabilities
 
 
 # --- idempotency -------------------------------------------------------------

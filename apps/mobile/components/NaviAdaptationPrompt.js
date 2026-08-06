@@ -26,7 +26,7 @@ import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-nativ
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { isBusy, subscribeBusy } from '@/lib/naviBusy';
 import { NaviFonts, NaviType } from '@/constants/naviFonts';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import GlassCard from './ui/GlassCard';
 import GradientButton from './ui/GradientButton';
 import NaviOrb from './ui/NaviOrb';

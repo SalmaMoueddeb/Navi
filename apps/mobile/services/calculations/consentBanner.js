@@ -46,6 +46,7 @@ const ACCEPT_PATTERNS = [
   /^agree$/,
   /^got it$/,
   /^continuer$/,
+  /^btnall-on$/,
 ];
 
 /**
@@ -69,9 +70,11 @@ const NEVER_PATTERNS = [
 /** Is this element plausibly part of a consent dialog rather than the page? */
 function looksLikeConsentContext(element) {
   const haystack = normalizeText(
-    [element.label, element.name, element.id, element.role].filter(Boolean).join(' ')
+    [element.label, element.name, element.id, element.role, element.tag]
+      .filter(Boolean)
+      .join(' ')
   );
-  return /cookie|consent|rgpd|gdpr|tarteaucitron|didomi|axeptio|onetrust|privacy/.test(
+  return /cookie|consent|rgpd|gdpr|tarteaucitron|didomi|axeptio|onetrust|privacy|btnall/.test(
     haystack
   );
 }
@@ -94,10 +97,19 @@ function findConsentButton(elements = []) {
   let fallback = null;
 
   for (const element of candidates) {
-    const label = normalizeText(element.label || element.name || '');
-    if (!label || label.length > 40) continue;
+    const label = normalizeText(element.label || '');
+    const idNorm = normalizeText(element.id || element.name || '');
 
-    if (NEVER_PATTERNS.some((pattern) => pattern.test(label))) continue;
+    if (NEVER_PATTERNS.some((pattern) => pattern.test(label) || pattern.test(idNorm))) {
+      continue;
+    }
+
+    // CMP ids (e.g. Didomi btnAll-on) — match even when visible label is empty.
+    if (idNorm === 'btnall-on' || idNorm.includes('btnall-on')) {
+      return { ref: String(element.ref), label: element.label || element.id || 'btnAll-on' };
+    }
+
+    if (!label || label.length > 40) continue;
 
     const isAccept = ACCEPT_PATTERNS.some((pattern) => pattern.test(label));
     if (!isAccept) continue;
@@ -111,8 +123,15 @@ function findConsentButton(elements = []) {
   return fallback;
 }
 
+/** Snapshot empty enough that a CMP iframe is likely hiding the real UI. */
+function isSparseForConsent(elements = [], threshold = 4) {
+  const list = Array.isArray(elements) ? elements : [];
+  return list.length <= threshold;
+}
+
 module.exports = {
   findConsentButton,
+  isSparseForConsent,
   ACCEPT_PATTERNS,
   NEVER_PATTERNS,
 };

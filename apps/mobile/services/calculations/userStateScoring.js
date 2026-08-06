@@ -221,12 +221,13 @@ function buildStateSample({
     visual: { ...((signals && signals.visual) || {}) },
     cognitive: { ...((signals && signals.cognitive) || {}) },
   };
-  delete merged.motor.tapCount;
+  // Keep tapCount / misTapCount for capability sync (touch_accuracy).
 
   if (tremor) {
     merged.motor.deviceTremorIndex = tremor.index;
     merged.motor.tremorFrequencyHz = tremor.frequencyHz;
     merged.motor.tremorConfidence = tremor.confidence;
+    if (tremor.rejectReason) merged.motor.tremorRejectReason = tremor.rejectReason;
   }
 
   const subScores = computeSubScores(merged, baseline);

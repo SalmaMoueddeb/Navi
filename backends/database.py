@@ -101,9 +101,15 @@ def update_profile_fields(user_id: str, fields: dict[str, Any]) -> None:
 
 
 def update_current_state(user_id: str, state: dict) -> None:
-    """Agent 3's transient read of the conversation. Overwritten each turn by
-    design — it is a feeling in the moment, not a durable trait."""
-    update_profile_fields(user_id, {"current_state": state})
+    """Agent 3's transient read of the conversation.
+
+    Stored under `metadata.current_state` so deployments without a
+    `user_profiles.current_state` column (PostgREST PGRST204) still work.
+    """
+    profile = ensure_profile(user_id)
+    metadata = dict(profile.get("metadata") or {})
+    metadata["current_state"] = state
+    update_profile_fields(user_id, {"metadata": metadata})
 
 
 def update_preferences(user_id: str, preferences: dict) -> dict:

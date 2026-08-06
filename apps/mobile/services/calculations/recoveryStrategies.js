@@ -28,6 +28,13 @@ const RETRY_WAIT_MS = 2000;
 /** After this many attempts at the same action, stop guessing and ask. */
 const MAX_ATTEMPTS_BEFORE_ASKING = 2;
 
+/** CMP / cookie overlays — match coveredBy* fields from the click guard. */
+const CMP_COVER_RE =
+  /cookie|consent|rgpd|gdpr|tarteaucitron|didomi|axeptio|onetrust|privacy|cmpbox|appconsent|usercentrics|qc-cmp/i;
+
+const COVERED_ASK =
+  'Un élément cache le lien. Fermez le bandeau cookies ou la pub, ou indiquez lequel cliquer.';
+
 function lastActionsMatch(history, action) {
   if (!Array.isArray(history) || history.length < 2 || !action) return false;
   const key = actionKey(action);
@@ -36,15 +43,61 @@ function lastActionsMatch(history, action) {
 }
 
 /**
+ * @param {object} result click result with coveredBy / coveredBySelector / coveredByText
+ */
+function looksLikeCmpCover(result) {
+  const hay = [
+    result?.coveredBy,
+    result?.coveredBySelector,
+    result?.coveredByText,
+    result?.coveredByRef,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return hay.length > 0 && CMP_COVER_RE.test(hay);
+}
+
+/**
+ * Absolute http(s) URL on the same site as `pageUrl`, or null.
+ * @param {string|null|undefined} href
+ * @param {string|null|undefined} pageUrl
+ */
+function sameSiteHttpHref(href, pageUrl) {
+  const raw = String(href || '').trim();
+  const base = String(pageUrl || '').trim();
+  if (!raw || !base || raw.startsWith('#') || /^javascript:/i.test(raw)) {
+    return null;
+  }
+  try {
+    const resolved = new URL(raw, base);
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+      return null;
+    }
+    const page = new URL(base);
+    if (resolved.hostname !== page.hostname) return null;
+    return resolved.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The next thing worth trying, or null when nothing here applies.
  *
  * @param {object} action    what was attempted
  * @param {object} result    what came back from the page
  * @param {object} snapshot  the page as it is NOW (after the action)
- * @param {object} context   `{history, attemptCount, guardReason}`
+ * @param {object} context   `{history, attemptCount, guardReason, targetHref, pageUrl, coveredNavigateTried}`
  */
 function suggestRecovery(action, result, snapshot, context = {}) {
-  const { history = [], attemptCount = 1, guardReason = null } = context;
+  const {
+    history = [],
+    attemptCount = 1,
+    guardReason = null,
+    targetHref = null,
+    pageUrl = null,
+    coveredNavigateTried = false,
+  } = context;
 
   // A value that belonged in another box. The binding already knows which one,
   // so the question can name it — « que faut-il mettre dans X ? » is answerable
@@ -83,6 +136,50 @@ function suggestRecovery(action, result, snapshot, context = {}) {
     };
   }
 
+  // SOMETHING IS ON TOP OF IT. First failure → screenshot. Second on the same
+  // action → dismiss CMP if we recognise it, else same-site navigate via href
+  // (one try), else ask clearly — never « Remplissez Chercher ».
+  if (result?.error === 'covered') {
+    if (attemptCount < MAX_ATTEMPTS_BEFORE_ASKING) {
+      return {
+        strategy: 'use_vision',
+        reason: 'element_covered',
+      };
+    }
+
+    if (looksLikeCmpCover(result)) {
+      return {
+        strategy: 'dismiss_overlay',
+        reason: 'covered_by_cmp',
+      };
+    }
+
+    const navUrl = sameSiteHttpHref(targetHref, pageUrl || snapshot?.url);
+    if (navUrl && !coveredNavigateTried) {
+      return {
+        strategy: 'navigate_href',
+        url: navUrl,
+        reason: 'covered_has_href',
+      };
+    }
+
+    return {
+      strategy: 'ask_user_covered',
+      question: COVERED_ASK,
+      reason: 'element_covered',
+    };
+  }
+
+  // The planner aimed `type` at something that is not a field — on
+  // boulanger.com, at a product link. Asking the user would be absurd: they
+  // said what to search for, and this is the planner's mistake to correct.
+  if (result?.error === 'not_editable') {
+    return {
+      strategy: 'stale_ref',
+      note: 'not a field — the next pass re-plans against a fresh element list',
+    };
+  }
+
   // Twice through the same action with nothing to show. Guessing a third time
   // is how a budget gets spent; the user can redirect in one sentence.
   if (attemptCount >= MAX_ATTEMPTS_BEFORE_ASKING && lastActionsMatch(history, action)) {
@@ -100,4 +197,7 @@ module.exports = {
   suggestRecovery,
   RETRY_WAIT_MS,
   MAX_ATTEMPTS_BEFORE_ASKING,
+  looksLikeCmpCover,
+  sameSiteHttpHref,
+  COVERED_ASK,
 };

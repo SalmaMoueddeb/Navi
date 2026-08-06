@@ -45,7 +45,12 @@ import re
 from dotenv import load_dotenv
 load_dotenv()  # reads a .env file in the project root, if present -- no terminal command needed
 
-from schemas import Agent5Output, VALID_INTENT, VALID_STATUS
+from schemas import (
+    Agent5Output,
+    VALID_INTENT,
+    VALID_STATUS,
+    VALID_SUB_GOAL_ACTIONS,
+)
 from capability_registry import (
     check_feasibility,
     looks_like_domain,
@@ -503,13 +508,181 @@ def _ensure_task_description(result: dict) -> dict:
     return result
 
 
+# ---------------------------------------------------------------------------
+# Multi-step requests
+# ---------------------------------------------------------------------------
+#
+# THE RUN THIS BLOCK EXISTS FOR. « Ouvre Wikipedia et cherche "Rome wars", puis
+# ouvre le premier lien » was classified `search_general` with
+# `query = "Rome wars"`. The third step vanished, so the browser agent's whole
+# instruction was "search for Rome wars" — and on the results page the only
+# thing it could think of was to search again. It did that until it ran out of
+# steps, and told the user it had hit its limit.
+#
+# The prompt now asks for `sub_goals`. This is the second line of defence, for
+# when it does not deliver: same two-layer philosophy as
+# `_clamp_transactional_to_search`, because a classification is a model output
+# and will be wrong again.
+
+# Verb -> the kind of step it starts. Ordered: the first match on a segment
+# wins, so the more specific patterns come first ("ouvre le premier" is an
+# open_result, plain "ouvre" is a navigate).
+_SUB_GOAL_VERBS = [
+    (
+        r"ouvre?\s+(?:le|la|les)\s+(?:premier|premiere|première|1er|deuxieme|deuxième)"
+        r"|clique|clic\s|selectionne|sélectionne|choisis|ouvre\s+ce\s+lien",
+        "open_result",
+    ),
+    (r"\btri(?:e|er)?\b|classe(?:r|s)?\s+par|moins\s+cher|prix\s+croissant", "sort"),
+    (r"\bfiltre(?:r|s)?\b|affine|restreins|limite\s+a|limite\s+à", "filter"),
+    (r"cherche|chercher|recherche|rechercher|trouve|trouver|search|look\s+for|find", "search"),
+    (r"remplis|remplir|saisis|saisir|entre|tape|fill", "fill"),
+    (r"lis|lire|resume|résume|explique|read|summar", "read"),
+    (r"ouvre|ouvrir|ouvrez|va\s+sur|vas\s+sur|aller\s+sur|allez\s+sur|go\s+to|open", "navigate"),
+]
+
+# Connectives that genuinely separate two instructions.
+#
+# WHY « et » IS NOT IN THE FIRST GROUP. « un hôtel et un vol » is one request
+# with two nouns; « ouvre Wikipedia ET CHERCHE Rome wars » is two. The
+# difference is whether an action verb follows, so `et` only splits when it does
+# — which is exactly what a plain split on `puis|ensuite|then` misses, and why
+# the trigger utterance came out as two segments instead of three.
+_SEQUENCE_MARKERS = r"(?:,\s*)?(?:puis|ensuite|et\s+apres|et\s+après|apres\s+ca|après\s+ça|then|and\s+then|et\s+enfin|enfin)\s+"
+_AND_THEN_VERB = r"\s+et\s+(?=(?:%s))" % "|".join(pattern for pattern, _ in _SUB_GOAL_VERBS)
+
+MIN_SEGMENT_CHARS = 3
+
+# Split marker. A visible token rather than a control character: this string is
+# only ever internal to `_split_request_segments`, and a stray NUL in a source
+# file is a debugging session nobody needs.
+_CUT = "|@NAVI_STEP@|"
+
+
+def _sub_goal_action(segment: str) -> Optional[str]:
+    """Which kind of step this segment is, by its leading verb."""
+    normalized = _normalize(segment)
+    for pattern, action in _SUB_GOAL_VERBS:
+        if re.search(pattern, normalized):
+            return action
+    return None
+
+
+def _split_request_segments(text: str) -> list[str]:
+    """The instruction cut at every point where a new action begins."""
+    working = re.sub(_SEQUENCE_MARKERS, _CUT, text, flags=re.IGNORECASE)
+    working = re.sub(_AND_THEN_VERB, _CUT, working, flags=re.IGNORECASE)
+    return [
+        segment.strip(" ,.;:!?")
+        for segment in working.split(_CUT)
+        if len(segment.strip(" ,.;:!?")) >= MIN_SEGMENT_CHARS
+    ]
+
+
+def _derive_sub_goals(user_text: str) -> list[dict]:
+    """
+    Steps read straight off the sentence, for when the model named none.
+
+    Returns [] rather than a one-entry list when the request is single-step:
+    the whole point of the field is to say "this is more than one thing", and a
+    lone entry would only add noise for every ordinary request.
+    """
+    segments = _split_request_segments(str(user_text or ""))
+    if len(segments) < 2:
+        return []
+
+    goals: list[dict] = []
+    for segment in segments:
+        action = _sub_goal_action(segment)
+        if not action:
+            # A fragment with no verb is a continuation of the step before it
+            # (« ouvre Wikipedia, la version anglaise »), not a step of its own.
+            continue
+        goals.append({"order": len(goals) + 1, "action": action, "what": segment, "done": False})
+
+    return goals if len(goals) >= 2 else []
+
+
+def _ensure_goal_fields(result: dict, user_text: str) -> dict:
+    """
+    Carry the user's own words, and the steps in them, onto the classification.
+
+    `user_goal` is filled unconditionally — the planner needs the sentence even
+    for a single-step request, because "search_general + query" does not say
+    what done looks like. `sub_goals` is only ever ADDED, never replaced: a
+    model that named its own steps understands the request better than a regex
+    over it does.
+
+    THE CONFIRMATION TRAP. When a proposal is accepted, `handle` is called with
+    the ANSWER — « oui » — not with the request that produced the proposal. So
+    this used to record `user_goal: "oui"` and derive no steps at all from it,
+    which is why a confirmed « ouvre boulanger et cherche un aspirateur » still
+    reached the planner as `sub_goals: 0`. The original sentence is stashed on
+    the candidate when it is proposed, and preferred here.
+    """
+    if not isinstance(result, dict):
+        return result
+
+    # `_user_text` survives the pending-confirmation round trip; `user_text` is
+    # whatever the user just said, which on that turn is only "oui".
+    original = str(result.pop("_user_text", "") or "").strip()
+    text = original or str(user_text or "").strip()
+    if text and not result.get("user_goal"):
+        result["user_goal"] = text[:500]
+
+    if not result.get("sub_goals"):
+        derived = _derive_sub_goals(text)
+        if derived:
+            result["sub_goals"] = derived
+
+    return result
+
+
+def _remember_user_text(candidate: dict, user_text: str) -> dict:
+    """
+    Stash the request on a candidate before it is parked for confirmation.
+
+    Under `_`, like `_alternates`, so `_finalize_pending` strips it the same way
+    and it never reaches the schema.
+    """
+    if isinstance(candidate, dict):
+        text = str(user_text or "").strip()
+        if text:
+            candidate["_user_text"] = text[:500]
+    return candidate
+
+
 # Mots qui introduisent un terme de recherche. On retient l'amorce qui se termine
 # le plus loin, pour que « je veux chercher X » parte après « chercher ».
 _QUERY_LEAD_INS = [
-    "cherche moi", "cherche-moi", "trouve moi", "trouve-moi", "montre moi",
-    "montre-moi", "je cherche", "je voudrais", "j'aimerais", "il me faut",
-    "je veux", "recherche", "chercher", "trouver", "cherche", "trouve",
-    "search for", "look for", "find me", "search", "find",
+    "cherche des informations",
+    "cherche des infos",
+    "renseigne-moi sur",
+    "renseigne moi sur",
+    "informations sur",
+    "des infos sur",
+    "infos sur",
+    "cherche moi",
+    "cherche-moi",
+    "trouve moi",
+    "trouve-moi",
+    "montre moi",
+    "montre-moi",
+    "je cherche",
+    "je voudrais",
+    "j'aimerais",
+    "il me faut",
+    "je veux",
+    "recherche",
+    "chercher",
+    "trouver",
+    "cherche",
+    "trouve",
+    "search for",
+    "look for",
+    "find me",
+    "search",
+    "find",
 ]
 
 # Mots vides à retirer des BORDS du terme extrait uniquement — jamais du milieu,
@@ -517,9 +690,11 @@ _QUERY_LEAD_INS = [
 _QUERY_EDGE_WORDS = {
     "un", "une", "des", "du", "de", "la", "le", "les", "d'", "l'",
     "stp", "svp", "please", "a", "an", "the", "me", "moi",
+    "informations", "information", "infos", "info",
 }
 
-# Ce qui suit ces mots n'est pas le terme cherché mais l'endroit où chercher.
+# Ce qui suit ces mots n'est pas le terme cherché mais l'endroit où chercher —
+# UNIQUEMENT si ce qui suit ressemble à un site (voir `_tail_is_destination`).
 _QUERY_TAIL_CUTS = [
     " sur ", " dans ", " chez ", " via ", " depuis ", " on ", " at ", " from ",
 ]
@@ -537,6 +712,39 @@ _QUERY_PLACEHOLDERS = {
     "quelqu'un", "quelque part", "des choses", "chose", "choses",
     "something", "anything", "stuff", "someone",
 }
+
+
+def _tail_looks_like_destination(after: str) -> bool:
+    """True when text after « sur/dans/chez » is a site, not a search topic."""
+    if not after:
+        return False
+    after_norm = _normalize(after).strip()
+    # « dans le site » / « sur ce site » — destination, not a topic.
+    if after_norm in {
+        "le site",
+        "ce site",
+        "ce site web",
+        "the site",
+        "the website",
+        "la page",
+    }:
+        return True
+    first = after.split()[0] if after.split() else after
+    token = first.strip(" ,;!?.\"'")
+    if looks_like_domain(token):
+        return True
+    # Brand destination without spaces when nothing follows (boulanger, wikipedia…).
+    rest = after[len(first) :].strip() if first else ""
+    if " " not in token and len(token) >= 3 and not rest:
+        try:
+            from capability_registry import resolve_site_alias
+
+            hint = resolve_site_alias(token)
+            if hint and hint.get("domain"):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
 
 
 def _extract_query(text: str) -> Optional[str]:
@@ -583,14 +791,24 @@ def _extract_query(text: str) -> Optional[str]:
     remainder = original[best_at:] if best_at is not None else original
 
     # « ... sur med.tn » : la destination n'est pas le terme.
+    # « ... sur le prélèvement à la source » : le sujet EST le terme — ne pas
+    # couper sur « sur » quand ce qui suit n'est pas un site.
     remainder_low = _normalize(remainder)
     for cut in _QUERY_TAIL_CUTS:
         at = remainder_low.find(cut)
-        if at != -1:
+        if at == -1:
+            continue
+        after = remainder[at + len(cut) :].strip(" ,;!?.")
+        if _tail_looks_like_destination(after):
             remainder = remainder[:at]
             remainder_low = _normalize(remainder)
+            break
 
     remainder = remainder.strip(" ,;!?.")
+    # After « cherche des informations », remainder often starts with « sur ».
+    head_words = remainder.split()
+    if head_words and _normalize(head_words[0]) == "sur":
+        remainder = " ".join(head_words[1:]).strip(" ,;!?.")
     # Un domaine seul est une destination, pas une recherche. Testé AVANT le
     # découpage : « med.tn » scindé sur le point donne « med tn », qui ne
     # ressemble plus à un domaine et passerait pour un terme de recherche.
@@ -874,6 +1092,41 @@ anglais, tu peux le comprendre, mais tu lui réponds en français.
 Tutoie l'utilisateur ou vouvoie-le de façon cohérente avec la façon dont il
 t'écrit ; dans le doute, vouvoie.
 
+## L'OBJECTIF ET SES ÉTAPES — la partie qu'on oubliait
+
+`task_description` et `parameters` décrivent UNE action. Beaucoup de demandes en
+contiennent plusieurs, et l'agent qui navigue ne voit QUE ce que tu lui
+transmets : ce que tu ne notes pas ici n'existe pas pour lui.
+
+**Remplis toujours `user_goal`** avec la phrase de l'utilisateur, mot pour mot.
+Pas de reformulation, pas de traduction, pas de résumé. Même pour une demande
+d'une seule étape : « search_general + query=X » ne dit pas à quoi ressemble
+une réussite, et l'agent doit pouvoir s'arrêter au bon moment.
+
+**Remplis `success_criteria`** avec ce qui doit être vrai à l'écran quand c'est
+fini. Une phrase, concrète, vérifiable en regardant la page.
+
+**Remplis `sub_goals` dès qu'il y a plus d'une étape.** Une phrase qui contient
+« puis », « ensuite », « et après », « et enfin », ou « et » suivi d'un second
+verbe d'action, décrit PLUSIEURS étapes. Ne les fusionne jamais.
+
+  « Ouvre Wikipedia et cherche « Rome wars », puis ouvre le premier lien »
+    → 1. navigate    « Ouvre Wikipedia »
+      2. search      « cherche Rome wars »
+      3. open_result « ouvre le premier lien »
+
+  « Va sur boulanger.com et cherche un aspirateur, puis trie par prix »
+    → 1. navigate  2. search  3. sort
+
+Attention à ne PAS découper ce qui n'est qu'une seule étape :
+
+  « Réserve-moi un hôtel et un vol »   → une seule étape (deux objets, un acte)
+  « Cherche un hôtel à Tunis »          → une seule étape, `sub_goals` vide
+
+Laisse `sub_goals` vide quand la demande ne comporte qu'une étape : la liste
+sert à dire « il y a plusieurs choses à faire », et une entrée unique n'apporte
+rien.
+
 ## Classification
 
 Choisis un intent_type — toujours la chaîne exacte, n'en invente jamais une
@@ -1087,6 +1340,45 @@ Réponds toujours en appelant l'outil submit_task_result. Ne réponds jamais en
 texte libre.
 """
 
+# Gemini / OpenRouter / Mistral use complete_json (no tool channel). The tool line
+# above makes Kimi emit hollow stubs like {"status":" "} — replace it with an
+# explicit JSON object contract for those providers only.
+_SYSTEM_PROMPT_TOOL_TAIL = (
+    "Réponds toujours en appelant l'outil submit_task_result. Ne réponds jamais en\n"
+    "texte libre."
+)
+_SYSTEM_PROMPT_JSON_TAIL = """Réponds UNIQUEMENT avec un objet JSON valide (pas d'outil, pas de markdown),
+avec au minimum :
+  "status": "feasible" | "needs_clarification" | "infeasible",
+  "intent_type": "direct_navigation" | "specific_task" | "vague_task" | "unclear",
+  "target_site": <domaine ou null>,
+  "task_description": <type de tâche connu ou null>,
+  "parameters": {"query": <sujet cherché MOT POUR MOT, sans tronquer>},
+  "confidence": <nombre 0.0–1.0>,
+  "message_for_user": <texte ou null>,
+  "proposed_options": [],
+  "user_goal": <demande complète de l'utilisateur>,
+  "sub_goals": []
+Ne laisse jamais "status" vide.
+Pour « Cherche des informations sur X » / « infos sur X » :
+  parameters.query = X en entier (ex. « prélèvement à la source de l'impôt sur le revenu »),
+  PAS seulement « informations ». user_goal = la phrase complète.
+  sub_goals typiques : search puis open_result.
+Exemple :
+{"status":"feasible","intent_type":"specific_task","target_site":"bofip.impots.gouv.fr",
+"task_description":"search_general",
+"parameters":{"query":"prélèvement à la source de l'impôt sur le revenu"},
+"confidence":0.9,"message_for_user":null,"proposed_options":[],
+"user_goal":"Cherche des informations sur le prélèvement à la source de l'impôt sur le revenu",
+"sub_goals":[{"order":1,"action":"search","what":"rechercher","done":false},
+{"order":2,"action":"open_result","what":"ouvrir le premier résultat","done":false}]}"""
+
+SYSTEM_PROMPT_JSON = (
+    SYSTEM_PROMPT.replace(_SYSTEM_PROMPT_TOOL_TAIL, _SYSTEM_PROMPT_JSON_TAIL)
+    if _SYSTEM_PROMPT_TOOL_TAIL in SYSTEM_PROMPT
+    else f"{SYSTEM_PROMPT.rstrip()}\n\n{_SYSTEM_PROMPT_JSON_TAIL}"
+)
+
 # Shared JSON Schema for the tool's arguments -- both Anthropic and Mistral
 # use this same shape, just wrapped slightly differently in the request.
 RESULT_PARAMETERS_SCHEMA = {
@@ -1147,6 +1439,59 @@ RESULT_PARAMETERS_SCHEMA = {
         "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
         "message_for_user": {"type": ["string", "null"]},
         "proposed_options": {"type": "array", "items": {"type": "string"}},
+        # CE QUE L'UTILISATEUR A DEMANDÉ, ET COMMENT SAVOIR QUE C'EST FINI.
+        #
+        # `task_description` + `parameters` décrivent UNE action. « Ouvre
+        # Wikipedia et cherche "Rome wars", puis ouvre le premier lien » est
+        # arrivé au planificateur sous la forme « search_general, query =
+        # Rome wars » : la troisième étape avait disparu. Sur la page de
+        # résultats, la seule chose que le planificateur savait encore faire
+        # était de relancer la recherche — ce qu'il a fait jusqu'à épuiser son
+        # budget.
+        "user_goal": {
+            "type": ["string", "null"],
+            "description": (
+                "La demande de l'utilisateur, MOT POUR MOT, sans reformulation "
+                "ni traduction. Le planificateur en a besoin même pour une "
+                "demande simple : « search_general + query » ne dit pas à quoi "
+                "ressemble une réussite."
+            ),
+        },
+        "success_criteria": {
+            "type": ["string", "null"],
+            "description": (
+                "En une phrase, ce qui doit être vrai à l'écran pour que la "
+                "demande soit satisfaite. Ex. « un article Wikipédia sur les "
+                "guerres de Rome est ouvert ». Sert à s'arrêter au bon moment."
+            ),
+        },
+        "sub_goals": {
+            "type": "array",
+            "description": (
+                "UNE ENTRÉE PAR ÉTAPE DEMANDÉE, dans l'ordre. Une phrase qui "
+                "contient « puis », « ensuite », « et après », « then », ou "
+                "« et » suivi d'un second verbe d'action, décrit PLUSIEURS "
+                "étapes : ne les fusionne jamais en une seule. "
+                "« Ouvre Wikipedia et cherche X, puis ouvre le premier lien » "
+                "= 3 entrées : navigate, search, open_result. "
+                "Laisse vide si la demande ne comporte qu'une seule étape."
+            ),
+            "items": {
+                "type": "object",
+                "properties": {
+                    "order": {"type": "integer", "minimum": 1},
+                    "action": {
+                        "type": "string",
+                        "enum": sorted(VALID_SUB_GOAL_ACTIONS),
+                    },
+                    "what": {
+                        "type": "string",
+                        "description": "L'étape en quelques mots, dans les termes de l'utilisateur.",
+                    },
+                },
+                "required": ["order", "action", "what"],
+            },
+        },
     },
     "required": ["status", "intent_type", "confidence"],
 }
@@ -1177,14 +1522,14 @@ MISTRAL_TOOL_SCHEMA = {
 
 class Agent5:
     def __init__(self, use_llm: Optional[bool] = None):
-        self.provider = os.environ.get("LLM_PROVIDER", "").lower()
-        if not self.provider:
-            if os.environ.get("MISTRAL_API_KEY"):
-                self.provider = "mistral"
-            elif os.environ.get("ANTHROPIC_API_KEY"):
-                self.provider = "anthropic"
-            else:
-                self.provider = "stub"
+        # Ensure backends/ is importable for shared gemini_client / mistral_client
+        # when this module is run from Agent5/ (cli, tests).
+        import sys
+        from pathlib import Path
+
+        backends_dir = str(Path(__file__).resolve().parent.parent)
+        if backends_dir not in sys.path:
+            sys.path.insert(0, backends_dir)
 
         # AGENT5_API_KEY when set, else the shared key. Resolved through
         # `mistral_client` so all six agents share one implementation of the
@@ -1202,10 +1547,32 @@ class Agent5:
         self.anthropic_api_key = os.environ.get("ANTHROPIC_API_KEY")
         self.anthropic_model = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5")
 
+        can_gemini = False
+        try:
+            import gemini_client as _gemini_client
+
+            can_gemini = _gemini_client.gemini_configured_for("agent5")
+        except Exception:  # noqa: BLE001
+            can_gemini = False
+        self._gemini_available = can_gemini
+
+        # LLM_PROVIDER: anthropic = force Anthropic; mistral = skip Gemini;
+        # gemini/auto/empty = Gemini-first → Mistral (Agent 8 shape).
+        self.provider = os.environ.get("LLM_PROVIDER", "").lower()
+        if not self.provider:
+            if can_gemini or self.mistral_api_key:
+                self.provider = "auto"
+            elif self.anthropic_api_key:
+                self.provider = "anthropic"
+            else:
+                self.provider = "stub"
+
         if use_llm is not None:
             self.use_llm = use_llm
         else:
-            self.use_llm = self.provider in ("mistral", "anthropic")
+            self.use_llm = self.provider in (
+                "mistral", "anthropic", "auto", "gemini"
+            )
 
         self.history = []  # in-memory per-session state, good enough for testing
         self.pending_confirmation = None  # a candidate result awaiting a yes/no from the user
@@ -1262,6 +1629,11 @@ class Agent5:
         # left a gap — an extraction the model got right is better than a
         # regex's, and overwriting it would lose that.
         result = _merge_stay_parameters(result, user_text)
+        # LAST OF THE NORMALISERS, and after `_ensure_query` on purpose: the
+        # deterministic split reads the raw sentence, so it must not run before
+        # the extractors that may still rewrite `parameters` from it. Only ever
+        # adds — a model that named its own steps keeps them.
+        result = _ensure_goal_fields(result, user_text)
         result = self._ensure_site_and_confirmation(result, user_text)
 
         # validate through the schema either way, so a bad LLM response fails
@@ -1365,6 +1737,9 @@ class Agent5:
     def _finalize_pending(self) -> dict:
         finalized = dict(self.pending_confirmation)
         finalized.pop("_alternates", None)
+        # `_user_text` is deliberately NOT popped here: `_ensure_goal_fields`
+        # consumes it a few lines later in `handle`, and it is the only record
+        # of what the user actually asked for — this turn's text is "oui".
         finalized["status"] = "feasible"
         finalized["message_for_user"] = None
         finalized["proposed_options"] = []
@@ -1485,6 +1860,10 @@ class Agent5:
 
         candidate = dict(result)
         candidate["_alternates"] = alternates
+        # Keep the sentence that produced this proposal. The next turn is "oui",
+        # and without this the confirmed task reaches the planner with no goal
+        # and no steps — see `_ensure_goal_fields`.
+        _remember_user_text(candidate, user_text)
         return self._propose_for_confirmation(candidate)
 
     def _handle_with_llm_resilient(self, user_text: str, profile: dict, output_modality: str,
@@ -1532,11 +1911,130 @@ class Agent5:
 
     def _handle_with_llm(self, user_text: str, profile: dict, output_modality: str,
                          page_context: Optional[dict] = None) -> dict:
-        if self.provider == "mistral":
-            result = self._handle_with_mistral(user_text, profile, output_modality, page_context)
-        else:
-            result = self._handle_with_anthropic(user_text, profile, output_modality, page_context)
-        return _normalize_llm_result(result, user_text)
+        """
+        OpenRouter Flash → Kimi → Mistral tool-call.
+        Anthropic only when LLM_PROVIDER=anthropic is forced.
+        """
+        if self.provider == "anthropic":
+            result = self._handle_with_anthropic(
+                user_text, profile, output_modality, page_context
+            )
+            result = _normalize_llm_result(result, user_text)
+            print("[agent5] provider", {"provider": "anthropic"})
+            return result
+
+        force_mistral = self.provider == "mistral"
+        parsed = None
+        provider_used = "mistral"
+
+        if not force_mistral:
+            try:
+                import llm_chain
+
+                parsed, provider_used = llm_chain.complete_json(
+                    SYSTEM_PROMPT_JSON,
+                    self._context_user_prompt(
+                        user_text, profile, output_modality, page_context, max_chars=6000
+                    ),
+                    agent="agent5",
+                    tag="[agent5]",
+                    max_tokens=1200,
+                    order=(
+                        "openrouter_flash",
+                        "openrouter_kimi",
+                    ),
+                )
+                if parsed is not None:
+                    status = str(parsed.get("status") or "").strip()
+                    if status and status in VALID_STATUS:
+                        print("[agent5] provider", {"provider": provider_used})
+                    else:
+                        print(
+                            f"[agent5] {provider_used} incomplete JSON "
+                            f"(status={status!r}), trying Mistral"
+                        )
+                        parsed = None
+            except Exception as chain_exc:  # noqa: BLE001
+                logger.warning(
+                    "Agent 5 OpenRouter cascade failed, trying Mistral: %s",
+                    chain_exc,
+                )
+                parsed = None
+
+        if parsed is None:
+            if not self.mistral_api_key:
+                raise RuntimeError(
+                    "OpenRouter failed and Mistral unavailable"
+                )
+            parsed = self._handle_with_mistral(
+                user_text, profile, output_modality, page_context
+            )
+            provider_used = "mistral"
+            print("[agent5] provider", {"provider": "mistral"})
+
+        result = _normalize_llm_result(parsed, user_text)
+        if isinstance(result, dict):
+            result["_provider"] = provider_used
+        return result
+
+    def _context_user_prompt(
+        self,
+        user_text: str,
+        profile: dict,
+        output_modality: str,
+        page_context: Optional[dict] = None,
+        *,
+        max_chars: Optional[int] = None,
+    ) -> str:
+        context_messages = self._build_context_messages(
+            user_text, profile, output_modality, page_context
+        )
+        user_parts = []
+        for msg in context_messages:
+            role = msg.get("role") or "user"
+            content = msg.get("content") or ""
+            user_parts.append(f"[{role}]\n{content}")
+        text = "\n\n".join(user_parts)
+        # Keep the tail (current turn matters most) when providers have tight context.
+        if max_chars and len(text) > max_chars:
+            text = "…\n" + text[-max_chars:]
+        return text
+
+    def _handle_with_gemini(self, user_text: str, profile: dict, output_modality: str,
+                            page_context: Optional[dict] = None) -> dict:
+        """Gemini JSON completion — JSON-mode prompt (no tool channel)."""
+        import gemini_client
+
+        return gemini_client.complete_json(
+            SYSTEM_PROMPT_JSON,
+            self._context_user_prompt(
+                user_text, profile, output_modality, page_context
+            ),
+            max_tokens=800,
+            agent="agent5",
+        )
+
+    def _handle_with_openrouter(self, user_text: str, profile: dict, output_modality: str,
+                                page_context: Optional[dict] = None) -> dict:
+        """OpenRouter / Kimi JSON completion — JSON-mode prompt (no tool channel)."""
+        import openrouter_client
+
+        parsed = openrouter_client.complete_json(
+            SYSTEM_PROMPT_JSON,
+            self._context_user_prompt(
+                user_text, profile, output_modality, page_context, max_chars=6000
+            ),
+            max_tokens=1200,
+            agent="agent5",
+        )
+        # Hollow stubs ({"status":" "}) mean the model ignored the schema —
+        # fail the tier so Mistral can take over instead of normalizing junk.
+        status = str((parsed or {}).get("status") or "").strip()
+        if not status or status not in VALID_STATUS:
+            raise RuntimeError(
+                f"openrouter incomplete agent5 JSON (status={status!r})"
+            )
+        return parsed
 
     def _consecutive_clarifications(self) -> int:
         """How many needs_clarification results in a row just happened,

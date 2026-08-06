@@ -15,7 +15,7 @@ import {
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { NaviFonts, NaviType } from '@/constants/naviFonts';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 
 function formatPrice(price) {
   if (price == null || price === '') return null;

@@ -19,12 +19,14 @@ import {
   WAKE_CONTEXTUAL_STRINGS,
   WAKE_PHRASES,
   commandFromWakeTranscript,
+  classifyUtterance,
   isStopPhrase,
   randomExitMessage,
   shouldTriggerWake,
   stripWakePhrase,
 } from '@/services/voice/phrases';
 import { getVoicePreferences } from '@/services/voice/voicePreferences';
+import { emitVoice } from '@/services/voice/voiceEvents';
 import rnVoiceEngine from '@/services/voice/rnVoiceEngine';
 import whisperEngine from '@/services/voice/whisperEngine';
 
@@ -81,6 +83,18 @@ class NaviVoiceService {
     this.isEnabled = true;
     this.onSpeakStart = null;
     this.onSpeakEnd = null;
+    // MICROPHONE EDGES. `isListening` was a getter nobody could subscribe to,
+    // so the indicator polled it four times a second and still lagged a quarter
+    // second behind. These fire the moment the mode changes.
+    //
+    // `onListenEnd` is the important one: it marks the start of the pause
+    // between the user finishing and Navi answering, which used to look
+    // identical to idle — the exact moment someone repeats themselves.
+    this.onListenStart = null;
+    this.onListenEnd = null;
+    this.onThinking = null;
+    // Fired when conversation / dictation fully returns to wake-only standby.
+    this.onIdle = null;
 
     this._mode = null;
     this._engine = null; // 'whisper' | 'rn-voice' | 'expo' | 'voxtral'
@@ -103,6 +117,51 @@ class NaviVoiceService {
     if (whisperEngine.available) {
       whisperEngine.ensureReady().catch(() => {});
     }
+  }
+
+  // --- state, announced once, to everybody -----------------------------------
+  //
+  // The `onXxx` slots are still called so nothing that already sets one breaks,
+  // but no COMPONENT writes them any more: two subscribers sharing one slot is
+  // what left the mic stuck on « J'écoute ». They subscribe to the bus instead
+  // (`services/voice/voiceEvents`), where unsubscribing cannot detach anyone
+  // else. See `services/__manual__/voiceEvents.check.js`.
+  //
+  // The listen/speak edges resolve to a state here rather than in each
+  // subscriber, so the chip and the docked mic cannot disagree about what the
+  // end of a turn means.
+
+  _voiceSpeakStart() {
+    this.onSpeakStart?.();
+    emitVoice('speaking');
+  }
+
+  _voiceSpeakEnd() {
+    this.onSpeakEnd?.();
+    if (this.isListening) emitVoice('listening');
+    else if (this.inConversation) emitVoice('thinking');
+    else emitVoice('idle');
+  }
+
+  _voiceListenStart() {
+    this.onListenStart?.();
+    emitVoice('listening');
+  }
+
+  _voiceListenEnd() {
+    this.onListenEnd?.();
+    // Still in a conversation → the pause before the next turn is `thinking`,
+    // never `idle`: idle reads as "it stopped listening to me" and is exactly
+    // when someone repeats themselves. Session over → standby, and « J'écoute »
+    // must not survive it.
+    if (this.isSpeaking) emitVoice('speaking');
+    else if (this.inConversation) emitVoice('thinking');
+    else emitVoice('idle');
+  }
+
+  _voiceIdle() {
+    this.onIdle?.();
+    emitVoice('idle');
   }
 
   get isAvailable() {
@@ -138,12 +197,12 @@ class NaviVoiceService {
     await this.stop();
 
     this.isSpeaking = true;
-    this.onSpeakStart?.();
+    this._voiceSpeakStart();
 
     return new Promise((resolve) => {
       const finish = () => {
         this.isSpeaking = false;
-        this.onSpeakEnd?.();
+        this._voiceSpeakEnd();
         resolve();
       };
 
@@ -152,7 +211,7 @@ class NaviVoiceService {
         ...options,
         onStart: () => {
           this.isSpeaking = true;
-          this.onSpeakStart?.();
+          this._voiceSpeakStart();
         },
         onDone: finish,
         onError: finish,
@@ -165,7 +224,7 @@ class NaviVoiceService {
     if (this.isSpeaking) {
       await Speech.stop();
       this.isSpeaking = false;
-      this.onSpeakEnd?.();
+      this._voiceSpeakEnd();
     }
   }
 
@@ -521,8 +580,12 @@ class NaviVoiceService {
       if (session.noSpeech) clearTimeout(session.noSpeech);
       this._clearSubscriptions();
       this._dictation = null;
+      const wasListening = this._mode === 'dictation';
       this._mode = null;
       this._engine = null;
+      // Must fire HERE: clearing `_mode` before `finish()` used to skip
+      // onListenEnd, so the UI stayed on « J'écoute » forever.
+      if (wasListening) this._voiceListenEnd();
       onFinal?.(String(text || '').trim());
     };
     session.settle = settle;
@@ -634,6 +697,7 @@ class NaviVoiceService {
         },
       });
       this._mode = 'dictation';
+      this._voiceListenStart();
       this._engine = 'expo';
       return true;
     } catch (err) {
@@ -671,6 +735,9 @@ class NaviVoiceService {
       this._voxtral = control;
       this._mode = 'dictation';
       this._engine = 'voxtral';
+      // Batch STT gives the user no live transcript, so the status chip is the
+      // only thing telling them the mic is open. Same edge as the other engines.
+      this._voiceListenStart();
 
       text = await voxtralDictate({
         control,
@@ -692,6 +759,10 @@ class NaviVoiceService {
     this._voxtral = null;
     this._mode = null;
     this._engine = null;
+    // The mic is shut whatever the outcome below turns out to be, and this runs
+    // before `finish()` clears nothing — so the listen edge is emitted here
+    // rather than there, exactly once per turn.
+    this._voiceListenEnd();
 
     if (control.cancelled) return 'cancelled';
     if (!text) return 'skipped';
@@ -721,8 +792,13 @@ class NaviVoiceService {
     const turn = ++this._turnId;
     const finish = (text, engine) => {
       if (this._turnId === turn) {
+        const wasListening = this._mode === 'dictation';
         this._mode = null;
         this._engine = null;
+        // The UI leaves « J'écoute » on the same edge the mic actually closes.
+        // Guarded by the turn check with everything else: a straggler must not
+        // pull the status out from under the session that now owns the mic.
+        if (wasListening) this._voiceListenEnd();
       }
       onFinal?.(String(text || '').trim());
       this._scheduleWakeResume();
@@ -759,6 +835,7 @@ class NaviVoiceService {
 
     if (rnVoiceEngine.available && !onDevice) {
       this._mode = 'dictation';
+      this._voiceListenStart();
       this._engine = 'rn-voice';
       const ok = await rnVoiceEngine.startDictation({
         onPartial,
@@ -802,12 +879,18 @@ class NaviVoiceService {
       rnVoiceEngine.stopDictation();
       return;
     }
+    if (this._engine === 'voxtral') {
+      // Voxtral has no partial stop — cancel settles the turn empty.
+      this.cancelDictation();
+      return;
+    }
     const session = this._dictation;
     try {
       ExpoSpeechRecognitionModule?.stop();
     } catch {
       session?.settle?.(session.transcript || '');
       this._teardownExpo();
+      this._voiceListenEnd();
     }
   }
 
@@ -837,6 +920,9 @@ class NaviVoiceService {
     this._dictation = null;
     this._mode = null;
     this._engine = null;
+    // Nothing here goes through `finish()`, so the status edge has to be emitted
+    // on the way out or « J'écoute » stays on screen after the user cancelled.
+    this._voiceListenEnd();
     this._scheduleWakeResume();
   }
 
@@ -1038,13 +1124,20 @@ class NaviVoiceService {
 
   async exitConversation({ resumeWake = true } = {}) {
     const conv = this._conversation;
-    if (!conv) return;
+    if (!conv) {
+      this._voiceIdle();
+      return;
+    }
+    const onIdleExit = conv.onIdleExit;
     conv.active = false;
     conv.listening = false;
     conv.onListeningChange?.(false);
     this._conversation = null;
     this._suppressWakeResume = false;
     this.cancelDictation();
+    // Standby — not "thinking". Listeners (tab bar / chip) must leave J'écoute.
+    this._voiceIdle();
+    onIdleExit?.();
     if (resumeWake && this._wakeWanted) {
       this._scheduleWakeResume();
     }
@@ -1085,10 +1178,8 @@ class NaviVoiceService {
         }
         emptyStreak += 1;
         if (emptyStreak >= CONVO_IDLE_EXITS) {
-          const onIdle = conv.onIdleExit;
           await this.speak("Je repasse en veille. Dis « Hey Navi » quand tu as besoin.");
           await this.exitConversation({ resumeWake: true });
-          onIdle?.();
           break;
         }
         continue;
@@ -1096,14 +1187,26 @@ class NaviVoiceService {
 
       emptyStreak = 0;
 
-      if (isStopPhrase(text)) {
+      // THREE KINDS, NOT TWO. This used to ask `isStopPhrase`, which answered
+      // yes for « arrête », « arrête la vidéo » AND « cherche un hôtel, c'est
+      // tout » alike — so a page instruction and a finished sentence both ended
+      // the conversation, and the command was thrown away with it.
+      const { kind, command } = classifyUtterance(text);
+
+      if (kind === 'end_session') {
         await this.speak(randomExitMessage());
         await this.exitConversation({ resumeWake: true });
         break;
       }
 
+      // « …, c'est tout » — the user has finished speaking, not finished with
+      // us. Send what they said; `command` is the utterance with the trailing
+      // phrase removed, and is empty when that was the whole thing.
+      const utterance = kind === 'end_turn' ? command : text;
+      if (!utterance) continue;
+
       try {
-        await conv.onUtterance(text);
+        await conv.onUtterance(utterance);
       } catch (err) {
         console.warn('[voice] utterance handler failed:', err?.message || err);
       }

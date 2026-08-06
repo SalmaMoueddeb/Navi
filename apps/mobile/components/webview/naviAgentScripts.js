@@ -33,12 +33,11 @@
  */
 
 /**
- * Injected on every page load. Defines window.__navi and nothing else — the app
- * calls into it explicitly, so a loaded page never triggers agent behaviour by
- * itself.
+ * Inner body of the agent inject. Shared by the initial WebView inject and by
+ * ensureAgentAndRunJs so a full navigation (new window, script not yet there)
+ * can self-heal without depending on BrowserScreen timing alone.
  */
-export const NAVI_AGENT_SCRIPT = `
-(function () {
+const NAVI_AGENT_BODY = `
   if (window.__navi) return;
 
   var REF_ATTR = 'data-navi-ref';
@@ -65,14 +64,363 @@ export const NAVI_AGENT_SCRIPT = `
     if (!el || !el.getBoundingClientRect) return false;
     var r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
-    var st = window.getComputedStyle(el);
+    var view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    var st = view.getComputedStyle(el);
     if (st.visibility === 'hidden' || st.display === 'none' || st.opacity === '0') return false;
     return true;
   }
 
   function inViewport(el) {
     var r = el.getBoundingClientRect();
-    return r.bottom > 0 && r.top < (window.innerHeight || 0);
+    var view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    return r.bottom > 0 && r.top < (view.innerHeight || 0);
+  }
+
+  var STABLE_DEBOUNCE_MS = 400;
+  var STABLE_MAX_MS = 2500;
+  var MAX_STAMP = 120;
+
+  /**
+   * Wait until the DOM stops mutating (SPA settle), then call done.
+   * Never hangs longer than STABLE_MAX_MS.
+   */
+  function waitForStable(done) {
+    if (typeof done !== 'function') return;
+    if (typeof MutationObserver === 'undefined' || !document.documentElement) {
+      done();
+      return;
+    }
+    var settled = false;
+    var debounceTimer = null;
+    var hardTimer = null;
+    var finish = function () {
+      if (settled) return;
+      settled = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+      try { observer.disconnect(); } catch (e) {}
+      done();
+    };
+    var armDebounce = function () {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(finish, STABLE_DEBOUNCE_MS);
+    };
+    var observer = new MutationObserver(function () {
+      armDebounce();
+    });
+    try {
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true
+      });
+    } catch (e) {
+      finish();
+      return;
+    }
+    hardTimer = setTimeout(finish, STABLE_MAX_MS);
+    // If already quiet, the debounce alone resolves.
+    armDebounce();
+  }
+
+  function clearRefsInRoot(root) {
+    if (!root || !root.querySelectorAll) return;
+    try {
+      var previous = root.querySelectorAll('[' + REF_ATTR + ']');
+      for (var p = 0; p < previous.length; p++) {
+        previous[p].removeAttribute(REF_ATTR);
+        try { previous[p].removeAttribute('data-navi-custom-host'); } catch (e) {}
+      }
+    } catch (e) {}
+  }
+
+  /**
+   * Walk top document, open shadow roots, and same-origin iframes.
+   * Fills window.__navi._byRef for act/highlight (querySelector cannot pierce).
+   */
+  function walkRoot(root, out, state, inFrame, inShadow) {
+    if (!root || !root.querySelectorAll || out.length >= state.max) return;
+
+    var found;
+    try {
+      found = root.querySelectorAll(INTERACTIVE);
+    } catch (e) {
+      return;
+    }
+
+    for (var i = 0; i < found.length; i++) {
+      if (out.length >= state.max) return;
+      var el = found[i];
+      if (!isVisible(el)) continue;
+      var refStr = String(state.next++);
+      try { el.setAttribute(REF_ATTR, refStr); } catch (e) { continue; }
+      state.byRef[refStr] = el;
+      out.push({
+        ref: refStr,
+        el: el,
+        inFrame: !!inFrame,
+        inShadow: !!inShadow
+      });
+    }
+
+    var all;
+    try {
+      all = root.querySelectorAll('*');
+    } catch (e) {
+      return;
+    }
+    for (var j = 0; j < all.length; j++) {
+      if (out.length >= state.max) return;
+      var node = all[j];
+      if (node.shadowRoot) {
+        walkRoot(node.shadowRoot, out, state, inFrame, true);
+      }
+      var tag = (node.tagName || '').toLowerCase();
+      if (tag === 'iframe') {
+        var doc = null;
+        try { doc = node.contentDocument; } catch (e) { doc = null; }
+        if (doc) {
+          clearRefsInRoot(doc);
+          walkRoot(doc, out, state, true, false);
+        }
+      }
+    }
+  }
+
+  function alreadyStamped(el) {
+    return !!(el && el.getAttribute && el.getAttribute(REF_ATTR));
+  }
+
+  /** Hosts for closed-shadow search widgets (e.g. boulanger bl-search). */
+  function looksLikeSearchHost(el) {
+    if (!el || !el.tagName) return false;
+    var tag = el.tagName.toLowerCase();
+    if (tag === 'bl-search') return true;
+    var id = String(el.id || '').toLowerCase();
+    if (id.indexOf('search') !== -1 || id.indexOf('recherche') !== -1) return true;
+    var cls = '';
+    try {
+      cls = String(el.className && el.className.baseVal != null
+        ? el.className.baseVal
+        : el.className || '').toLowerCase();
+    } catch (e) {}
+    if (cls.indexOf('search') !== -1 || cls.indexOf('recherche') !== -1) return true;
+    var role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+    if (role === 'search' || role === 'searchbox') return true;
+    // Hyphenated custom element in chrome areas.
+    if (tag.indexOf('-') !== -1) {
+      var inChrome = false;
+      try {
+        inChrome = !!(el.closest && el.closest('header, nav, [role="banner"], [role="search"]'));
+      } catch (e) {}
+      if (inChrome) return true;
+    }
+    return false;
+  }
+
+  function stampCustomHosts(out, state) {
+    if (out.length >= state.max) return;
+    var seen = {};
+    var i;
+    for (i = 0; i < out.length; i++) {
+      if (out[i].el) seen[out[i].ref] = true;
+    }
+
+    var candidates = [];
+    try {
+      var named = document.querySelectorAll(
+        'bl-search, [id*="search" i], [id*="recherche" i], [class*="search" i], [class*="recherche" i], [role="search"], [role="searchbox"]'
+      );
+      for (i = 0; i < named.length; i++) candidates.push(named[i]);
+    } catch (e) {
+      // Some WebViews reject case-insensitive attribute selectors.
+      try {
+        var loose = document.querySelectorAll('bl-search, [id*="search"], [id*="recherche"], [role="search"], [role="searchbox"]');
+        for (i = 0; i < loose.length; i++) candidates.push(loose[i]);
+      } catch (e2) {}
+    }
+
+    try {
+      var chrome = document.querySelectorAll('header *, nav *, [role="banner"] *');
+      for (i = 0; i < chrome.length; i++) {
+        var tag = (chrome[i].tagName || '').toLowerCase();
+        if (tag.indexOf('-') !== -1) candidates.push(chrome[i]);
+      }
+    } catch (e) {}
+
+    for (i = 0; i < candidates.length; i++) {
+      if (out.length >= state.max) return;
+      var el = candidates[i];
+      if (!el || alreadyStamped(el) || !isVisible(el)) continue;
+      if (!looksLikeSearchHost(el)) continue;
+      // Prefer the outermost meaningful host (avoid stamping every nested div).
+      var tag = el.tagName.toLowerCase();
+      if (tag.indexOf('-') === -1 && !el.id && tag !== 'form' && tag !== 'section') {
+        if (!(el.getAttribute && (el.getAttribute('role') === 'search' || el.getAttribute('role') === 'searchbox'))) {
+          continue;
+        }
+      }
+      var refStr = String(state.next++);
+      try {
+        el.setAttribute(REF_ATTR, refStr);
+        el.setAttribute('data-navi-custom-host', '1');
+      } catch (err) { continue; }
+      state.byRef[refStr] = el;
+      out.push({
+        ref: refStr,
+        el: el,
+        inFrame: false,
+        inShadow: false,
+        customHost: true
+      });
+    }
+  }
+
+  /** Stamp a fresh ref on every interactive element, and return them in order. */
+  function stamp() {
+    clearRefsInRoot(document);
+    var out = [];
+    var state = { next: 1, byRef: {}, max: MAX_STAMP };
+    walkRoot(document, out, state, false, false);
+    stampCustomHosts(out, state);
+    if (window.__navi) window.__navi._byRef = state.byRef;
+    return out;
+  }
+
+  function resolveRef(ref) {
+    var key = String(ref == null ? '' : ref);
+    if (!key) return null;
+    try {
+      if (window.__navi && window.__navi._byRef && window.__navi._byRef[key]) {
+        var mapped = window.__navi._byRef[key];
+        if (mapped && mapped.isConnected !== false) return mapped;
+      }
+    } catch (e) {}
+    try {
+      return document.querySelector('[' + REF_ATTR + '="' + key.replace(/"/g, '') + '"]');
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function describe(entry) {
+    var el = entry.el;
+    var tag = el.tagName.toLowerCase();
+    var type = (el.getAttribute('type') || '').toLowerCase();
+    var value = typeof el.value === 'string' ? el.value : '';
+    var sensitive = isSensitive(el);
+    var ph = el.getAttribute && el.getAttribute('placeholder');
+
+    var selectedIndex = -1;
+    if (tag === 'select' && typeof el.selectedIndex === 'number') {
+      selectedIndex = el.selectedIndex;
+      // Native selects often report value even when the placeholder option is
+      // chosen; treat a non-empty selected option as filled for progress.
+      if (!value && el.options && el.selectedIndex >= 0 && el.options[el.selectedIndex]) {
+        value = String(el.options[el.selectedIndex].text || '').trim();
+      }
+    }
+
+    return {
+      ref: entry.ref,
+      tag: tag,
+      type: type || null,
+      role: el.getAttribute('role') || null,
+      name: el.getAttribute('name') || null,
+      label: labelFor(el),
+      placeholder: ph ? String(ph).slice(0, 120) : null,
+      // The length, never the content. A planner needs to know whether a field
+      // still needs filling; it never needs to know what is in it.
+      filled: value.length > 0,
+      valueLength: value.length,
+      // Whether the form insists on this one. Used to work out which questions
+      // are worth asking the user BEFORE the agent starts clicking — a required
+      // field nobody supplied a value for is exactly a question worth asking.
+      // A boolean about the field, never anything about its contents.
+      required: !!(el.required || (el.getAttribute && el.getAttribute('aria-required') === 'true')),
+      // For <select> only: which option index is chosen. Used by the no-progress
+      // fingerprint so changing Spécialité counts as progress without sending
+      // the option text to the server.
+      selectedIndex: selectedIndex,
+      sensitive: sensitive,
+      disabled: !!el.disabled,
+      inViewport: inViewport(el),
+      inShadow: !!entry.inShadow,
+      inFrame: !!entry.inFrame,
+      customHost: !!entry.customHost,
+      href: tag === 'a' ? (el.getAttribute('href') || null) : null
+    };
+  }
+
+  function findTypeableNear(host) {
+    var selectors = 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]), textarea, [contenteditable="true"]';
+    var roots = [host];
+    if (host && host.shadowRoot) roots.push(host.shadowRoot);
+    var r;
+    for (r = 0; r < roots.length; r++) {
+      try {
+        var found = roots[r].querySelectorAll(selectors);
+        for (var i = 0; i < found.length; i++) {
+          if (isVisible(found[i])) return found[i];
+        }
+      } catch (e) {}
+    }
+    try {
+      var global = document.querySelectorAll(selectors);
+      for (var g = 0; g < global.length; g++) {
+        if (isVisible(global[g]) && inViewport(global[g])) return global[g];
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function writeInto(el, text) {
+    text = String(text == null ? '' : text);
+    try { el.focus(); } catch (e) {}
+    // Same-origin iframe inputs belong to that frame's HTMLInputElement, not
+    // the top window's — using the wrong prototype throws Illegal invocation.
+    var view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    var isTextarea = el instanceof view.HTMLTextAreaElement;
+    var isInput = el instanceof view.HTMLInputElement;
+
+    // THE SETTER IS BRANDED, so it may only be called on the exact kind of
+    // element it came from. This used to fall back to the HTMLInputElement
+    // prototype for ANYTHING that was not a textarea, and then call it — so the
+    // moment the planner aimed a type action at an element that was not a field
+    // at all, the page threw:
+    //
+    //   act {"type":"type","ref":"15","ok":false,"error":"Illegal invocation"}
+    //
+    // On boulanger.com ref 15 was an anchor ("lien vers une page produit", by
+    // the planner's own account). A mis-aimed action should fail as "this is
+    // not something you can type into", not as an opaque DOM error the recovery
+    // logic has no strategy for.
+    //
+    // NOTE — no backticks anywhere in this file: it is one big template
+    // literal, and a backtick in a comment ends the script.
+    var proto = isTextarea
+      ? view.HTMLTextAreaElement.prototype
+      : isInput
+        ? view.HTMLInputElement.prototype
+        : null;
+    var setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+
+    if (el.isContentEditable) {
+      el.textContent = text;
+    } else if (setter && setter.set) {
+      setter.set.call(el, text);
+    } else if (isInput || isTextarea || typeof el.value === 'string') {
+      el.value = text;
+    } else {
+      // Not a field, and not editable. Say so plainly: the agent turns this
+      // into a failed step the planner can re-plan around, and
+      // evaluateActionResult bills it to recovery rather than to the goal.
+      throw new Error('not_editable');
+    }
+    var Ev = view.Event || Event;
+    el.dispatchEvent(new Ev('input', { bubbles: true }));
+    el.dispatchEvent(new Ev('change', { bubbles: true }));
+    return String(el.value == null ? (el.textContent || '') : el.value).length > 0;
   }
 
   /** The text a person would use to refer to this control. */
@@ -217,70 +565,108 @@ export const NAVI_AGENT_SCRIPT = `
     try { el.click(); } catch (e) {}
   }
 
-  /** Stamp a fresh ref on every interactive element, and return them in order. */
-  function stamp() {
-    var previous = document.querySelectorAll('[' + REF_ATTR + ']');
-    for (var p = 0; p < previous.length; p++) previous[p].removeAttribute(REF_ATTR);
-
-    var found = document.querySelectorAll(INTERACTIVE);
-    var out = [];
-    var ref = 1;
-    for (var i = 0; i < found.length; i++) {
-      var el = found[i];
-      if (!isVisible(el)) continue;
-      el.setAttribute(REF_ATTR, String(ref));
-      out.push({ ref: String(ref), el: el });
-      ref += 1;
-    }
-    return out;
+  /** Normalize for FR/EN consent phrase matching (accents stripped). */
+  function normConsent(s) {
+    var t = String(s || '').toLowerCase();
+    try {
+      t = t.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    } catch (e) {}
+    return t.replace(/\\s+/g, ' ').trim();
   }
 
-  function describe(entry) {
-    var el = entry.el;
-    var tag = el.tagName.toLowerCase();
-    var type = (el.getAttribute('type') || '').toLowerCase();
-    var value = typeof el.value === 'string' ? el.value : '';
-    var sensitive = isSensitive(el);
+  var CONSENT_NEVER = /parametr|personnalis|gerer|manage|refus|reject|decline|en savoir plus|learn more|more info|politique|policy|privacy|options|preferences|settings|choix/;
+  var CONSENT_ACCEPT = [
+    /^tout accepter$/,
+    /^accepter tout$/,
+    /^j'accepte$/,
+    /^accepter$/,
+    /^accepter (et fermer|les cookies|tous les cookies)$/,
+    /^tout autoriser$/,
+    /^ok, tout accepter$/,
+    /^accept all( cookies)?$/,
+    /^allow all( cookies)?$/,
+    /^i accept$/,
+    /^accept( cookies)?$/,
+    /^agree$/,
+    /^got it$/,
+    /^continuer$/,
+    /^btnall-on$/
+  ];
 
-    var selectedIndex = -1;
-    if (tag === 'select' && typeof el.selectedIndex === 'number') {
-      selectedIndex = el.selectedIndex;
-      // Native selects often report value even when the placeholder option is
-      // chosen; treat a non-empty selected option as filled for progress.
-      if (!value && el.options && el.selectedIndex >= 0 && el.options[el.selectedIndex]) {
-        value = String(el.options[el.selectedIndex].text || '').trim();
+  function consentLabelOf(el) {
+    var parts = [
+      el.getAttribute && el.getAttribute('aria-label'),
+      el.id,
+      el.getAttribute && el.getAttribute('name'),
+      el.getAttribute && el.getAttribute('title'),
+      el.className && (el.className.baseVal != null ? el.className.baseVal : el.className),
+      el.textContent
+    ];
+    return normConsent(parts.filter(Boolean).join(' ').slice(0, 80));
+  }
+
+  function isAcceptControl(el) {
+    var label = consentLabelOf(el);
+    if (!label || label.length > 60) return false;
+    if (CONSENT_NEVER.test(label)) return false;
+    var id = normConsent(el.id || '');
+    if (id === 'btnall-on' || id.indexOf('btnall-on') !== -1) return true;
+    for (var i = 0; i < CONSENT_ACCEPT.length; i++) {
+      if (CONSENT_ACCEPT[i].test(label)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Scan light DOM + same-origin iframes for an Accept control (CMP often lives
+   * in an iframe and is never stamped as INTERACTIVE until dismissed).
+   * Returns the clicked label, or null.
+   */
+  function clickConsentInDocs() {
+    function scanDoc(doc) {
+      if (!doc || !doc.querySelectorAll) return null;
+      var nodes;
+      try {
+        nodes = doc.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]');
+      } catch (e) {
+        return null;
       }
+      var fallback = null;
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (!isVisible(el) || !isAcceptControl(el)) continue;
+        var hay = consentLabelOf(el);
+        var cookieish = /cookie|consent|rgpd|gdpr|tarteaucitron|didomi|axeptio|onetrust|privacy|btnall/.test(hay);
+        if (cookieish) {
+          realClick(el);
+          return (el.textContent || el.id || hay || 'accept').toString().trim().slice(0, 80);
+        }
+        if (!fallback) fallback = el;
+      }
+      if (fallback) {
+        realClick(fallback);
+        return (fallback.textContent || fallback.id || 'accept').toString().trim().slice(0, 80);
+      }
+      return null;
     }
 
-    return {
-      ref: entry.ref,
-      tag: tag,
-      type: type || null,
-      role: el.getAttribute('role') || null,
-      name: el.getAttribute('name') || null,
-      label: labelFor(el),
-      placeholder: ph ? String(ph).slice(0, 120) : null,
-      // The length, never the content. A planner needs to know whether a field
-      // still needs filling; it never needs to know what is in it.
-      filled: value.length > 0,
-      valueLength: value.length,
-      // Whether the form insists on this one. Used to work out which questions
-      // are worth asking the user BEFORE the agent starts clicking — a required
-      // field nobody supplied a value for is exactly a question worth asking.
-      // A boolean about the field, never anything about its contents.
-      required: !!(el.required || (el.getAttribute && el.getAttribute('aria-required') === 'true')),
-      // For <select> only: which option index is chosen. Used by the no-progress
-      // fingerprint so changing Spécialité counts as progress without sending
-      // the option text to the server.
-      selectedIndex: selectedIndex,
-      sensitive: sensitive,
-      disabled: !!el.disabled,
-      inViewport: inViewport(el),
-      href: tag === 'a' ? (el.getAttribute('href') || null) : null
-    };
+    var hit = scanDoc(document);
+    if (hit) return hit;
+    try {
+      var frames = document.querySelectorAll('iframe');
+      for (var f = 0; f < frames.length; f++) {
+        var fdoc = null;
+        try { fdoc = frames[f].contentDocument; } catch (e) { fdoc = null; }
+        if (!fdoc) continue;
+        hit = scanDoc(fdoc);
+        if (hit) return hit;
+      }
+    } catch (e) {}
+    return null;
   }
 
   window.__navi = {
+    _byRef: {},
     /**
      * mode 'elements' -> the addressable controls
      * mode 'analysis' -> the same walk, plus outerHTML for Agent 6
@@ -395,46 +781,50 @@ export const NAVI_AGENT_SCRIPT = `
     },
 
     snapshot: function (requestId, mode) {
-      try {
-        var entries = stamp();
-        var payload = {
-          requestId: requestId,
-          url: window.location.href,
-          title: document.title || '',
-          scrollY: window.scrollY || 0,
-          scrollHeight: (document.documentElement && document.documentElement.scrollHeight) || 0,
-          viewportHeight: window.innerHeight || 0,
-          // One short string or null. See detectChallenge().
-          challenge: detectChallenge(),
-          // When the snapshot was taken, so a stale reply arriving after a
-          // navigation is identifiable rather than merely confusing.
-          timestamp: Date.now(),
-          elements: entries.map(describe)
-        };
-
-        // Merged here rather than by the caller, so the semantic view and the
-        // element list are always from the SAME DOM walk. Two reads a moment
-        // apart would let the planner reason about one page and act on another —
-        // the reason 'analysis' and 'elements' already share a walk.
-        //
-        // Its own try/catch: enrichment is an improvement, and a site that
-        // breaks it must still get a working snapshot.
+      // Settle SPA mutations before stamping so the planner does not act on a
+      // half-loaded tree. Cap is inside waitForStable (never hangs forever).
+      waitForStable(function () {
         try {
-          payload.semantic = window.__navi.enrichSnapshot();
+          var entries = stamp();
+          var payload = {
+            requestId: requestId,
+            url: window.location.href,
+            title: document.title || '',
+            scrollY: window.scrollY || 0,
+            scrollHeight: (document.documentElement && document.documentElement.scrollHeight) || 0,
+            viewportHeight: window.innerHeight || 0,
+            // One short string or null. See detectChallenge().
+            challenge: detectChallenge(),
+            // When the snapshot was taken, so a stale reply arriving after a
+            // navigation is identifiable rather than merely confusing.
+            timestamp: Date.now(),
+            elements: entries.map(describe)
+          };
+
+          // Merged here rather than by the caller, so the semantic view and the
+          // element list are always from the SAME DOM walk. Two reads a moment
+          // apart would let the planner reason about one page and act on another —
+          // the reason 'analysis' and 'elements' already share a walk.
+          //
+          // Its own try/catch: enrichment is an improvement, and a site that
+          // breaks it must still get a working snapshot.
+          try {
+            payload.semantic = window.__navi.enrichSnapshot();
+          } catch (e) {
+            payload.semantic = null;
+          }
+          if (mode === 'analysis') {
+            // Stamped first, so the markup Agent 6 sees carries the same refs the
+            // planner will use. Redaction happens on the device, not here: doing it
+            // in this string would put the security-critical transform somewhere no
+            // test can reach.
+            payload.html = document.documentElement.outerHTML;
+          }
+          post('navi_snapshot', payload);
         } catch (e) {
-          payload.semantic = null;
+          post('navi_snapshot', { requestId: requestId, error: String(e && e.message || e) });
         }
-        if (mode === 'analysis') {
-          // Stamped first, so the markup Agent 6 sees carries the same refs the
-          // planner will use. Redaction happens on the device, not here: doing it
-          // in this string would put the security-critical transform somewhere no
-          // test can reach.
-          payload.html = document.documentElement.outerHTML;
-        }
-        post('navi_snapshot', payload);
-      } catch (e) {
-        post('navi_snapshot', { requestId: requestId, error: String(e && e.message || e) });
-      }
+      });
     },
 
     act: function (requestId, action) {
@@ -442,7 +832,7 @@ export const NAVI_AGENT_SCRIPT = `
       try {
         var el = null;
         if (action.ref) {
-          el = document.querySelector('[' + REF_ATTR + '="' + String(action.ref).replace(/"/g, '') + '"]');
+          el = resolveRef(action.ref);
           if (!el) {
             result.error = 'ref_not_found';
             post('navi_action_result', result);
@@ -482,6 +872,25 @@ export const NAVI_AGENT_SCRIPT = `
             if (onTop && onTop !== el && !el.contains(onTop) && !onTop.contains(el)) {
               result.error = 'covered';
               result.coveredBy = (onTop.tagName || '').toLowerCase();
+              try {
+                var coverRef = onTop.getAttribute && onTop.getAttribute(REF_ATTR);
+                if (coverRef) result.coveredByRef = String(coverRef);
+                var coverId = onTop.id ? String(onTop.id).slice(0, 40) : '';
+                var coverCls = '';
+                if (onTop.className && typeof onTop.className === 'string') {
+                  coverCls = onTop.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).join('.');
+                }
+                result.coveredBySelector = (
+                  result.coveredBy +
+                  (coverId ? '#' + coverId : '') +
+                  (coverCls ? '.' + coverCls : '')
+                ).slice(0, 80);
+                var coverText = (onTop.innerText || onTop.textContent || '')
+                  .replace(/\\s+/g, ' ')
+                  .trim()
+                  .slice(0, 60);
+                if (coverText) result.coveredByText = coverText;
+              } catch (coverErr) {}
               break;
             }
 
@@ -496,33 +905,53 @@ export const NAVI_AGENT_SCRIPT = `
 
           case 'type': {
             el.scrollIntoView({ block: 'center', behavior: 'instant' });
-            el.focus();
             var text = String(action.text == null ? '' : action.text);
+            var tagLow = (el.tagName || '').toLowerCase();
+            var isNativeField = tagLow === 'input' || tagLow === 'textarea'
+              || !!(el.isContentEditable);
+            var isCustomHost = !!(el.getAttribute && el.getAttribute('data-navi-custom-host'))
+              || looksLikeSearchHost(el);
+            // Closed-shadow search hosts (bl-search): click to open, settle, then
+            // type into a revealed input / activeElement — the host is not a field.
+            if (isCustomHost && !isNativeField) {
+              realClick(el);
+              setTimeout(function () {
+                try {
+                  var target = findTypeableNear(el) || document.activeElement;
+                  if (target && target !== document.body && target !== document.documentElement) {
+                    result.changed = writeInto(target, text);
+                    result.ok = true;
+                    result.typedLength = text.length;
+                    result.viaCustomHost = true;
+                  } else {
+                    result.error = 'custom_host_no_input';
+                  }
+                } catch (err) {
+                  result.error = String(err && err.message || err);
+                }
+                post('navi_action_result', result);
+              }, 280);
+              return;
+            }
             // React and Vue track the value through a property descriptor, so
             // assigning el.value directly is silently reverted on the next
             // render. Going through the native setter and then dispatching is
             // what makes the framework actually see the input.
-            var proto = el instanceof HTMLTextAreaElement
-              ? HTMLTextAreaElement.prototype
-              : HTMLInputElement.prototype;
-            var setter = Object.getOwnPropertyDescriptor(proto, 'value');
-            if (setter && setter.set) setter.set.call(el, text);
-            else el.value = text;
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
+            result.changed = writeInto(el, text);
             result.ok = true;
             result.typedLength = text.length;
+            break;
+          }
 
-            // DID THE TEXT ACTUALLY STICK?
-            //
-            // A controlled React input can revert the write on its next render,
-            // and the agent has no other way to know: the write "succeeded", the
-            // field is empty, and the planner types it again — which is exactly
-            // the fourteen-step loop this whole effort started with. Reported,
-            // not failed: plenty of fields legitimately normalise what you type
-            // (a date reformatted, whitespace trimmed), and calling that a
-            // failure would be its own bug.
-            result.changed = String(el.value == null ? '' : el.value).length > 0;
+          case 'acceptConsent': {
+            var clicked = clickConsentInDocs();
+            if (clicked) {
+              result.ok = true;
+              result.changed = true;
+              result.label = clicked;
+            } else {
+              result.error = 'consent_not_found';
+            }
             break;
           }
 
@@ -644,6 +1073,11 @@ export const NAVI_AGENT_SCRIPT = `
         }
       } catch (e) {
         result.error = String(e && e.message || e);
+        try {
+          if (el && el.ownerDocument && el.ownerDocument.defaultView !== window) {
+            result.errorKind = 'cross_frame_write';
+          }
+        } catch (ignore) {}
       }
       post('navi_action_result', result);
     },
@@ -653,13 +1087,20 @@ export const NAVI_AGENT_SCRIPT = `
       try {
         var previous = document.getElementById('navi-agent-outline');
         if (previous) previous.remove();
-        var el = document.querySelector('[' + REF_ATTR + '="' + String(ref).replace(/"/g, '') + '"]');
+        var badgePrev = document.getElementById('navi-agent-badge');
+        if (badgePrev) badgePrev.remove();
+        var el = resolveRef(ref);
         if (!el) return;
+        // Highlight only in the top document — iframe coords are not page-fixed.
+        if (el.ownerDocument && el.ownerDocument !== document) {
+          try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) {}
+          return;
+        }
         // Only ever a colour the app passed in. Sanitised rather than trusted:
         // this string is concatenated into a style attribute inside a page we do
         // not control, so anything outside hex/rgb/named-colour characters could
         // close the declaration and add its own.
-        var outline = /^[#a-zA-Z0-9(),.\s%]{1,32}$/.test(String(color || ''))
+        var outline = /^[#a-zA-Z0-9(),.\\s%]{1,32}$/.test(String(color || ''))
           ? String(color)
           : 'rebeccapurple';
         var r = el.getBoundingClientRect();
@@ -749,13 +1190,43 @@ export const NAVI_AGENT_SCRIPT = `
       } catch (e) {}
     }
   };
+`;
+
+/**
+ * Injected on every page load. Defines window.__navi and nothing else — the app
+ * calls into it explicitly, so a loaded page never triggers agent behaviour by
+ * itself.
+ */
+export const NAVI_AGENT_SCRIPT = `
+(function () {
+${NAVI_AGENT_BODY}
 })();
 true;
 `;
 
+/**
+ * Reinstall window.__navi when missing (full navigation = new window), then run
+ * the call. Avoids silent no-ops from `window.__navi && …` before reinjection.
+ */
+function ensureAgentAndRunJs(callExpression) {
+  return `
+(function() {
+  if (!window.__navi) {
+    (function () {
+${NAVI_AGENT_BODY}
+    })();
+  }
+  ${callExpression}
+})();
+true;
+`;
+}
+
 /** JS that asks the page for a snapshot. */
 export function requestSnapshotJs(requestId, mode = 'elements') {
-  return `window.__navi && window.__navi.snapshot(${JSON.stringify(String(requestId))}, ${JSON.stringify(mode)}); true;`;
+  return ensureAgentAndRunJs(
+    `window.__navi && window.__navi.snapshot(${JSON.stringify(String(requestId))}, ${JSON.stringify(mode)});`
+  );
 }
 
 /**
@@ -766,7 +1237,9 @@ export function requestSnapshotJs(requestId, mode = 'elements') {
  * and become code.
  */
 export function performActionJs(requestId, action) {
-  return `window.__navi && window.__navi.act(${JSON.stringify(String(requestId))}, ${JSON.stringify(action)}); true;`;
+  return ensureAgentAndRunJs(
+    `window.__navi && window.__navi.act(${JSON.stringify(String(requestId))}, ${JSON.stringify(action)});`
+  );
 }
 
 /**
@@ -779,13 +1252,13 @@ export function performActionJs(requestId, action) {
  * single colour in the app that ignored high contrast.
  */
 export function highlightJs(ref, color) {
-  return `window.__navi && window.__navi.highlight(${JSON.stringify(String(ref))}, ${JSON.stringify(
-    String(color || '')
-  )}); true;`;
+  return ensureAgentAndRunJs(
+    `window.__navi && window.__navi.highlight(${JSON.stringify(String(ref))}, ${JSON.stringify(String(color || ''))});`
+  );
 }
 
 export function clearHighlightJs() {
-  return 'window.__navi && window.__navi.clearHighlight(); true;';
+  return ensureAgentAndRunJs(`window.__navi && window.__navi.clearHighlight();`);
 }
 
 export const SNAPSHOT_CHANNEL = 'navi_snapshot';

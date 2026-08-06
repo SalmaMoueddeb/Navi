@@ -122,6 +122,78 @@ async def analyze_site(
     return _as_dict(result)
 
 
+class AdaptRequest(BaseModel):
+    """A page the user has asked to have adapted, plus its markup."""
+
+    url: str
+    html: Optional[str] = None
+    # Ranked blocks from CLUTTER_MAP_SCRIPT — selectors the model may choose.
+    clutter_map: Optional[list[dict[str, Any]]] = None
+
+
+@router.post("/web/adapt")
+async def adapt_site(
+    payload: AdaptRequest,
+    user: AuthenticatedUser = Depends(current_user),
+) -> dict[str, Any]:
+    """
+    Rewrite this page around the person reading it.
+
+    ALWAYS ASKED FOR, NEVER AUTOMATIC. The client calls this from a button. A
+    page that rearranges itself unbidden is disorienting for exactly the user
+    this feature is for, and there is no undo for surprise.
+
+    MARKUP ONLY — no URL fetching, unlike `/web/analyze`. The page the user is
+    looking at is the one to adapt, and it is already on their device: signed
+    in, with their content. A server-side fetch would adapt a logged-out copy
+    and would need the SSRF guard for nothing.
+    """
+    import database
+    import page_adapter
+
+    if payload.html is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Send the page markup — this route never fetches a URL itself.",
+        )
+    if len(payload.html) > MAX_HTML_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Page markup exceeds {MAX_HTML_CHARS} characters after redaction",
+        )
+
+    agent6 = _agent6()
+    try:
+        structure = agent6.parse_html(payload.html)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"Could not read the supplied page: {exc}")
+
+    # The whole point: the same profile that adapts the app's own interface.
+    profile = database.fetch_profile(user.user_id) or {}
+    caps = database.get_capabilities(user.user_id)
+    profile = {**profile, "capabilities": caps}
+
+    adaptation = page_adapter.adapt_page(
+        payload.url,
+        structure,
+        profile,
+        clutter_map=payload.clutter_map,
+    )
+
+    # Never the page's text back to the caller — they already have it. Only what
+    # to change about it.
+    print(
+        "[page_adapter] done",
+        {
+            "hides": len(adaptation["elementsToHideSelectors"]),
+            "css_chars": len(adaptation["cssOverrides"]),
+            "level": adaptation["readingLevel"],
+            "map_blocks": len(payload.clutter_map or []),
+        },
+    )
+    return adaptation
+
+
 def _as_dict(result: Any) -> dict[str, Any]:
     """`analyze_content` returns a Pydantic model; the route contract is a dict."""
     if hasattr(result, "model_dump"):

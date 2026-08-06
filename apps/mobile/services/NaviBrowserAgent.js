@@ -50,7 +50,10 @@ import { claimBusy } from '@/lib/naviBusy';
 import { analyzePage } from '@/services/NaviPageAnalysis';
 import { admitTask, admitUserValue, checkAction, isSameSite } from '@/services/calculations/agentGuards';
 import { detectChallenge } from '@/services/calculations/challengeDetection';
-import { findConsentButton } from '@/services/calculations/consentBanner';
+import {
+  findConsentButton,
+  isSparseForConsent,
+} from '@/services/calculations/consentBanner';
 import {
   evaluateActionQuality,
   evaluateActionResult,
@@ -61,19 +64,38 @@ import {
   estimateStepBudgetFromInstruction,
   goalShape,
 } from '@/services/calculations/estimateStepBudget';
-import { bindFields } from '@/services/calculations/fieldBinding';
+import {
+  canTakeAnotherStep,
+  charge,
+  chargeKind,
+  hitBudget,
+  RECOVERY_RESERVE,
+} from '@/services/calculations/stepAccounting';
+import { allComplete, updateSubGoals } from '@/services/calculations/subGoalProgress';
+import { rankResults, sampleLabels } from '@/services/calculations/resultSampling';
+import { shouldAnalyse } from '@/services/calculations/analysisPolicy';
+import { bindFields, boundRefForValue } from '@/services/calculations/fieldBinding';
 import {
   detectCheapestIntent,
   normalizeShoppingFollowUp,
   suggestShoppingAction,
+  marksSearchSubmitted,
 } from '@/services/calculations/shoppingHeuristics';
 import {
   actionKey,
   countsAsProgress,
   trackRepeat,
+  urlsMatch,
   REPEAT_ACTION_LIMIT,
 } from '@/services/calculations/repeatDetection';
 import { agentDebug } from '@/services/calculations/naviAgentDebug';
+import {
+  createSessionMetrics,
+  emitSessionMetrics,
+  noteFirstOk,
+  track as telemetryTrack,
+} from '@/services/calculations/agentTelemetry';
+import { recordFailure as learningRecordFailure } from '@/services/calculations/agentLearning';
 import {
   fingerprintShort,
   pageFingerprint,
@@ -81,6 +103,9 @@ import {
 import {
   actionStatusMessage,
   planFailureMessage,
+  progressAttemptMessage,
+  remainingStepsHint,
+  stallAskMessage,
   unreadPageMessage,
 } from '@/services/calculations/agentMessages';
 import { capElementsForPlan } from '@/services/calculations/snapshotCap';
@@ -98,7 +123,7 @@ import {
 /** Hard ceiling for a session — `estimateStepBudget` picks a lower value per task. */
 export const STEP_BUDGET = 16;
 export const NO_PROGRESS_LIMIT = 3;
-const SNAPSHOT_TIMEOUT_MS = 5000;
+const SNAPSHOT_TIMEOUT_MS = 6000;
 const ACTION_TIMEOUT_MS = 8000;
 
 // How often to check whether the page navigated out from under an in-flight
@@ -106,6 +131,8 @@ const ACTION_TIMEOUT_MS = 8000;
 // eight-second dead wait into a quarter of a second with a true reason.
 const ACTION_NAV_POLL_MS = 250;
 const SETTLE_MS = 700;
+/** Auto page-down when a ref is missing / not yet rendered (infinite scroll). */
+const MAX_SCROLL_RECOVERIES = 3;
 
 /**
  * How many questions one session may ask before it stops asking.
@@ -248,7 +275,23 @@ export class NaviBrowserAgent {
     this._agent5Output = null;
     this._status = 'idle';
     this._lastMessage = null;
-    this._steps = 0;
+
+    // TWO COUNTERS, ONE CEILING EACH — see `_chargeStep`.
+    //
+    // There used to be one `_steps`, incremented before the action was
+    // evaluated, and the loop gated on it. So a recovery decided on the last
+    // step (`use_vision`, `retry_with_wait`) set its flag, `continue`d, and the
+    // `while` condition immediately threw it away: the run ended on `budget`
+    // having decided how to fix itself and never doing it.
+    //
+    // `_goalSteps` is work in service of the user's goal and is what `stepBudget`
+    // bounds. `_recoverySteps` is re-planning caused by an action that achieved
+    // nothing, and has its own small reserve.
+    this._goalSteps = 0;
+    this._recoverySteps = 0;
+    // Set when a recovery strategy is chosen, cleared by the next action that
+    // genuinely moved the page. Only while it is true may the reserve be spent.
+    this._recoveryPending = false;
 
     // --- the conversational half ---
     // Set only while the loop is parked inside `_awaitUserInput`. Its presence
@@ -272,6 +315,15 @@ export class NaviBrowserAgent {
     this._planTransientRetried = false;
     this._shoppingQueryTyped = false;
     this._shoppingSearchSubmitted = false;
+    this._shoppingHeuristicDisabled = false;
+    this._wrongFieldRedirected = false;
+    this._metrics = createSessionMetrics();
+    this._metricsEmitted = false;
+    this._forceCrawlHints = false;
+    this._conversationTurns = [];
+    this._attempt = null;
+    this._attemptMax = null;
+    this._progressHint = null;
     // Asked at most once per session: a second round of "what goes in this box?"
     // means the first answer did not help, and repeating it will not either.
     this._askedForMissingFields = false;
@@ -283,6 +335,22 @@ export class NaviBrowserAgent {
     this._actionAttempts = new Map();
     // Set by a recovery; read once by the next plan's screenshot decision.
     this._forceVisionNextPlan = false;
+    // Last planner tier (gemini/groq/ollama/nvidia/mistral) — used to force a
+    // vision retry after a blind text-only plan fails to move the page.
+    this._lastPlanProvider = null;
+    this._forceScreenshotPlan = false;
+    this._forceVisionRetryCount = 0;
+    this._scrollRecoveryCount = 0;
+    // Empty stamp retries (CMP / SPA) — reset on URL change or non-empty snapshot.
+    this._emptyRetryUrl = null;
+    this._emptyRetries = 0;
+    this._emptyVisionPlanned = false;
+    this._emptyAskedUser = false;
+    // Refs that failed with `covered` this URL — never re-execute until navigate.
+    this._coveredRefs = new Set();
+    this._coveredRefsUrl = null;
+    this._coveredNavigateTried = false;
+    this._clutterOnlyTriedUrl = null;
     this._currentAction = null;
     this._currentActionType = null;
     // True while `_runLoop` is executing, whether or not it is parked on a
@@ -313,11 +381,139 @@ export class NaviBrowserAgent {
     return ['done', 'awaiting_user', 'stuck', 'budget', 'blocked'].includes(this._status);
   }
 
+  /**
+   * Every step taken, for telemetry and for anything the user reads.
+   *
+   * DERIVED, NEVER A GATE. Callers that decide whether to keep going must
+   * compare `_goalSteps` against `stepBudget` — mixing recovery into that
+   * comparison is the bug this split exists to remove. This getter is here so
+   * the dozen log lines and status strings that only want "how much has
+   * happened" keep reading one number.
+   */
+  get _steps() {
+    return this._goalSteps + this._recoverySteps;
+  }
+
+  /**
+   * Charge one step to exactly one counter.
+   *
+   * THE INVARIANT: called once per action, and only AFTER the action's result
+   * has been evaluated. Charging before evaluation is what made recovery
+   * unaffordable — an action cannot be classified as goal work or recovery work
+   * until we know whether it moved the page.
+   *
+   * @param {'goal'|'recovery'} kind
+   */
+  _chargeStep(kind) {
+    const next = charge(
+      {
+        goalSteps: this._goalSteps,
+        recoverySteps: this._recoverySteps,
+        recoveryPending: this._recoveryPending,
+      },
+      kind
+    );
+    this._goalSteps = next.goalSteps;
+    this._recoverySteps = next.recoverySteps;
+    this._recoveryPending = next.recoveryPending;
+  }
+
+  /**
+   * Re-read the step list from what the page just did.
+   *
+   * DECIDED HERE, NOT BY THE PLANNER. `action.sub_goal` is the planner saying
+   * which step it believes it is on, and "have I finished?" is the question a
+   * model that has lost the plot answers wrongly — self-reinforcingly, since a
+   * step wrongly marked done is skipped forever. `subGoalProgress` uses only
+   * things that can be observed: where the page went, what Agent 6 says it is,
+   * and what the history records.
+   *
+   * Never fatal: progress tracking is an enhancement over a run that already
+   * worked without it.
+   */
+  _updateGoalProgress(beforeSnapshot, afterSnapshot) {
+    const goals = this._task?.subGoals;
+    if (!Array.isArray(goals) || goals.length === 0) return;
+
+    try {
+      const { subGoals, changed, current } = updateSubGoals(goals, {
+        beforeUrl: beforeSnapshot?.url || '',
+        afterUrl: afterSnapshot?.url || this.getCurrentUrl?.() || '',
+        targetSite: this._task?.targetSite || '',
+        analysis: this._analysis,
+        history: this._history,
+        snapshot: afterSnapshot || beforeSnapshot,
+        beforeElementCount: (beforeSnapshot?.elements || []).length,
+        afterElementCount: (afterSnapshot?.elements || []).length,
+      });
+
+      this._task.subGoals = subGoals;
+
+      if (changed) {
+        this._debug('sub_goal', {
+          done: subGoals.filter((goal) => goal.done).length,
+          total: subGoals.length,
+          current: current ? `${current.order}:${current.action}` : null,
+        });
+      }
+    } catch (error) {
+      this._debug('sub_goal_failed', {
+        error: String(error?.message || error).slice(0, 120),
+      });
+    }
+  }
+
+  /** Counter state in the shape `stepAccounting` expects. */
+  get _accounting() {
+    return {
+      goalSteps: this._goalSteps,
+      recoverySteps: this._recoverySteps,
+      recoveryPending: this._recoveryPending,
+      stepBudget: this.stepBudget,
+    };
+  }
+
+  /** At least one recorded step succeeded — chat must not claim total failure. */
+  get hadProgress() {
+    return (this._history || []).some(
+      (h) => h && h.ok === true && h.type && h.type !== 'user_answer'
+    );
+  }
+
   get state() {
+    // Goal steps only: the hint answers "how much further", and recovery
+    // re-plans are not progress toward the goal.
+    const eta = remainingStepsHint(this._goalSteps, this.stepBudget);
     return {
       status: this._status,
       message: this._lastMessage,
       steps: this._steps,
+      hadProgress: this.hadProgress,
+      // WHAT THE RUN LEFT BEHIND, for the sentence the user actually reads.
+      // `reportAgentOutcome` turns these into « J'ai trouvé "History of Rome".
+      // Il restait à ouvrir le premier lien » instead of « Navi a fait le
+      // maximum d'étapes prévues », which describes a counter rather than the
+      // page in front of them.
+      subGoals: this._task?.subGoals || null,
+      // Agent 6's reading when there is one, otherwise the device's own ranked
+      // links. In the boulanger run `/web/analyze` 502'd and then timed out, so
+      // `goal_progress` was null for the whole session — reporting nothing
+      // found is a property of the analyser being down, not of the page.
+      goalProgress:
+        this._analysis?.goal_progress ||
+        (this._lastSnapshot
+          ? {
+              page_state: null,
+              result_items: rankResults(this._lastSnapshot.elements || [], {
+                query:
+                  this._task?.parameters?.query ||
+                  this._task?.parameters?.produit ||
+                  this._task?.userGoal ||
+                  '',
+                limit: 5,
+              }),
+            }
+          : null),
       stepBudget: this.stepBudget,
       task: this._task,
       paused: this._paused,
@@ -332,7 +528,63 @@ export class NaviBrowserAgent {
       currentActionType: this._currentActionType,
       question: this._pendingQuestion,
       canContinue: this.canContinue,
+      attempt: this._attempt,
+      attemptMax: this._attemptMax,
+      progressHint: this._progressHint || eta,
+      metrics: this._metrics
+        ? {
+            timeToFirstOkActionMs: this._metrics.timeToFirstOkActionMs,
+            heuristicAttempts: this._metrics.heuristicAttempts,
+            heuristicSuccesses: this._metrics.heuristicSuccesses,
+            heuristicWrongField: this._metrics.heuristicWrongField,
+            loopAutoResolved: this._metrics.loopAutoResolved,
+            loopManualResolved: this._metrics.loopManualResolved,
+            userRetries: this._metrics.userRetries,
+            userStops: this._metrics.userStops,
+            sessionSuccess: this._metrics.sessionSuccess,
+          }
+        : null,
     };
+  }
+
+  _setProgress(attempt, attemptMax, hint) {
+    this._attempt = attempt;
+    this._attemptMax = attemptMax;
+    this._progressHint = hint || null;
+  }
+
+  _clearProgress() {
+    this._attempt = null;
+    this._attemptMax = null;
+    this._progressHint = null;
+  }
+
+  _telemetry(event, fields = {}) {
+    telemetryTrack(event, {
+      sid: this._sessionId,
+      site: this._task?.targetSite || null,
+      task_type: this._task?.taskDescription || null,
+      at_step: this._steps,
+      ...fields,
+    });
+  }
+
+  _disableShoppingHeuristic(reason) {
+    if (this._shoppingHeuristicDisabled) return;
+    this._shoppingHeuristicDisabled = true;
+    this._telemetry('heuristic_disabled', { reason: String(reason || 'unknown') });
+  }
+
+  _finishSessionMetrics(sessionSuccess) {
+    if (!this._metrics || this._metricsEmitted) return;
+    // Only terminal outcomes — not mid-loop awaiting_user questions.
+    this._metricsEmitted = true;
+    this._metrics.sessionSuccess = !!sessionSuccess;
+    emitSessionMetrics(this._metrics, {
+      sid: this._sessionId,
+      site: this._task?.targetSite || null,
+      task_type: this._task?.taskDescription || null,
+    });
   }
 
   /**
@@ -386,16 +638,22 @@ export class NaviBrowserAgent {
     // been sent: short labels a person can read on screen. Still no
     // `main_content_text`, which is page prose and the field most likely to
     // carry something personal.
-    const resultSample = (live?.elements || [])
-      .filter(
-        (element) =>
-          element.tag === 'a' &&
-          element.label &&
-          element.label.trim().length >= 12 &&
-          element.inViewport !== false
-      )
-      .map((element) => element.label.trim().slice(0, 120))
-      .slice(0, 8);
+    // RANKED AGAINST THE QUERY, not taken in page order.
+    //
+    // The old rule was "the first 8 links of 12+ characters that are in the
+    // viewport", and on a Wikipedia search page that is the notice banner:
+    // the chat reported « J'ai trouvé "Wikipedia:Verifiability" et
+    // "Wikipedia:No original research" » while Ancient Rome, Roman Kingdom and
+    // Roman Republic sat below, unmentioned. Every part of the old rule was a
+    // proxy for "interesting" and none of it was about what the user asked.
+    const resultSample = sampleLabels(live?.elements || [], {
+      query:
+        this._task?.parameters?.query ||
+        this._task?.parameters?.produit ||
+        this._task?.userGoal ||
+        '',
+      limit: 8,
+    });
 
     return {
       // Live URL and title first: they are cheap, exact, and the two fields most
@@ -426,8 +684,8 @@ export class NaviBrowserAgent {
    *
    * `sessionId` separates instances. `seq` is monotonic per instance and never
    * resets, so it stays truthful when `_steps` legitimately goes backwards —
-   * `_resume` sets `_steps = 0` on every follow-up instruction, which is exactly
-   * the thing that made the original trace ambiguous.
+   * `_resume` zeroes both step counters on every follow-up instruction, which is
+   * exactly the thing that made the original trace ambiguous.
    */
   _debug(event, fields = {}) {
     this._seq += 1;
@@ -445,6 +703,17 @@ export class NaviBrowserAgent {
         site: this._task?.targetSite || null,
         task: this._task?.taskDescription || null,
       });
+      // Terminal statuses only (awaiting_user with a resolver is a mid-loop ask).
+      if (
+        ['done', 'stuck', 'error', 'blocked', 'budget', 'refused', 'stopped'].includes(
+          status
+        )
+      ) {
+        this._finishSessionMetrics(status === 'done');
+      } else if (status === 'awaiting_user' && !this._userInputResolver) {
+        // Pre-payment handoff — success, no question pending.
+        this._finishSessionMetrics(true);
+      }
     }
     this.onStateChange?.(this.state);
   }
@@ -610,16 +879,29 @@ export class NaviBrowserAgent {
       const snapshot = await this._snapshotWhenReady('analysis', { quiet: true });
       if (!snapshot || snapshot.error || !snapshot.html) return null;
 
+      // WHAT AGENT 6 IS ASKED ABOUT. This used to be `taskDescription` — the
+      // enum, so Agent 6's prompt read "User context: search_general", which
+      // tells it nothing a URL would not. The user's own sentence is what makes
+      // "does this page answer the goal?" a question with an answer.
       const result = await analyzePage(snapshot, {
-        userIntent: this._task?.taskDescription || null,
+        userIntent: this._task?.userGoal || this._task?.taskDescription || null,
+        subGoals: this._task?.subGoals || [],
       });
       if (result?.ok && result.analysis) {
         this._analysisUrl = snapshot.url || this.getCurrentUrl?.() || null;
         return result.analysis;
       }
+      this._debug('analysis_empty', {
+        ok: !!result?.ok,
+        reason: result?.reason || null,
+        status: result?.status ?? null,
+      });
       return null;
-    } catch {
+    } catch (error) {
       // Analysis is an enhancement. Losing it must never end the session.
+      this._debug('analysis_fetch_failed', {
+        error: String(error?.message || error).slice(0, 120),
+      });
       return null;
     }
   }
@@ -633,17 +915,45 @@ export class NaviBrowserAgent {
     if (!url) return;
     const prev = String(this._analysisUrl || '').trim();
     if (prev === url) return;
+
     if (!prev) {
       // First URL sighting — do not cancel the landing analysis already in flight.
       this._analysisUrl = url;
       if (!this._analysisPromise && this._analysis == null) {
+        this._analysisCount = (this._analysisCount || 0) + 1;
+        this._analysisAt = Date.now();
         this._analysisPromise = this._fetchAnalysis();
       }
       return;
     }
-    // Real navigation / in-site URL change.
-    this._analysis = null;
+
+    // NOT EVERY URL CHANGE IS A NEW PAGE. This used to re-analyse on any
+    // difference, and on a shop the URL changes when you sort or paginate — so
+    // Agent 6 burned the fast model tiers on pages it had already described,
+    // and every other agent, including the once-per-step planner, dropped to
+    // the slowest provider. See `analysisPolicy`.
+    const verdict = shouldAnalyse({
+      previousUrl: prev,
+      nextUrl: url,
+      lastAt: this._analysisAt || 0,
+      count: this._analysisCount || 0,
+    });
+
+    // The URL is recorded either way: not analysing it is a decision about this
+    // page, not a reason to keep asking about it.
     this._analysisUrl = url;
+
+    if (!verdict.analyse) {
+      this._debug('analysis_skipped', { reason: verdict.reason });
+      // The previous reading is kept rather than cleared. It describes the same
+      // kind of page, and a stale orientation beats none — `goal_progress` is
+      // recomputed on the device from the live snapshot regardless.
+      return;
+    }
+
+    this._analysis = null;
+    this._analysisCount = (this._analysisCount || 0) + 1;
+    this._analysisAt = Date.now();
     this._analysisPromise = this._fetchAnalysis();
   }
 
@@ -675,6 +985,32 @@ export class NaviBrowserAgent {
     if (raced?.value != null && this._analysis == null) {
       this._analysis = raced.value;
     }
+    if (this._analysis == null) {
+      this._debug('analysis_settle_miss', {
+        waitedMs: ANALYSIS_WAIT_MS,
+        hadPromise: true,
+      });
+    }
+  }
+
+  /**
+   * Page-down when a target is not in the DOM yet (infinite scroll / long lists).
+   * Returns true if a scroll was performed (caller should re-loop).
+   */
+  async _tryScrollRecovery(reason) {
+    if ((this._scrollRecoveryCount || 0) >= MAX_SCROLL_RECOVERIES) return false;
+    this._scrollRecoveryCount = (this._scrollRecoveryCount || 0) + 1;
+    this._debug('scroll_recovery', {
+      reason: String(reason || '').slice(0, 80),
+      count: this._scrollRecoveryCount,
+    });
+    this._setStatus('running', 'Navi fait défiler la page pour trouver l’élément…');
+    await this._performAction({
+      type: 'scroll',
+      why: 'Contenu pas encore rendu — défilement',
+    });
+    await sleep(SETTLE_MS);
+    return true;
   }
 
   /**
@@ -760,6 +1096,8 @@ export class NaviBrowserAgent {
     // from a user who has just pressed "reprendre la main".
     this._resolveUserInput(null);
     this.inject?.(clearHighlightJs());
+    if (this._metrics) this._metrics.userStops += 1;
+    this._telemetry('user_manual_intervention', { reason: 'stop' });
     this._setStatus('stopped', message);
     this._releaseBusy?.();
     this._releaseBusy = null;
@@ -854,15 +1192,23 @@ export class NaviBrowserAgent {
       // the loop the planner could not see itself in. `false` and `undefined`
       // are different: undefined means the action does not report it.
       changed: typeof result?.changed === 'boolean' ? result.changed : null,
+      // Covered clicks: tell the planner WHAT is on top so it does not re-pick
+      // the same ref (history used to say only `covered`).
+      coveredBy: result?.coveredBy || null,
+      coveredBySelector: result?.coveredBySelector || null,
+      coveredByText: result?.coveredByText
+        ? String(result.coveredByText).slice(0, 60)
+        : null,
     });
 
-    // Shopping heuristic progress flags (history never stores typed characters).
-    if (result?.ok && action?.source === 'shopping_heuristic') {
-      if (action.type === 'type') this._shoppingQueryTyped = true;
-      if (
-        action.type === 'submit' ||
-        (action.type === 'click' && /lancer la recherche/i.test(String(action.why || '')))
-      ) {
+    // Search / shopping progress flags (history never stores typed characters).
+    // Planner-driven submit must count too — otherwise Wikipedia search_general
+    // keeps re-bootstraping after a successful result open.
+    if (result?.ok) {
+      if (action?.source === 'shopping_heuristic' && action.type === 'type') {
+        this._shoppingQueryTyped = true;
+      }
+      if (marksSearchSubmitted(action, result)) {
         this._shoppingSearchSubmitted = true;
       }
     }
@@ -984,11 +1330,31 @@ export class NaviBrowserAgent {
   async _resume(instruction) {
     this._paused = false;
     this._pendingQuestion = null;
+    try {
+      const { getRecentTurns } = require('@/services/naviChatSession');
+      this._conversationTurns = getRecentTurns(6);
+    } catch {
+      /* keep previous */
+    }
     // A fresh allowance per user turn. Carrying the old count over would mean
     // the second instruction in a conversation gets whatever the first left,
     // and the fifth gets none — the budget exists to bound one goal, not a
     // whole session.
-    this._steps = 0;
+    this._goalSteps = 0;
+    this._recoverySteps = 0;
+    this._recoveryPending = false;
+    // THE STEP LIST BELONGED TO THE PREVIOUS INSTRUCTION, and must not survive
+    // into this one. It is not merely stale — by the time a follow-up arrives
+    // its steps are usually all `done`, and the loop stops as soon as
+    // `allComplete` is true. Keeping it would make « et filtre par prix » end
+    // instantly with "Navi a terminé", having done nothing.
+    //
+    // Cleared rather than recomputed because Agent 5 does not run again here:
+    // `_resume` re-enters on the page as it is, with only the raw instruction.
+    // No list is the honest state, and the loop falls back to the planner's own
+    // judgement of when it is finished — which is how it behaved before
+    // sub-goals existed.
+    if (this._task) this._task.subGoals = [];
     // Recompute the ceiling from THIS instruction. A session that opened as
     // « va sur X » (navigate → 3) must not keep that ceiling when the user then
     // asks to search for a hotel.
@@ -1027,6 +1393,15 @@ export class NaviBrowserAgent {
       typeableCount: Object.values(agent5Output?.parameters || {}).filter(
         (v) => typeof v === 'string' && v.trim()
       ).length,
+      // HOP 5 OF THE GOAL PLUMBING. `admitTask` rebuilds the task key by key,
+      // so a goal that arrived from Agent 5 and is absent here died on that
+      // boundary — which is silent, and looks exactly like a planner that did
+      // not understand. `sentSubGoals` vs `admittedSubGoals` says which side.
+      sentSubGoals: Array.isArray(agent5Output?.sub_goals)
+        ? agent5Output.sub_goals.length
+        : 0,
+      admittedSubGoals: admission.task?.subGoals?.length || 0,
+      hasUserGoal: !!admission.task?.userGoal,
     });
     if (!admission.admitted) {
       this._setStatus('refused', admission.message);
@@ -1037,7 +1412,9 @@ export class NaviBrowserAgent {
     this._agent5Output = agent5Output;
     this._analysis = analysis;
     this._history = [];
-    this._steps = 0;
+    this._goalSteps = 0;
+    this._recoverySteps = 0;
+    this._recoveryPending = false;
     this._stopped = false;
     this._paused = false;
     // A reused instance must not inherit the previous task's conversation: its
@@ -1048,9 +1425,26 @@ export class NaviBrowserAgent {
     this._userValueCount = 0;
     this._consecutiveWaits = 0;
     this._analysisUrl = analysis?.url || null;
+    // Per-session, like the step counters: a new task on a new site
+    // deserves a fresh look, whatever the last one spent.
+    this._analysisCount = analysis ? 1 : 0;
+    this._analysisAt = analysis ? Date.now() : 0;
     this._pendingUserInput = null;
     this._shoppingQueryTyped = false;
     this._shoppingSearchSubmitted = false;
+    this._shoppingHeuristicDisabled = false;
+    this._wrongFieldRedirected = false;
+    this._metrics = createSessionMetrics();
+    this._metricsEmitted = false;
+    this._forceCrawlHints = true;
+    this._conversationTurns = [];
+    try {
+      const { getRecentTurns } = require('@/services/naviChatSession');
+      this._conversationTurns = getRecentTurns(6);
+    } catch {
+      this._conversationTurns = [];
+    }
+    this._clearProgress();
     this._pendingQuestion = null;
     this._stuckOfferedRetry = false;
     this._planTransientRetried = false;
@@ -1058,6 +1452,7 @@ export class NaviBrowserAgent {
     // Asked at most once per session: a second round of "what goes in this box?"
     // means the first answer did not help, and repeating it will not either.
     this._askedForMissingFields = false;
+    this._scrollRecoveryCount = 0;
     // Which page's consent banner has already been dealt with. Per URL, so a
     // second site in the same session gets its own single attempt.
     this._consentTriedFor = null;
@@ -1066,6 +1461,18 @@ export class NaviBrowserAgent {
     this._actionAttempts = new Map();
     // Set by a recovery; read once by the next plan's screenshot decision.
     this._forceVisionNextPlan = false;
+    this._lastPlanProvider = null;
+    this._forceScreenshotPlan = false;
+    this._forceVisionRetryCount = 0;
+    this._emptyRetryUrl = null;
+    this._emptyRetries = 0;
+    this._emptyVisionPlanned = false;
+    this._emptyAskedUser = false;
+    // Refs that failed with `covered` this URL — never re-execute until navigate.
+    this._coveredRefs = new Set();
+    this._coveredRefsUrl = null;
+    this._coveredNavigateTried = false;
+    this._clutterOnlyTriedUrl = null;
     this._releaseBusy = claimBusy('browser-agent');
 
     // « va sur X » with no parameters: open the site and stop. Continuing into
@@ -1150,7 +1557,18 @@ export class NaviBrowserAgent {
     this._looping = true;
 
     try {
-      while (!this._stopped && this._steps < this.stepBudget) {
+      // THE CONDITION THAT USED TO DISCARD RECOVERIES.
+      //
+      // `this._steps < this.stepBudget` charged a no-op action to the goal
+      // budget and then refused to re-plan, so `use_vision` / `retry_with_wait`
+      // chosen on the final step never ran. A run could decide exactly how to
+      // fix itself and end anyway.
+      //
+      // The second clause is the reserve: while a recovery is outstanding, the
+      // loop may go round up to RECOVERY_RESERVE more times. `_chargeStep`
+      // clears `_recoveryPending` on the next action that actually moved the
+      // page, so this cannot become a standing extension of the budget.
+      while (!this._stopped && canTakeAnotherStep(this._accounting)) {
         await this._waitIfPaused();
         if (this._stopped) break;
 
@@ -1198,6 +1616,38 @@ export class NaviBrowserAgent {
           break;
         }
 
+        // Wait for a real document — about:blank burns consent/empty retries.
+        const pageUrl = String(snapshot.url || '').trim();
+        if (!pageUrl || /^about:blank$/i.test(pageUrl)) {
+          this._setStatus('running', 'Navi attend que la page s’ouvre…');
+          await sleep(SETTLE_MS);
+          continue;
+        }
+
+        // Covered-ref blacklist is per URL: a new page gets a clean slate.
+        if (pageUrl !== this._coveredRefsUrl) {
+          this._coveredRefs = new Set();
+          this._coveredRefsUrl = pageUrl;
+          this._coveredNavigateTried = false;
+        }
+
+        // Groupe 4: hide known CMP chrome once per URL without full Adapter
+        // (reading floor). Full Adapter stays disabled while agentBusy.
+        if (pageUrl !== this._clutterOnlyTriedUrl) {
+          this._clutterOnlyTriedUrl = pageUrl;
+          try {
+            const {
+              buildClutterOnlyScript,
+            } = require('@/components/webview/naviAdaptationScripts');
+            this.inject?.(buildClutterOnlyScript());
+            this._debug('clutter_only_inject', { url: pageUrl.slice(0, 120) });
+          } catch (err) {
+            this._debug('clutter_only_skip', {
+              error: String(err?.message || err).slice(0, 80),
+            });
+          }
+        }
+
         // A WALL, BEFORE ANY PLANNING. Checked here rather than after a plan
         // because there is nothing to plan: the agent cannot pass a captcha, and
         // asking the server for an action first would spend a round trip to be
@@ -1217,7 +1667,15 @@ export class NaviBrowserAgent {
         //
         // Once per page. If the banner is still there after a click it is not
         // one this rule understands, and the planner gets its turn.
-        const consentKey = `${snapshot.url || ''}`;
+        const consentKey = pageUrl;
+        const elementCount = (snapshot.elements || []).length;
+        if (elementCount > 0 && consentKey !== this._emptyRetryUrl) {
+          // Non-empty on a new URL — clear empty-page retry state.
+          this._emptyRetryUrl = consentKey;
+          this._emptyRetries = 0;
+          this._emptyVisionPlanned = false;
+          this._emptyAskedUser = false;
+        }
         if (this._consentTriedFor !== consentKey) {
           const consent = findConsentButton(snapshot.elements || []);
           if (consent) {
@@ -1233,7 +1691,58 @@ export class NaviBrowserAgent {
             // Re-snapshot: the page underneath is a different page now.
             continue;
           }
-          this._consentTriedFor = consentKey;
+          // Empty/sparse: CMP often lives in an iframe never stamped as INTERACTIVE.
+          if (isSparseForConsent(snapshot.elements || [])) {
+            this._consentTriedFor = consentKey;
+            this._debug('consent_phrase_scan', { elements: elementCount });
+            this._setStatus('running', 'Navi accepte les cookies pour vous…');
+            const consentResult = await this._performAction({ type: 'acceptConsent' });
+            this._recordStep({ type: 'acceptConsent' }, consentResult);
+            await sleep(SETTLE_MS * 2);
+            if (consentResult?.ok) continue;
+          } else {
+            this._consentTriedFor = consentKey;
+          }
+        }
+
+        // Empty stamp is NOT "script silence" — do not plan blind. Retries give
+        // SPA/CMP time; then force vision once before /browser/plan.
+        if (elementCount === 0 && !snapshot.challenge) {
+          if (consentKey !== this._emptyRetryUrl) {
+            this._emptyRetryUrl = consentKey;
+            this._emptyRetries = 0;
+            this._emptyVisionPlanned = false;
+            this._emptyAskedUser = false;
+          }
+          if (this._emptyRetries < 4) {
+            this._emptyRetries += 1;
+            this._debug('empty_snapshot_retry', {
+              attempt: this._emptyRetries,
+              url: String(consentKey).slice(0, 120),
+            });
+            this._setProgress(
+              this._emptyRetries,
+              4,
+              'Navi attend que la page affiche ses boutons…'
+            );
+            this._setStatus(
+              'running',
+              progressAttemptMessage(
+                this._emptyRetries,
+                4,
+                'Navi attend que la page affiche ses boutons…'
+              )
+            );
+            await sleep(SETTLE_MS * 2);
+            continue;
+          }
+          if (!this._emptyVisionPlanned) {
+            this._emptyVisionPlanned = true;
+            this._forceVisionNextPlan = true;
+            this._debug('empty_snapshot_force_vision', {
+              retries: this._emptyRetries,
+            });
+          }
         }
 
         const wall = detectChallenge(snapshot);
@@ -1270,7 +1779,9 @@ export class NaviBrowserAgent {
         // because the user cannot tell it is spurious.
         if (
           !this._askedForMissingFields &&
-          this._steps === 0 &&
+          // "Before anything has been done to the page" — a recovery re-plan
+          // has not touched the form, so it must not close this window.
+          this._goalSteps === 0 &&
           binding.missing.length > 0 &&
           binding.bound.length > 0
         ) {
@@ -1305,10 +1816,11 @@ export class NaviBrowserAgent {
               offeredRetry: this._stuckOfferedRetry,
             });
             // Offer one retry instead of a dead-end handoff when budget remains.
-            if (!this._stuckOfferedRetry && this._steps < this.stepBudget - 1) {
+            if (!this._stuckOfferedRetry && this._goalSteps < this.stepBudget - 1) {
               this._stuckOfferedRetry = true;
+              this._telemetry('user_manual_intervention', { reason: 'stuck' });
               const answer = await this._askUser(
-                'La recherche ne progresse pas. Voulez-vous que je réessaie, ou préférez-vous continuer à la main ?'
+                stallAskMessage({ reason: 'stuck' })
               );
               if (answer == null) break;
               const low = String(answer).toLowerCase();
@@ -1318,9 +1830,13 @@ export class NaviBrowserAgent {
               if (!wantsRetry) {
                 this._setStatus(
                   'stuck',
-                  'Navi n’avance plus. La page est à vous — vous pouvez continuer à la main.'
+                  'Navi n’avance plus. La page est à vous — Continuer moi-même ou dites réessayer.'
                 );
                 break;
+              }
+              if (this._metrics) {
+                this._metrics.loopManualResolved += 1;
+                this._metrics.userRetries += 1;
               }
               unchangedStreak = 0;
               lastFingerprint = '';
@@ -1355,9 +1871,13 @@ export class NaviBrowserAgent {
           steps: this._steps,
           queryTyped: !!this._shoppingQueryTyped,
           searchSubmitted: !!this._shoppingSearchSubmitted,
+          bindings: binding.bound || [],
+          taskDescription: this._task?.taskDescription || null,
+          disabled: !!this._shoppingHeuristicDisabled,
         });
         let plan;
         if (heuristic) {
+          if (this._metrics) this._metrics.heuristicAttempts += 1;
           this._debug('shopping_heuristic', {
             type: heuristic.type,
             ref: heuristic.ref || null,
@@ -1371,11 +1891,41 @@ export class NaviBrowserAgent {
           await this._settleAnalysis();
           if (this._stopped) break;
 
+          // Blind text-only plan failed to progress: one vision retry.
+          const textOnlyProviders = new Set(['groq', 'ollama', 'nvidia']);
+          if (
+            repeatStreak > 0 &&
+            textOnlyProviders.has(this._lastPlanProvider) &&
+            this._forceVisionRetryCount < 1
+          ) {
+            this._forceVisionNextPlan = true;
+            this._forceScreenshotPlan = true;
+            this._forceVisionRetryCount += 1;
+            telemetryTrack('force_vision_retry', {
+              previousProvider: this._lastPlanProvider,
+              reason: 'repeat_after_text_plan',
+            });
+          }
+
           try {
             plan = await naviRequest('/api/v1/browser/plan', {
               method: 'POST',
               body: {
-                task: this._agent5Output,
+                // `_agent5Output` is the classification as it arrived and never
+                // changes. `subGoals` DOES — the device marks steps done from
+                // what actually happened on the page — so the live list is
+                // spread over the top. Sending the raw object alone would tell
+                // the planner, on every call, that nothing had been achieved
+                // yet, and it would re-plan step 1 forever. That is the same
+                // class of bug as the history shape that caused the fourteen
+                // -step mytek run.
+                //
+                // ALWAYS the device's list, including when it is EMPTY. A
+                // follow-up instruction clears it (`_resume`), and falling back
+                // to `_agent5Output.sub_goals` there would hand the planner the
+                // previous instruction's steps with every `done` flag reset —
+                // telling it to redo work the user already watched happen.
+                task: { ...this._agent5Output, sub_goals: this._task?.subGoals || [] },
                 page: {
                   url: snapshot.url || '',
                   title: snapshot.title || '',
@@ -1393,11 +1943,32 @@ export class NaviBrowserAgent {
                 })),
                 user_input: this._pendingUserInput,
                 screenshot: await this._screenshotIfAmbiguous(snapshot, repeatStreak),
+                conversation: this._conversationTurns || [],
+                force_crawl_hints: !!this._forceCrawlHints,
+                force_screenshot: !!this._forceScreenshotPlan,
+                avoid_refs: [...(this._coveredRefs || [])].slice(0, 40),
               },
               maxRetries: 1,
               timeoutMs: naviConfig.planTimeoutMs || 45000,
             });
+            const forceShot = this._forceScreenshotPlan;
+            this._forceScreenshotPlan = false;
             this._pendingUserInput = null;
+            this._forceCrawlHints = false;
+            const actionProvider = plan?.action?.provider || null;
+            if (actionProvider) this._lastPlanProvider = actionProvider;
+            if (this._metrics && actionProvider) {
+              this._metrics.lastPlanProvider = actionProvider;
+              if (forceShot) {
+                this._metrics.forceVisionRetries =
+                  (this._metrics.forceVisionRetries || 0) + 1;
+              }
+            }
+            telemetryTrack('plan_provider', {
+              provider: actionProvider,
+              force_screenshot: !!forceShot,
+              force_vision_retry: !!forceShot,
+            });
           } catch (error) {
             const isTimeout =
               error?.message?.includes('Timeout') || error?.message === 'Timeout';
@@ -1438,7 +2009,7 @@ export class NaviBrowserAgent {
           break;
         }
 
-        const action = plan?.action;
+        let action = plan?.action;
         if (!action) {
           this._setStatus('error', 'Navi n’a reçu aucune action à faire.');
           break;
@@ -1550,10 +2121,31 @@ export class NaviBrowserAgent {
           // Recorded so the planner is TOLD it is repeating. Without this a
           // resumed run reads a history of successes and proposes it again.
           this._recordStep(action, { ok: false }, { blocked: 'repeated_action' });
+          this._telemetry('loop_detected', {
+            action: actionKey(action),
+            repeat_count: repeatStreak,
+          });
+          this._telemetry('user_manual_intervention', { reason: 'repeat_stall' });
+          const fieldLabel =
+            (binding.bound || []).find((b) => b.key === 'query' || b.key === 'produit')
+              ?.label || null;
+          const lastHist = this._history[this._history.length - 1];
+          const stallReason =
+            lastHist?.error === 'covered' || lastHist?.blocked === 'covered_ref'
+              ? 'covered'
+              : 'repeat';
           const answer = await this._askUser(
-            'Je répète la même action sans que la page avance. Voulez-vous que j’essaie autrement, ou préférez-vous continuer à la main ?'
+            stallAskMessage({
+              reason: stallReason,
+              fieldLabel,
+              lastActionType: lastHist?.type || action?.type || null,
+            })
           );
           if (answer == null) break;
+          if (this._metrics) {
+            this._metrics.loopManualResolved += 1;
+            this._metrics.userRetries += 1;
+          }
           repeatStreak = 0;
           lastActionKey = '';
           unchangedStreak = 0;
@@ -1587,6 +2179,86 @@ export class NaviBrowserAgent {
           // the repeat detector escalate.
           if (guard.reason === 'wrong_field' || guard.reason === 'empty_value') {
             this._recordStep(action, { ok: false }, { blocked: guard.reason });
+
+            if (guard.reason === 'wrong_field') {
+              const text =
+                action.type === 'type'
+                  ? action.text
+                  : action.type === 'select' || action.type === 'openAndPick'
+                    ? action.value
+                    : null;
+              const boundRef = boundRefForValue(binding.bound || [], text);
+              const fromHeuristic = action.source === 'shopping_heuristic';
+
+              if (fromHeuristic) {
+                this._telemetry('heuristic_wrong_field', {
+                  field_ref: action.ref || null,
+                  bound_ref: boundRef,
+                });
+                if (this._metrics) this._metrics.heuristicWrongField += 1;
+                learningRecordFailure(this._task?.targetSite, this._task?.taskDescription, {
+                  field_ref: action.ref,
+                  bound_ref: boundRef,
+                });
+              }
+
+              // One redirect to the bound field — then disable heuristic.
+              if (
+                fromHeuristic &&
+                boundRef &&
+                String(boundRef) !== String(action.ref) &&
+                !this._wrongFieldRedirected
+              ) {
+                this._wrongFieldRedirected = true;
+                this._disableShoppingHeuristic('wrong_field');
+                action = { ...action, ref: String(boundRef) };
+                this._setProgress(1, 2, 'Navi corrige le champ…');
+                this._setStatus(
+                  'running',
+                  progressAttemptMessage(1, 2, 'Navi corrige le champ…')
+                );
+                if (action.ref) this.inject?.(highlightJs(action.ref, this.highlightColor));
+                // Re-check guard with the corrected ref.
+                const again = checkAction(action, {
+                  elements: snapshot.elements || [],
+                  task: this._task,
+                  bindings: binding.bound,
+                });
+                if (again.verdict === 'allow') {
+                  if (this._metrics) this._metrics.loopAutoResolved += 1;
+                  // Fall through: skip the block continue by jumping to perform.
+                  // Re-assign guard path — use a labeled continue pattern via
+                  // performing inline then continue loop.
+                  this._currentActionType = action.type || null;
+                  this._currentAction = narrateAction(action, snapshot.elements || []);
+                  const result = await this._performAction(action);
+                  this._recordStep(action, result);
+                  // The corrected field is the action the user asked for, on the
+                  // ref the bindings say is right — goal work either way.
+                  this._chargeStep('goal');
+                  if (result?.ok) {
+                    noteFirstOk(this._metrics);
+                    if (action.source === 'shopping_heuristic' && this._metrics) {
+                      this._metrics.heuristicSuccesses += 1;
+                    }
+                  }
+                  unchangedStreak = 0;
+                  this._clearProgress();
+                  continue;
+                }
+                this._telemetry('heuristic_disabled', { reason: 'redirect_failed' });
+              } else if (fromHeuristic) {
+                this._disableShoppingHeuristic('wrong_field');
+                if (this._metrics) this._metrics.loopAutoResolved += 1;
+              }
+
+              this._setStatus(
+                'running',
+                'Navi choisit le bon champ…'
+              );
+              continue;
+            }
+
             this._setStatus('running', guard.message);
             continue;
           }
@@ -1645,10 +2317,37 @@ export class NaviBrowserAgent {
         }
 
         if (action.type === 'navigate') {
+          const current = this.getCurrentUrl?.() || '';
+          // Already on this host+path: reloading loops Wikipedia / search
+          // result pages forever and always looked like "progress".
+          if (urlsMatch(current, action.url)) {
+            this._debug('navigate_same_url', {
+              url: String(action.url || '').slice(0, 120),
+            });
+            this._recordStep(action, {
+              ok: true,
+              changed: false,
+              detail: 'same_url',
+            });
+            // `changed: false` — the planner asked to navigate somewhere we
+            // already are. Nothing moved, so this is recovery, not goal work;
+            // charging it to the goal budget spent the user's allowance on a
+            // no-op. Same reasoning as `silent_action` below.
+            this._chargeStep('recovery');
+            this._consecutiveWaits = 0;
+            // Not progress — leave unchangedStreak so fingerprint stall can fire.
+            this._setStatus(
+              'running',
+              action.why || 'Déjà sur cette page — Navi continue autrement…'
+            );
+            continue;
+          }
+
           this.navigate?.(action.url);
-          this._recordStep(action, { ok: true });
-          this._steps += 1;
+          this._recordStep(action, { ok: true, changed: true });
+          this._chargeStep('goal');
           this._consecutiveWaits = 0;
+          this._scrollRecoveryCount = 0;
           // Navigation is progress even before the next snapshot proves it.
           unchangedStreak = 0;
           this._setStatus('running', action.why || `Navigation vers ${action.url}`);
@@ -1661,6 +2360,37 @@ export class NaviBrowserAgent {
         }
 
         if (action.type === 'wait') {
+          const detail = String(action.detail || action.why || '');
+          const unknownRef = /ref inconnu|ref_not_found|inconnu/i.test(detail);
+          if (unknownRef && (await this._tryScrollRecovery('wait_unknown_ref'))) {
+            this._recordStep(action, { ok: true, changed: false });
+            this._setStatus(
+              'running',
+              actionStatusMessage(action.why || 'Navi cherche plus bas sur la page…')
+            );
+            unchangedStreak = 0;
+            continue;
+          }
+          // After empty retries + forced vision, a wait means the page is still
+          // unreadable — ask clearly about cookies/retry, not "script silence".
+          if (
+            elementCount === 0 &&
+            this._emptyVisionPlanned &&
+            !this._emptyAskedUser
+          ) {
+            this._emptyAskedUser = true;
+            this._recordStep(action, { ok: true, changed: false });
+            this._telemetry('user_manual_intervention', { reason: 'empty_page_ask' });
+            const answer = await this._askUser(
+              stallAskMessage({ reason: 'empty_page' })
+            );
+            if (answer == null) break;
+            if (this._metrics) this._metrics.userRetries += 1;
+            this._emptyRetries = 0;
+            this._emptyVisionPlanned = false;
+            unchangedStreak = 0;
+            continue;
+          }
           this._consecutiveWaits += 1;
           if (this._consecutiveWaits >= MAX_CONSECUTIVE_WAITS) {
             this._consecutiveWaits = 0;
@@ -1684,6 +2414,27 @@ export class NaviBrowserAgent {
         }
 
         this._consecutiveWaits = 0;
+
+        // Never re-execute a ref that already failed with `covered` on this URL.
+        // The planner may still propose it; skip without clicking and re-plan.
+        if (
+          action.ref &&
+          this._coveredRefs?.has(String(action.ref)) &&
+          (action.type === 'click' ||
+            action.type === 'type' ||
+            action.type === 'submit' ||
+            action.type === 'select' ||
+            action.type === 'openAndPick' ||
+            action.type === 'scrollTo')
+        ) {
+          this._debug('avoid_covered_ref', { ref: action.ref, type: action.type });
+          this._recordStep(action, { ok: false, error: 'stale_ref' }, {
+            blocked: 'covered_ref',
+          });
+          this._chargeStep('recovery');
+          this._forceVisionNextPlan = true;
+          continue;
+        }
 
         this._currentActionType = action.type || null;
         this._currentAction = narrateAction(action, snapshot.elements || []);
@@ -1718,8 +2469,34 @@ export class NaviBrowserAgent {
         }
 
         const result = await this._performAction(action);
+        if (result?.error === 'covered' && action.ref) {
+          this._coveredRefs = this._coveredRefs || new Set();
+          this._coveredRefs.add(String(action.ref));
+        }
         this._recordStep(action, result);
-        this._steps += 1;
+        // NOT CHARGED HERE. Which counter this belongs to depends on whether
+        // the page moved, and that is not known until `evaluateActionResult`
+        // below. Charging up front is precisely the bug: a no-op was billed to
+        // the goal budget and the recovery it triggered could not be afforded.
+        this._clearProgress();
+
+        if (result?.ok) {
+          noteFirstOk(this._metrics);
+          if (action.source === 'shopping_heuristic' && this._metrics) {
+            this._metrics.heuristicSuccesses += 1;
+          }
+          if (
+            this._shoppingHeuristicDisabled &&
+            this._metrics &&
+            !this._metrics.plannerTakeoverLogged &&
+            action.source !== 'shopping_heuristic'
+          ) {
+            this._metrics.plannerTakeoverLogged = true;
+            this._telemetry('planner_takeover_success', {
+              after_heuristic_fail: true,
+            });
+          }
+        }
 
         this._debug('act', {
           steps: this._steps,
@@ -1745,11 +2522,50 @@ export class NaviBrowserAgent {
           this._actionAttempts.clear();
         }
 
+        // THE CHARGE, now that the outcome is known. An action needing a
+        // recovery strategy achieved nothing for the goal by definition, so it
+        // is billed to the reserve; anything else is goal work and retires any
+        // outstanding recovery claim.
+        const kind = chargeKind(postEval);
+        this._chargeStep(kind);
+
+        this._debug('charge', {
+          kind,
+          goalSteps: this._goalSteps,
+          budget: this.stepBudget,
+          recoverySteps: this._recoverySteps,
+          reserve: RECOVERY_RESERVE,
+        });
+
+        this._updateGoalProgress(snapshot, afterSnapshot);
+
+        // EVERY STEP THE USER ASKED FOR IS DONE.
+        //
+        // Checked here rather than left to the planner's `done`. The planner
+        // gets one more round trip to notice, and on the run that prompted this
+        // it did not notice at all — it saw a search box on a results page and
+        // proposed a search. Stopping on the observation costs nothing and
+        // cannot loop.
+        if (allComplete(this._task?.subGoals)) {
+          this._debug('goal_complete', {
+            steps: this._goalSteps,
+            subGoals: this._task.subGoals.length,
+          });
+          this._setStatus('done', 'Navi a terminé ce que vous avez demandé.');
+          break;
+        }
+
         if (postEval.recovery?.needsStrategy) {
+          const targetEl = (snapshot.elements || []).find(
+            (el) => String(el?.ref) === String(action?.ref)
+          );
           const recovery = suggestRecovery(action, result, afterSnapshot || snapshot, {
             history: this._history,
             attemptCount,
             guardReason: guard.reason || null,
+            targetHref: targetEl?.href || null,
+            pageUrl: snapshot.url || pageUrl,
+            coveredNavigateTried: !!this._coveredNavigateTried,
           });
 
           this._debug('recovery', {
@@ -1767,7 +2583,49 @@ export class NaviBrowserAgent {
             // widget that ignores synthetic events. A picture can show that; a
             // longer element list cannot.
             this._forceVisionNextPlan = true;
+            // If the last plan came from a text-only tier, also skip those
+            // tiers on the retry so we do not get another blind plan.
+            const textOnly = ['groq', 'ollama', 'nvidia'].includes(
+              this._lastPlanProvider
+            );
+            if (textOnly && this._forceVisionRetryCount < 1) {
+              this._forceScreenshotPlan = true;
+              this._forceVisionRetryCount += 1;
+              telemetryTrack('force_vision_retry', {
+                previousProvider: this._lastPlanProvider,
+                reason: 'use_vision_after_text_plan',
+              });
+            }
             unchangedStreak = 0;
+            continue;
+          }
+
+          if (recovery?.strategy === 'dismiss_overlay') {
+            this._debug('recovery_dismiss_overlay', {
+              coveredBy: result?.coveredBySelector || result?.coveredBy || null,
+            });
+            const consentResult = await this._performAction({ type: 'acceptConsent' });
+            this._recordStep({ type: 'acceptConsent', source: 'covered_recovery' }, consentResult);
+            this._chargeStep('recovery');
+            unchangedStreak = 0;
+            continue;
+          }
+
+          if (recovery?.strategy === 'navigate_href' && recovery.url) {
+            this._coveredNavigateTried = true;
+            this._debug('recovery_navigate_href', {
+              url: String(recovery.url).slice(0, 120),
+            });
+            this.navigate?.(recovery.url);
+            this._recordStep(
+              { type: 'navigate', url: recovery.url, source: 'covered_recovery' },
+              { ok: true, changed: true }
+            );
+            this._chargeStep('recovery');
+            unchangedStreak = 0;
+            this._analysis = null;
+            this._analysisUrl = null;
+            await sleep(SETTLE_MS * 2);
             continue;
           }
 
@@ -1776,9 +2634,18 @@ export class NaviBrowserAgent {
             continue;
           }
 
-          if (recovery?.strategy === 'ask_user_wrong_field' ||
-              recovery?.strategy === 'ask_user_repeat') {
-            const answer = await this._askUser(recovery.question);
+          if (
+            recovery?.strategy === 'ask_user_wrong_field' ||
+            recovery?.strategy === 'ask_user_repeat' ||
+            recovery?.strategy === 'ask_user_covered'
+          ) {
+            const answer = await this._askUser(
+              recovery.question ||
+                stallAskMessage({
+                  reason: recovery.strategy === 'ask_user_covered' ? 'covered' : 'repeat',
+                  lastActionType: action?.type || null,
+                })
+            );
             if (answer == null) break;
             this._actionAttempts.clear();
             unchangedStreak = 0;
@@ -1786,7 +2653,18 @@ export class NaviBrowserAgent {
           }
 
           // 'stale_ref' and null both mean the same thing here: go round again.
-          // The top of the loop re-snapshots, which is the whole remedy.
+          // Prefer a scroll recovery when the element was not found at all —
+          // infinite-scroll lists often need one page-down before the next plan.
+          if (
+            recovery?.strategy === 'stale_ref' &&
+            result?.error === 'ref_not_found' &&
+            (await this._tryScrollRecovery('recovery_stale_ref'))
+          ) {
+            unchangedStreak = 0;
+            continue;
+          }
+          // stale_ref / null: top of the loop re-snapshots.
+          continue;
         }
 
         // "PROGRESS" USED TO MEAN "THE CALL RETURNED OK", WHICH A NO-OP SATISFIES.
@@ -1805,10 +2683,11 @@ export class NaviBrowserAgent {
         if (countsAsProgress(result, repeatStreak)) {
           this._asksUsed = 0;
           unchangedStreak = 0;
+          this._scrollRecoveryCount = 0;
         }
 
         if (!result?.ok && result?.error === 'ref_not_found') {
-          // Page moved under us; loop will re-snapshot.
+          await this._tryScrollRecovery('act_ref_not_found');
           await sleep(SETTLE_MS);
           continue;
         }
@@ -1816,7 +2695,9 @@ export class NaviBrowserAgent {
         await sleep(SETTLE_MS);
       }
 
-      if (!this._stopped && this._steps >= this.stepBudget && this._status === 'running') {
+      // Goal steps only: a run that spent its reserve getting unstuck and then
+      // finished has not hit the budget, and must not be reported as if it had.
+      if (!this._stopped && hitBudget(this._accounting) && this._status === 'running') {
         this._setStatus(
           'budget',
           'Navi a fait le maximum d’étapes prévues. La suite vous revient.'
@@ -1838,10 +2719,43 @@ export class NaviBrowserAgent {
       this._debug('loop_end', {
         status: this._status,
         steps: this._steps,
+        goalSteps: this._goalSteps,
+        recoverySteps: this._recoverySteps,
+        budget: this.stepBudget,
       });
     }
 
-    return { status: this._status, message: this._lastMessage, steps: this._steps };
+    return {
+      status: this._status,
+      message: this._lastMessage,
+      steps: this._steps,
+      hadProgress: this.hadProgress,
+      // WHAT THE RUN LEFT BEHIND, for the sentence the user actually reads.
+      // `reportAgentOutcome` turns these into « J'ai trouvé "History of Rome".
+      // Il restait à ouvrir le premier lien » instead of « Navi a fait le
+      // maximum d'étapes prévues », which describes a counter rather than the
+      // page in front of them.
+      subGoals: this._task?.subGoals || null,
+      // Agent 6's reading when there is one, otherwise the device's own ranked
+      // links. In the boulanger run `/web/analyze` 502'd and then timed out, so
+      // `goal_progress` was null for the whole session — reporting nothing
+      // found is a property of the analyser being down, not of the page.
+      goalProgress:
+        this._analysis?.goal_progress ||
+        (this._lastSnapshot
+          ? {
+              page_state: null,
+              result_items: rankResults(this._lastSnapshot.elements || [], {
+                query:
+                  this._task?.parameters?.query ||
+                  this._task?.parameters?.produit ||
+                  this._task?.userGoal ||
+                  '',
+                limit: 5,
+              }),
+            }
+          : null),
+    };
   }
 }
 

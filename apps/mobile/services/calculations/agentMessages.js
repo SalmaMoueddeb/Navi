@@ -150,4 +150,79 @@ function actionStatusMessage(why) {
   return raw;
 }
 
-module.exports = { planFailureMessage, unreadPageMessage, actionStatusMessage };
+/**
+ * Snapshot succeeded but stamped zero controls (CMP / closed shadow / SPA).
+ * Distinct from unreadPageMessage — that one means the script never answered.
+ */
+function emptyPageAskMessage() {
+  return (
+    'Je ne vois pas les boutons de cette page. Acceptez les cookies si besoin, puis dites réessayer.'
+  );
+}
+
+/**
+ * Progress line for retries — short, voice-friendly.
+ * @param {number} attempt
+ * @param {number} attemptMax
+ * @param {string} hint what changed / what Navi tries
+ */
+function progressAttemptMessage(attempt, attemptMax, hint) {
+  const n = Math.max(1, Number(attempt) || 1);
+  const max = Math.max(n, Number(attemptMax) || n);
+  const what = String(hint || 'Navi réessaie…').trim();
+  return `Tentative ${n}/${max} — ${what}`;
+}
+
+/**
+ * Manual handoff / stall ask — reason + optional field + recovery.
+ * @param {{ reason?: string, fieldLabel?: string|null, lastActionType?: string|null }} [opts]
+ */
+function stallAskMessage({
+  reason = 'repeat',
+  fieldLabel = null,
+  lastActionType = null,
+} = {}) {
+  let head =
+    'Navi a besoin de vous : la même action ne fait pas avancer la page.';
+  if (reason === 'covered') {
+    head =
+      'Navi a besoin de vous : un élément masque le bouton ou le lien. Fermez la pub ou le bandeau cookies, puis dites Continuer.';
+  } else if (reason === 'stuck') {
+    head = 'Navi a besoin de vous : la recherche ne progresse plus.';
+  } else if (reason === 'empty_page') {
+    head = 'Navi a besoin de vous : aucun bouton n’est visible sur cette page.';
+  }
+  // Only name a field when the stall was about filling one — never after a
+  // covered click (that used to invent « Remplissez Chercher »).
+  const mayNameField =
+    reason !== 'covered' &&
+    (lastActionType === 'type' || lastActionType === 'select' || lastActionType === 'openAndPick');
+  const field =
+    mayNameField && fieldLabel
+      ? ` Remplissez « ${String(fieldLabel).slice(0, 40)} » sur la page.`
+      : '';
+  const recovery =
+    ' Dites Continuer ou Réessaie autrement quand vous êtes prêt.';
+  return `${head}${field}${recovery}`;
+}
+
+/** Soft remaining-work hint (no fake clocks). */
+function remainingStepsHint(steps, stepBudget) {
+  const s = Number(steps) || 0;
+  const b = Number(stepBudget) || 0;
+  if (s <= 0 || b <= 0) return null;
+  const left = b - s;
+  if (left <= 0) return null;
+  if (left <= 3) return 'Encore quelques étapes…';
+  return null;
+}
+
+module.exports = {
+  planFailureMessage,
+  unreadPageMessage,
+  actionStatusMessage,
+  emptyPageAskMessage,
+  progressAttemptMessage,
+  stallAskMessage,
+  remainingStepsHint,
+};

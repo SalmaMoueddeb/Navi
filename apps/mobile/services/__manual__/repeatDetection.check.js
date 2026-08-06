@@ -17,6 +17,8 @@ const {
   actionKey,
   trackRepeat,
   countsAsProgress,
+  urlsMatch,
+  navigateUrlKey,
   REPEAT_ACTION_LIMIT,
 } = require('../calculations/repeatDetection');
 
@@ -132,6 +134,40 @@ check('page-level actions with no ref still compare correctly', () => {
 
 check('the limit is the documented one', () => {
   assert.strictEqual(REPEAT_ACTION_LIMIT, 2);
+});
+
+check('navigate key includes host+path, not bare type', () => {
+  const key = actionKey({ type: 'navigate', url: 'https://www.wikipedia.org/wiki/Rome' });
+  assert.ok(key.includes('wikipedia.org/wiki/Rome'), key);
+  assert.ok(!key.includes('https'), key);
+});
+
+check('same Wikipedia URL matches across www and trailing slash', () => {
+  assert.strictEqual(
+    urlsMatch('https://en.wikipedia.org/wiki/Rome', 'https://www.en.wikipedia.org/wiki/Rome/'),
+    true
+  );
+  assert.strictEqual(
+    navigateUrlKey('https://en.wikipedia.org/wiki/Rome'),
+    navigateUrlKey('http://en.wikipedia.org/wiki/Rome?utm=1')
+  );
+});
+
+check('navigating the same URL twice is a stall', () => {
+  const nav = { type: 'navigate', url: 'https://en.wikipedia.org/wiki/Rome' };
+  const first = trackRepeat(nav, {});
+  const second = trackRepeat(nav, { lastKey: first.key, repeats: first.repeats });
+  assert.strictEqual(second.isStall, true);
+});
+
+check('navigate home then article is not a repeat', () => {
+  const home = trackRepeat({ type: 'navigate', url: 'https://en.wikipedia.org/' }, {});
+  const article = trackRepeat(
+    { type: 'navigate', url: 'https://en.wikipedia.org/wiki/Rome' },
+    { lastKey: home.key, repeats: home.repeats }
+  );
+  assert.strictEqual(article.isStall, false);
+  assert.strictEqual(article.repeats, 0);
 });
 
 console.log(`\n${checks} checks passed`);

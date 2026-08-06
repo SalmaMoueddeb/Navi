@@ -17,7 +17,7 @@ import {
 } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { NaviFonts, NaviType } from '@/constants/naviFonts';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 
 /**
  * NaviResultSummary Component

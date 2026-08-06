@@ -40,6 +40,10 @@ class CapabilitySync(BaseModel):
     # Present on sessions queued before sign-in. Ignored for identity — that
     # always comes from the token — but kept so logs can show a claim happened.
     userId: Optional[str] = None
+    # `page_extract` used to live here: an excerpt of the host page, sent only
+    # by the Chrome extension, feeding a SECOND page-adaptation pipeline whose
+    # hide-selector guards were weaker than the endpoint's. Rewriting a page is
+    # `POST /web/adapt` now, and only that. This route is about capabilities.
 
 
 class MiniGameEnvelope(BaseModel):

@@ -22,7 +22,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import { NaviType } from '@/constants/naviFonts';
 
 export default function GradientButton({

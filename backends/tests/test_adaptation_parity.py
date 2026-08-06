@@ -77,10 +77,11 @@ PARITY_CASES = [
     pytest.param(rows(tremor_index=0.1), id="steady-hand"),
     pytest.param(rows(tremor_index=0.45), id="tremor-moderate"),
     pytest.param(rows(tremor_index=0.8), id="tremor-high"),
-    pytest.param(rows(detail_processing_affinity=0.2), id="low-detail-affinity"),
+    pytest.param(rows(mistap_rate=0.7), id="high-mistap"),
+    pytest.param(rows(hesitation_rate=0.6), id="high-hesitation"),
     pytest.param(
         rows(reading_comfort=0.2, motor_precision=0.3, tremor_index=0.8,
-             detail_processing_affinity=0.2),
+             mistap_rate=0.7),
         id="everything-at-once",
     ),
     pytest.param(

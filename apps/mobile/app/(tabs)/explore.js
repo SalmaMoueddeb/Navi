@@ -1,18 +1,40 @@
+/**
+ * NAVI — scanner: photo, gallery or PDF → adapted reading view.
+ *
+ * Same presentation core as the app UI and web pages (`presentationFor`).
+ * Document lives only in `scanSession` for this screen — clear on leave.
+ */
+
+import ScanBlockView from '@/components/ScanBlockView';
+import naviVoice from '@/components/NaviVoice';
 import GlassCard from '@/components/ui/GlassCard';
-import GradientButton from '@/components/ui/GradientButton';
 import NaviOrb from '@/components/ui/NaviOrb';
 import NaviScreenBackground from '@/components/ui/NaviScreenBackground';
 import { NAVI_TAB_BAR_SPACE } from '@/components/ui/NaviTabBar';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { presentationFor } from '@/services/calculations/contentPresentation';
+import {
+  blocksAsText,
+  readAloudLabelFor,
+  readAloudTextFor,
+} from '@/services/calculations/scanReadAloud';
+import { hasScanContent, readScanDocument } from '@/services/scanRead';
+import {
+  clearScanSession,
+  setScanDocument,
+} from '@/services/scanSession';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import { NaviFonts, NaviType } from '@/constants/naviFonts';
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import * as DocumentPicker from 'expo-document-picker';
+import { File } from 'expo-file-system';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as ImagePicker from 'expo-image-picker';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert,
+  ActivityIndicator,
+  Alert,
   Image,
   Platform, Pressable, ScrollView,
   StyleSheet,
@@ -21,13 +43,39 @@ import {
   View,
 } from 'react-native';
 
-/** The two places an image can come from. The design shows a third, Files,
- *  which this app has no picker for — offering a dead third tab would be worse
- *  than showing the two that work. */
+/** The three places a document can come from. The design's third tab was held
+ *  back while it had no picker behind it — a dead tab is worse than two working
+ *  ones — and it is drawn now because there is one: PDFs go through
+ *  `pickPdf`, which reads the first five pages. */
 const SOURCES = [
   { id: 'camera', label: 'Caméra' },
   { id: 'gallery', label: 'Galerie' },
+  { id: 'pdf', label: 'PDF' },
 ];
+
+/** What the drop zone says for each source. The zone is one control that changes
+ *  meaning with the segment above it, so its words have to change with it —
+ *  « Cadre le document » in front of a file picker would be a lie. */
+const SOURCE_COPY = {
+  camera: {
+    icon: 'scan-outline',
+    title: 'Cadre le document',
+    hint: 'Je lis le texte pour toi',
+    a11y: 'Ouvrir la caméra',
+  },
+  gallery: {
+    icon: 'images-outline',
+    title: 'Choisis une image',
+    hint: 'Je lis le texte pour toi',
+    a11y: 'Choisir une image dans la galerie',
+  },
+  pdf: {
+    icon: 'document-outline',
+    title: 'Choisis un PDF',
+    hint: 'Je lis les 5 premières pages',
+    a11y: 'Ouvrir un PDF',
+  },
+};
 
 /**
  * The design's hatched drop zone. `repeating-linear-gradient` has no RN
@@ -59,60 +107,188 @@ export default function OcrScreen() {
   const [mode, setMode] = useState('menu'); // menu | camera | result
   const [source, setSource] = useState('camera');
   const [image, setImage] = useState(null);
-  const [text, setText] = useState('');
+  const [doc, setDoc] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [viewMode, setViewMode] = useState('adapted'); // adapted | original | simplified
+  const [pdfBase64, setPdfBase64] = useState(null);
+  const [speaking, setSpeaking] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef(null);
   const { tokens } = useNaviTheme();
   const { colors, surfaces, gradients } = tokens;
-  const s = useMemo(() => makeStyles(tokens), [tokens]);
+  const presentation = useMemo(() => presentationFor(tokens), [tokens]);
+  const s = useMemo(
+    () => makeStyles(tokens, presentation),
+    [tokens, presentation]
+  );
   const window = useWindowDimensions();
 
-  // ── Simuler l'OCR (remplacer par un vrai service plus tard) ──
-  const processOCR = async (uri) => {
+  // Closing the screen empties the session — no persistence.
+  useEffect(() => () => {
+    clearScanSession();
+    naviVoice.stop?.();
+  }, []);
+
+  const processImage = async (uri, base64) => {
     setImage(uri);
     setLoading(true);
     setMode('result');
-    // TODO: Envoyer l'image à un vrai service OCR (Google Vision, Tesseract, etc.)
-    // Simulation :
-    setTimeout(() => {
-      setText(
-        "Texte détecté par Navi :\n\n" +
-        "Ceci est un exemple de texte reconnu par l'OCR. " +
-        "Dans la version finale, l'image sera envoyée à un service " +
-        "de reconnaissance de texte (Google Cloud Vision, Tesseract, etc.) " +
-        "et le résultat sera affiché ici.\n\n" +
-        "Navi pourra ensuite adapter l'affichage du texte reconnu " +
-        "selon tes besoins d'accessibilité."
+    setDoc(null);
+    setViewMode(presentation.simplify === 'default' ? 'simplified' : 'adapted');
+    try {
+      if (!base64) {
+        Alert.alert('Lecture impossible', 'Navi n’a pas reçu l’image. Réessaie.');
+        setMode('menu');
+        setImage(null);
+        return;
+      }
+      const result = await readScanDocument({ imageBase64: base64 });
+      const stored = setScanDocument({
+        ...result,
+        imageUri: uri,
+        source: 'image',
+      });
+      setDoc(stored);
+      if (
+        result.readable &&
+        hasScanContent(result) &&
+        presentation.speak &&
+        (result.simplified || result.summary || blocksAsText(result.blocks))
+      ) {
+        // Same view rule as the button — the mode was just set above.
+        const view = presentation.simplify === 'default' ? 'simplified' : 'adapted';
+        const toSpeak = readAloudTextFor(result, view);
+        if (toSpeak) {
+          setSpeaking(true);
+          naviVoice.speak(toSpeak).finally(() => setSpeaking(false));
+        }
+      }
+    } catch {
+      Alert.alert(
+        'Lecture indisponible',
+        'Navi n’a pas pu lire ce document pour le moment. Réessaie plus tard.'
       );
+      setMode('menu');
+      setImage(null);
+    } finally {
       setLoading(false);
-    }, 2000);
+    }
   };
 
-  // ── Prendre une photo ────────────────────
   const takePicture = async () => {
     if (!cameraRef.current) return;
-    const photo = await cameraRef.current.takePictureAsync({ quality: 0.7 });
-    await processOCR(photo.uri);
+    const photo = await cameraRef.current.takePictureAsync({
+      quality: 0.7,
+      base64: true,
+    });
+    await processImage(photo.uri, photo.base64);
   };
 
-  // ── Choisir depuis la galerie ────────────
   const pickFromGallery = async () => {
     const result = await ImagePicker.launchImageLibraryAsync({
       mediaTypes: ['images'],
       quality: 0.7,
+      base64: true,
     });
     if (!result.canceled && result.assets[0]) {
-      await processOCR(result.assets[0].uri);
+      await processImage(result.assets[0].uri, result.assets[0].base64);
     }
   };
 
-  // ── Ouvrir la caméra ─────────────────────
+  const pickPdf = async () => {
+    const result = await DocumentPicker.getDocumentAsync({
+      type: 'application/pdf',
+      copyToCacheDirectory: true,
+    });
+    if (result.canceled || !result.assets?.[0]?.uri) return;
+
+    setImage(null);
+    setLoading(true);
+    setMode('result');
+    setDoc(null);
+    setViewMode(presentation.simplify === 'default' ? 'simplified' : 'adapted');
+    try {
+      const file = new File(result.assets[0].uri);
+      const b64 = await file.base64();
+      setPdfBase64(b64);
+      const read = await readScanDocument({
+        pdfBase64: b64,
+        pageFrom: 1,
+        pageTo: 5,
+      });
+      const stored = setScanDocument({
+        ...read,
+        source: 'pdf',
+        nextPageFrom: (read.pages_read?.slice(-1)[0] || 5) + 1,
+      });
+      setDoc(stored);
+      if (
+        read.readable &&
+        hasScanContent(read) &&
+        presentation.speak &&
+        (read.simplified || read.summary || blocksAsText(read.blocks))
+      ) {
+        const view = presentation.simplify === 'default' ? 'simplified' : 'adapted';
+        const toSpeak = readAloudTextFor(read, view);
+        if (toSpeak) {
+          setSpeaking(true);
+          naviVoice.speak(toSpeak).finally(() => setSpeaking(false));
+        }
+      }
+    } catch {
+      Alert.alert(
+        'Lecture indisponible',
+        'Navi n’a pas pu lire ce PDF pour le moment.'
+      );
+      setMode('menu');
+      setPdfBase64(null);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const readMorePdf = async () => {
+    if (!pdfBase64 || !doc?.nextPageFrom) return;
+    setLoading(true);
+    try {
+      const from = doc.nextPageFrom;
+      const more = await readScanDocument({
+        pdfBase64,
+        pageFrom: from,
+        pageTo: from + 4,
+      });
+      if (!more.pages_read?.length) {
+        Alert.alert('Fin du document', 'Il n’y a plus de pages à lire.');
+        return;
+      }
+      const merged = setScanDocument({
+        ...doc,
+        ...more,
+        title: doc.title || more.title,
+        blocks: [...(doc.blocks || []), ...(more.blocks || [])].slice(0, 120),
+        summary: [doc.summary, more.summary].filter(Boolean).join(' '),
+        simplified: [doc.simplified, more.simplified].filter(Boolean).join('\n\n'),
+        key_facts: [...(doc.key_facts || []), ...(more.key_facts || [])].slice(0, 40),
+        pages_read: [...(doc.pages_read || []), ...(more.pages_read || [])],
+        nextPageFrom: (more.pages_read.slice(-1)[0] || from + 4) + 1,
+        source: 'pdf',
+      });
+      setDoc(merged);
+    } catch {
+      Alert.alert('Suite indisponible', 'Réessaie dans un moment.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const openCamera = async () => {
     if (!permission?.granted) {
       const result = await requestPermission();
       if (!result.granted) {
-        Alert.alert('Permission requise', 'Navi a besoin de la caméra pour scanner du texte.');
+        Alert.alert(
+          'Permission requise',
+          'Navi a besoin de la caméra pour scanner un document.'
+        );
         return;
       }
     }
@@ -120,15 +296,80 @@ export default function OcrScreen() {
   };
 
   /** The drop zone and the segmented control both lead here. */
-  const startCapture = () => (source === 'gallery' ? pickFromGallery() : openCamera());
+  const startCapture = () => {
+    if (source === 'gallery') return pickFromGallery();
+    if (source === 'pdf') return pickPdf();
+    return openCamera();
+  };
 
   // ── Reset ────────────────────────────────
   const reset = () => {
+    naviVoice.stop?.();
+    setSpeaking(false);
+    clearScanSession();
     setMode('menu');
     setImage(null);
-    setText('');
+    setDoc(null);
+    setPdfBase64(null);
     setLoading(false);
   };
+
+  // One button, two jobs: read what is on screen, or stop reading it.
+  //
+  // A speaker button with no stop is a trap for the reader this screen exists
+  // for — four thousand characters of administrative French with no way out but
+  // closing the app. Same control, so there is nothing new to find.
+  const handleReadAloud = async () => {
+    if (speaking) {
+      await naviVoice.stop?.();
+      setSpeaking(false);
+      return;
+    }
+    const text = readAloudTextFor(doc, viewMode);
+    if (!text) return;
+    setSpeaking(true);
+    try {
+      await naviVoice.speak(text);
+    } finally {
+      // Resolves on done, error AND stopped, so the icon always comes back.
+      setSpeaking(false);
+    }
+  };
+
+  const [speakingBlock, setSpeakingBlock] = useState(-1);
+
+  const speakBlock = async (text, index) => {
+    const spoken = String(text || '').trim();
+    if (!spoken) return;
+    await naviVoice.stop?.();
+    if (speakingBlock === index) {
+      setSpeakingBlock(-1);
+      return;
+    }
+    setSpeakingBlock(index);
+    try {
+      await naviVoice.speak(spoken);
+    } finally {
+      setSpeakingBlock(-1);
+    }
+  };
+
+  // Switching view while it talks would leave the voice reading the view the
+  // reader just left — the exact mismatch this is here to remove.
+  const changeViewMode = (next) => {
+    if (next === viewMode) return;
+    if (speaking || speakingBlock >= 0) {
+      naviVoice.stop?.();
+      setSpeaking(false);
+      setSpeakingBlock(-1);
+    }
+    setViewMode(next);
+  };
+
+  const captureSize = Math.max(
+    72,
+    presentation.minTouchTarget * (presentation.minTouchTarget > 52 ? 1.35 : 1)
+  );
 
   // ── MENU ─────────────────────────────────
   if (mode === 'menu') {
@@ -180,24 +421,16 @@ export default function OcrScreen() {
           <Pressable
             onPress={startCapture}
             accessibilityRole="button"
-            accessibilityLabel={
-              source === 'gallery' ? 'Choisir une image dans la galerie' : 'Ouvrir la caméra'
-            }
+            accessibilityLabel={SOURCE_COPY[source].a11y}
             accessibilityHint="Navi lira le texte à ta place"
             style={s.dropZone}
           >
             <HatchedField color={surfaces.trackIdle} />
             <View style={[s.bracket, s.bracketTL, { borderColor: colors.secondary }]} />
             <View style={[s.bracket, s.bracketBR, { borderColor: colors.accent }]} />
-            <Ionicons
-              name={source === 'gallery' ? 'images-outline' : 'scan-outline'}
-              size={30}
-              color={colors.accent}
-            />
-            <Text style={s.dropText}>
-              {source === 'gallery' ? 'Choisis une image' : 'Cadre le document'}
-            </Text>
-            <Text style={s.dropHint}>Je lis le texte pour toi</Text>
+            <Ionicons name={SOURCE_COPY[source].icon} size={30} color={colors.accent} />
+            <Text style={s.dropText}>{SOURCE_COPY[source].title}</Text>
+            <Text style={s.dropHint}>{SOURCE_COPY[source].hint}</Text>
           </Pressable>
 
           <GlassCard depth="base" radius={30} style={s.introCard} contentStyle={s.introPad}>
@@ -223,7 +456,6 @@ export default function OcrScreen() {
     return (
       <View style={s.cameraContainer}>
         <CameraView ref={cameraRef} style={s.camera} facing="back">
-          {/* Overlay */}
           <View style={s.cameraOverlay}>
             <View style={s.cameraTop}>
               <TouchableOpacity
@@ -236,13 +468,12 @@ export default function OcrScreen() {
               </TouchableOpacity>
             </View>
 
-            {/* Guide rectangle */}
             <View style={s.scanGuide}>
               <View style={[s.corner, s.cornerTL]} />
               <View style={[s.corner, s.cornerTR]} />
               <View style={[s.corner, s.cornerBL]} />
               <View style={[s.corner, s.cornerBR]} />
-              <Text style={s.scanText}>Place le texte dans le cadre</Text>
+              <Text style={s.scanText}>Place le document dans le cadre</Text>
             </View>
 
             <View style={s.cameraBottom}>
@@ -256,13 +487,25 @@ export default function OcrScreen() {
               </TouchableOpacity>
               <TouchableOpacity
                 onPress={takePicture}
-                style={s.captureBtn}
+                style={[
+                  s.captureBtn,
+                  { width: captureSize, height: captureSize, borderRadius: captureSize / 2 },
+                ]}
                 accessibilityRole="button"
                 accessibilityLabel="Prendre la photo"
               >
-                <View style={s.captureBtnInner} />
+                <View
+                  style={[
+                    s.captureBtnInner,
+                    {
+                      width: captureSize * 0.78,
+                      height: captureSize * 0.78,
+                      borderRadius: (captureSize * 0.78) / 2,
+                    },
+                  ]}
+                />
               </TouchableOpacity>
-              <View style={{ width: 48 }} />
+              <View style={{ width: Math.max(48, presentation.minTouchTarget) }} />
             </View>
           </View>
         </CameraView>
@@ -271,6 +514,18 @@ export default function OcrScreen() {
   }
 
   // ── RESULT ───────────────────────────────
+  const usable = !!(doc?.readable && hasScanContent(doc));
+  const bodyText = (() => {
+    if (!doc || !usable) return '';
+    if (viewMode === 'simplified') {
+      return doc.simplified || doc.summary || blocksAsText(doc.blocks);
+    }
+    if (viewMode === 'original') {
+      return blocksAsText(doc.blocks) || doc.summary;
+    }
+    return null;
+  })();
+
   return (
     <View style={s.screen}>
       <NaviScreenBackground box={window} />
@@ -294,13 +549,61 @@ export default function OcrScreen() {
           </View>
         )}
 
+        {/* The four views, in the menu's own segmented control — the active one
+            carries the gradient AND the bolder weight, so which view you are in
+            is never signalled by colour alone. SECTIONS FIRST: one passage at a
+            time is what this screen is for; the other three are whole-document
+            views. */}
+        {usable && (
+          <View style={s.segment}>
+            {[
+              { id: 'sections', label: 'Sections' },
+              { id: 'adapted', label: 'Adapté' },
+              { id: 'simplified', label: 'Simplifié' },
+              { id: 'original', label: 'Original' },
+            ].map((opt) => {
+              const active = viewMode === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => changeViewMode(opt.id)}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
+                  accessibilityLabel={opt.label}
+                  style={s.segmentItem}
+                >
+                  {active ? (
+                    <LinearGradient
+                      colors={gradients.action}
+                      locations={gradients.actionLocations}
+                      start={{ x: 0, y: 0 }}
+                      end={{ x: 1, y: 1 }}
+                      style={s.segmentFill}
+                    >
+                      <Text style={[s.segmentText, { color: colors.textOnPrimary }]}>
+                        {opt.label}
+                      </Text>
+                    </LinearGradient>
+                  ) : (
+                    <View style={s.segmentFill}>
+                      <Text style={[s.segmentTextIdle, { color: colors.textSecondary }]}>
+                        {opt.label}
+                      </Text>
+                    </View>
+                  )}
+                </Pressable>
+              );
+            })}
+          </View>
+        )}
+
         <GlassCard depth="base" radius={30} style={s.textCard} contentStyle={s.introPad}>
           <View style={s.introHead}>
-            <NaviOrb size={30} mode={loading ? 'thinking' : 'speaking'} />
+            <NaviOrb size={30} mode={loading ? 'thinking' : speaking ? 'speaking' : 'idle'} />
             <View style={{ flex: 1 }}>
               <Text style={[NaviType.displaySm, s.introTitle]}>Texte reconnu</Text>
               <Text style={s.introMeta}>
-                {loading ? 'Navi analyse l’image…' : 'En clair, à ta taille de lecture'}
+                {loading ? 'Navi analyse le document…' : 'En clair, à ta taille de lecture'}
               </Text>
             </View>
           </View>
@@ -308,20 +611,64 @@ export default function OcrScreen() {
           {loading ? (
             <View style={s.loadingWrap} accessibilityLiveRegion="polite">
               <ActivityIndicator size="small" color={colors.accent} />
-              <Text style={s.loadingText}>Navi analyse l&apos;image…</Text>
+              <Text style={s.loadingText}>Navi lit le document…</Text>
             </View>
+          ) : !usable ? (
+            <View accessibilityLiveRegion="polite">
+              <Text style={s.recognizedText}>
+                {doc?.summary ||
+                  'Document illisible — photo floue ou page vide. Reprends la photo.'}
+              </Text>
+              <GradientButton
+                label="Reprendre"
+                onPress={openCamera}
+                height={46}
+                style={{ marginTop: 14 }}
+              />
+            </View>
+          ) : viewMode === 'sections' ? (
+            <ScanBlockView
+              blocks={doc.blocks}
+              imageUri={image}
+              presentation={presentation}
+              onSpeak={speakBlock}
+              speakingIndex={speakingBlock}
+            />
+          ) : viewMode === 'adapted' ? (
+            <AdaptedBody doc={doc} styles={s} />
           ) : (
-            <Text style={s.recognizedText}>{text}</Text>
+            <Text style={s.recognizedText}>
+              {bodyText || doc.summary || 'Aucun texte à afficher dans ce mode.'}
+            </Text>
           )}
         </GlassCard>
 
+        {/* A PDF is read five pages at a time, so the way to the rest of it has
+            to be on screen — not behind a second trip through the picker. */}
+        {!loading && usable && doc?.source === 'pdf' && (
+          <GradientButton
+            label="Lire la suite"
+            onPress={readMorePdf}
+            height={46}
+            style={{ marginBottom: 14 }}
+          />
+        )}
+
         {!loading && (
           <View style={s.resultActions}>
+            {/* One button, two jobs — the label is the state, so a reader who
+                cannot see the icon still knows which one they are about to get.
+                The hint names the view being read, which is what changes under
+                the segmented control above. */}
             <GradientButton
-              label="Lire à voix haute"
-              onPress={() => {}}
+              label={speaking ? 'Arrêter la lecture' : 'Lire à voix haute'}
+              onPress={handleReadAloud}
+              disabled={!usable}
               height={46}
               style={{ flex: 1, minWidth: 150 }}
+              accessibilityHint={
+                speaking ? undefined : `Lit ${readAloudLabelFor(viewMode)}`
+              }
             />
             <TouchableOpacity
               style={s.ghostBtn}
@@ -349,6 +696,47 @@ export default function OcrScreen() {
 }
 
 /**
+ * The adapted view: the document's own shape — title, summary, the facts worth
+ * pulling out, then the body — rather than one undifferentiated wall of OCR.
+ */
+function AdaptedBody({ doc, styles: s }) {
+  const blocks = (doc.blocks || []).filter((b) => b?.text);
+  const hasBlocks = blocks.length > 0;
+  return (
+    <View>
+      {doc.title ? <Text style={s.docTitle}>{doc.title}</Text> : null}
+      {doc.summary ? <Text style={s.docSummary}>{doc.summary}</Text> : null}
+      {doc.key_facts?.length ? (
+        <View style={s.factsWrap}>
+          {doc.key_facts.map((f, i) => (
+            <View key={`${f.label}-${i}`} style={s.factRow}>
+              <Text style={s.factLabel}>{f.label}</Text>
+              <Text style={s.factValue}>{f.value}</Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+      {hasBlocks
+        ? blocks.map((b, i) => (
+            <Text
+              key={i}
+              style={b.kind === 'heading' ? s.blockHeading : s.recognizedText}
+            >
+              {b.text}
+            </Text>
+          ))
+        : !doc.summary && !doc.title
+          ? (
+            <Text style={s.recognizedText}>
+              {doc.simplified || 'Aucun texte à afficher.'}
+            </Text>
+            )
+          : null}
+    </View>
+  );
+}
+
+/**
  * The camera surfaces stay dark in both schemes — a viewfinder is a viewfinder,
  * and lightening the chrome around a live preview only makes the preview harder
  * to judge. Everything outside the camera follows the theme and sits on the
@@ -358,8 +746,13 @@ export default function OcrScreen() {
  * the user's full text scale rather than at a fixed size: someone using the
  * scanner because print is hard to read should not receive the result in 15pt.
  */
-function makeStyles(t) {
+function makeStyles(t, presentation) {
   const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  // The reading scale on top of the theme's own. `font()` already carries the
+  // user's text-size preference; `scale`/`lh` are the document-reading profile,
+  // and they apply only to the scanned text — not to the app chrome around it.
+  const scale = presentation?.fontScale || 1;
+  const lh = presentation?.lineHeight || 1.55;
 
   return StyleSheet.create({
     screen: { flex: 1 },
@@ -419,14 +812,29 @@ function makeStyles(t) {
       lineHeight: font(22.5), color: c.textPrimary,
     },
 
-    // Camera — deliberately dark in both schemes.
     cameraContainer: { flex: 1, backgroundColor: '#000' },
     camera: { flex: 1 },
     cameraOverlay: { flex: 1, justifyContent: 'space-between' },
-    cameraTop: { flexDirection: 'row', justifyContent: 'flex-start', paddingTop: Platform.OS === 'ios' ? 60 : 40, paddingHorizontal: 20 },
+    cameraTop: {
+      flexDirection: 'row',
+      justifyContent: 'flex-start',
+      paddingTop: Platform.OS === 'ios' ? 60 : 40,
+      paddingHorizontal: 20,
+    },
     cameraCloseBtn: {
-      width: Math.max(44, tap), height: Math.max(44, tap), borderRadius: Math.max(44, tap) / 2,
-      backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', alignItems: 'center',
+      width: Math.max(44, tap),
+      height: Math.max(44, tap),
+      borderRadius: Math.max(44, tap) / 2,
+      backgroundColor: 'rgba(0,0,0,0.5)',
+      justifyContent: 'center',
+      alignItems: 'center',
+    },
+    scanGuide: {
+      alignSelf: 'center',
+      width: 280,
+      height: 180,
+      justifyContent: 'center',
+      alignItems: 'center',
     },
     scanGuide: { alignSelf: 'center', width: 280, height: 180, justifyContent: 'center', alignItems: 'center' },
     scanText: { color: 'rgba(255,255,255,0.85)', fontFamily: NaviFonts.semibold, fontSize: font(13), marginTop: 8 },
@@ -435,13 +843,28 @@ function makeStyles(t) {
     cornerTR: { top: 0, right: 0, borderLeftWidth: 0, borderBottomWidth: 0, borderTopRightRadius: 8 },
     cornerBL: { bottom: 0, left: 0, borderRightWidth: 0, borderTopWidth: 0, borderBottomLeftRadius: 8 },
     cornerBR: { bottom: 0, right: 0, borderLeftWidth: 0, borderTopWidth: 0, borderBottomRightRadius: 8 },
-    cameraBottom: { flexDirection: 'row', justifyContent: 'space-around', alignItems: 'center', paddingBottom: Platform.OS === 'ios' ? 50 : 30, paddingHorizontal: 40 },
-    cameraSecondaryBtn: {
-      width: Math.max(48, tap), height: Math.max(48, tap), borderRadius: Math.max(48, tap) / 2,
-      backgroundColor: 'rgba(255,255,255,0.2)', justifyContent: 'center', alignItems: 'center',
+    cameraBottom: {
+      flexDirection: 'row',
+      justifyContent: 'space-around',
+      alignItems: 'center',
+      paddingBottom: Platform.OS === 'ios' ? 50 : 30,
+      paddingHorizontal: 40,
     },
-    captureBtn: { width: 72, height: 72, borderRadius: 36, borderWidth: 4, borderColor: '#fff', justifyContent: 'center', alignItems: 'center' },
-    captureBtnInner: { width: 56, height: 56, borderRadius: 28, backgroundColor: '#fff' },
+    cameraSecondaryBtn: {
+      width: Math.max(48, tap),
+      height: Math.max(48, tap),
+      borderRadius: Math.max(48, tap) / 2,
+      backgroundColor: 'rgba(255,255,255,0.2)',
+      justifyContent: 'center',
+      alignItems: 'center',
+    },
+    captureBtn: {
+      borderWidth: 4,
+      borderColor: '#fff',
+      justifyContent: 'center',
+      alignItems: 'center',
+    },
+    captureBtnInner: { backgroundColor: '#fff' },
 
     // Result
     resultContent: {
@@ -466,10 +889,6 @@ function makeStyles(t) {
     textCard: { marginBottom: 14 },
     loadingWrap: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10 },
     loadingText: { fontFamily: NaviFonts.semibold, fontSize: font(14), color: c.textSecondary },
-    recognizedText: {
-      fontFamily: NaviFonts.regular, fontSize: font(15),
-      color: c.textPrimary, lineHeight: font(24),
-    },
     resultActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
     ghostBtn: {
       flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
@@ -478,5 +897,51 @@ function makeStyles(t) {
       borderWidth: StyleSheet.hairlineWidth * 2, borderColor: sf.glassStrongBorder,
     },
     ghostBtnText: { fontFamily: NaviFonts.bold, fontSize: font(13.5), color: c.textSecondary },
+
+    // THE DOCUMENT ITSELF, and the only text on this screen that takes the
+    // reading scale on top of the app's. Someone who opened the scanner because
+    // the print was too small must not be handed the result at chrome size.
+    docTitle: {
+      fontFamily: NaviFonts.bold,
+      fontSize: font(20) * scale,
+      color: c.textPrimary,
+      marginBottom: 10,
+      lineHeight: font(20) * scale * lh,
+    },
+    docSummary: {
+      fontFamily: NaviFonts.regular,
+      fontSize: font(15) * scale,
+      color: c.textSecondary,
+      marginBottom: 14,
+      lineHeight: font(15) * scale * lh,
+    },
+    factsWrap: { marginBottom: 16, gap: 8 },
+    factRow: { marginBottom: 4 },
+    factLabel: {
+      fontFamily: NaviFonts.semibold,
+      fontSize: font(12) * scale,
+      color: c.textMuted,
+    },
+    factValue: {
+      fontFamily: NaviFonts.regular,
+      fontSize: font(16) * scale,
+      color: c.textPrimary,
+      lineHeight: font(16) * scale * lh,
+    },
+    blockHeading: {
+      fontFamily: NaviFonts.bold,
+      fontSize: font(17) * scale,
+      color: c.textPrimary,
+      marginTop: 14,
+      marginBottom: 6,
+      lineHeight: font(17) * scale * lh,
+    },
+    recognizedText: {
+      fontFamily: NaviFonts.regular,
+      fontSize: font(15) * scale,
+      color: c.textPrimary,
+      lineHeight: font(15) * scale * lh,
+      marginBottom: 10,
+    },
   });
 }

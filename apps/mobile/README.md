@@ -1,50 +1,45 @@
-# Welcome to your Expo app 👋
+# Navi mobile (Expo)
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+React Native / Expo app: browser WebView, voice, mini-games, capability sync, two-layer adaptation.
 
-## Get started
+Talks to **`backends/`** (port **8000**). The Chrome extension uses a different API (`backends-extension`, port 8001).
 
-1. Install dependencies
-
-   ```bash
-   npm install
-   ```
-
-2. Start the app
-
-   ```bash
-   npx expo start
-   ```
-
-In the output, you'll find options to open the app in a
-
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
+## Run
 
 ```bash
-npm run reset-project
+# Terminal 1 — mobile API
+cd backends
+uvicorn main:app --reload --host 0.0.0.0 --port 8000
+
+# Terminal 2 — Expo
+cd apps/mobile
+cp .env.example .env   # EXPO_PUBLIC_NAVI_API_URL=http://<LAN-IP>:8000
+npm install
+npx expo start
 ```
 
-This command will move the starter code to the **app-example** directory and create a blank **app** directory where you can start developing.
+## What the files are
 
-## Learn more
+| Path | Role |
+|------|------|
+| `app/` | Expo Router screens (tabs: chat, browser, compte, …) |
+| `app/(tabs)/compte.js` | Account + prefs + `__DEV__` capability lab |
+| `components/` | UI: chat dock, voice, WebView agent scripts, mini-games |
+| `components/webview/naviAgentScripts.js` | In-page refs / actions for Agent 8 |
+| `lib/` | Supabase, API client, adaptation provider, config |
+| `lib/NaviAdaptationProvider.js` | Preferences + proposal + executed adaptation tokens |
+| `services/` | Agents, sync queue, voice (Voxtral), user-state auto-detect |
+| `services/NaviBrowserAgent.js` | Mobile browse loop (chat → analyze → plan) |
+| `services/NaviUserStateAgent.js` | Passive tremor / touch / zoom sampling |
+| `services/NaviCapabilitySync.js` | Capability rows → `/capabilities/sync` |
+| `services/calculations/` | Tremor, scoring, local adaptation (mirrors backend) |
+| `services/voice/` | Voxtral STT helpers |
+| `constants/` | Palette, fonts, adaptive tokens |
+| `mascot_mini_games_docs/` | Schema docs + sample game output |
+| `plugins/` | Expo config plugins |
+| `.env` / `.env.example` | `EXPO_PUBLIC_*` only (no service-role / LLM keys) |
+| `AGENTS.md` / `CLAUDE.md` | Agent notes for contributors |
 
-To learn more about developing your project with Expo, look at the following resources:
+## Backend
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
-
-## Join the community
-
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+See [`../../backends/README.md`](../../backends/README.md).

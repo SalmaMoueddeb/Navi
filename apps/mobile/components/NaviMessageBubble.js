@@ -31,7 +31,7 @@ import { Animated, Image, StyleSheet, Text, TouchableOpacity, View } from 'react
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { NaviFonts } from '@/constants/naviFonts';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import { markdownToPlainText } from '@/services/calculations/markdown';
 import { isGroupedError } from '@/services/calculations/errorGrouping';
 import naviVoice from './NaviVoice';
@@ -61,6 +61,8 @@ export default function NaviMessageBubble({
   agentLive = false,
   /** Callback when result summary actions are clicked */
   onResultAction,
+  /** Callback to send message text back to input */
+  onMessageSelect,
 }) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
@@ -129,7 +131,34 @@ export default function NaviMessageBubble({
 
   return (
     <View style={[s.msgRow, isNavi ? s.naviRow : s.userRow]}>
-      <Bubble {...bubbleProps}>
+      {/* The touch target wraps the bubble rather than replacing it: the fill is
+          what says who is speaking (glass or gradient), and a TouchableOpacity
+          cannot be a LinearGradient. The width cap lives here so the bubble
+          inside still measures against the row, not against its own wrapper. */}
+      <TouchableOpacity
+        style={isNavi ? s.naviTouch : s.userTouch}
+        activeOpacity={0.9}
+        onLongPress={async () => {
+          if (message.text) {
+            try {
+              const clip = require('expo-clipboard');
+              if (clip?.setStringAsync) await clip.setStringAsync(message.text);
+            } catch {
+              try {
+                const { Clipboard } = require('react-native');
+                if (Clipboard?.setString) Clipboard.setString(message.text);
+              } catch {}
+            }
+          }
+        }}
+        onPress={() => {
+          if (!isNavi && onMessageSelect && message.text) {
+            onMessageSelect(message.text);
+          }
+        }}
+        delayLongPress={400}
+      >
+        <Bubble {...bubbleProps}>
         {message.image && (
           <Image source={{ uri: message.image }} style={s.msgImage} resizeMode="cover" />
         )}
@@ -301,7 +330,8 @@ export default function NaviMessageBubble({
             />
           </View>
         )}
-      </Bubble>
+        </Bubble>
+      </TouchableOpacity>
     </View>
   );
 }
@@ -325,8 +355,14 @@ function makeStyles(t) {
       borderRadius: 26,
     },
     bubbleCompact: { paddingHorizontal: 14, paddingVertical: 12, borderRadius: 20 },
+
+    // The width caps sit on the touch wrapper, not on the bubble: nested against
+    // its own wrapper a second percentage would compound (88% of 88%) and quietly
+    // narrow every bubble in the thread.
+    naviTouch: { maxWidth: '88%' },
+    userTouch: { maxWidth: '82%' },
+
     naviBubble: {
-      maxWidth: '88%',
       borderBottomLeftRadius: 8,
       backgroundColor: sf.glass,
       borderWidth: StyleSheet.hairlineWidth * 2,
@@ -338,7 +374,6 @@ function makeStyles(t) {
       elevation: 2,
     },
     userBubble: {
-      maxWidth: '82%',
       borderBottomRightRadius: 8,
       shadowColor: sf.shadow,
       shadowOpacity: 0.4,

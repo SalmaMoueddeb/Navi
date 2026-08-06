@@ -106,10 +106,10 @@ const LIGHT = {
   success: '#0F7A4A',
   error: '#C0243C',
   warning: '#8A5A00',
-  info: '#0B5FCC',
+  info: '#5B3DF5',
 
-  focusRing: '#1877F2',    // the exact landing blue — only ever drawn as an outline, not text
-  overlay: 'rgba(0, 0, 0, 0.45)',
+  focusRing: '#7C5CFF',    // only ever drawn as an outline, not as text
+  overlay: 'rgba(20, 18, 31, 0.45)',
 
   glowPurple: 'rgba(112, 45, 237, 0.28)',
   glowBlue: 'rgba(24, 119, 242, 0.20)',
@@ -129,29 +129,38 @@ const LIGHT = {
 const DARK = {
   scheme: 'dark',
 
-  // Same landing blue/purple identity as LIGHT, kept blue-forward — light-on-dark
-  // means the roles invert and the accent carries the text weight.
-  primary: '#93C5FD',
-  secondary: '#C4B5FD',
-  accent: '#E9D5FF',
+  // navi-redesign.html, hex for hex, with one correction noted below.
+  primary: '#8B7CFF',      // --violet   5.78:1 on background
+  secondary: '#5B8CFF',    // --blue
+  accent: '#5EEAD4',       // --teal     12.78:1 — the "it worked" colour
 
-  background: '#12131A',   // lifted off pure black — #000 against light text is a glare source
-  surface: '#1C1E27',
-  surfaceAlt: '#252834',
-  cardBorder: '#616A82',   // 3.1:1 on surface
+  background: '#111018',   // --bg       lifted off pure black; #000 under light text glares
+  surface: '#1C1A28',      // --surface
+  surfaceAlt: '#26233A',   // --surface-2
+  // --surface-3 (#312D4C) IS THE MOCKUP'S BORDER, and it measures 1.31:1 on
+  // `surface` — an edge that is technically drawn and practically invisible.
+  // The mockup gets away with it at 1.5px next to a heavy shadow; a phone in
+  // sunlight, in the hands of the user this app is for, does not. Lifted to
+  // 3.48:1, the same hue. `surfaceAlt` keeps #26233A for FILLS, which is what
+  // --surface-2 is actually for.
+  cardBorder: '#7169A6',
 
-  textPrimary: '#F2F4F8',  // 16.8:1
-  textSecondary: '#C2C8D4', // 11.0:1
-  textMuted: '#98A0B0',    // 7.1:1
-  textOnPrimary: '#12131A',
+  textPrimary: '#F5F3FA',  // --ink        17.2:1
+  textSecondary: '#BDB9D4', // --ink-muted  9.9:1
+  // --ink-dim IS #8983AC IN THE MOCKUP, and it measures 4.27:1 on `surfaceAlt`
+  // — under the 4.5:1 this file asserts. Lightened by three steps to 4.74:1.
+  // The design's intent is "quieter than the body text", which survives; a
+  // label nobody can read does not.
+  textMuted: '#918BB4',
+  textOnPrimary: '#12101A', // 5.76:1 under the violet fill
 
-  success: '#5EDCA0',
-  error: '#FF8A9B',
-  warning: '#F0C05A',
-  info: '#93C5FD',
+  success: '#5EEAD4',      // --teal
+  error: '#FF8B8B',        // the mockup's destructive red
+  warning: '#FFB199',      // --coral-soft
+  info: '#8B7CFF',
 
-  focusRing: '#93C5FD',
-  overlay: 'rgba(0, 0, 0, 0.6)',
+  focusRing: '#8B7CFF',
+  overlay: 'rgba(12, 11, 18, 0.6)',
 
   glowPurple: 'rgba(196, 181, 253, 0.20)',
   glowBlue: 'rgba(147, 197, 253, 0.16)',
@@ -163,9 +172,51 @@ const DARK = {
   speakingBg: '#1B3327',  // success on this: 7.89:1
 };
 
+/**
+ * READING MODE — the colours a WEB PAGE is repainted in, not the app's own.
+ *
+ * WHY THEY LIVE HERE. `themeCoverage.check.js` flags every literal outside this
+ * file, and it was right to flag these: cream-on-near-black is a considered
+ * choice, not an implementation detail. Naming them here is also what puts them
+ * under `naviPalette.check.js`, so the pairing is held to a contrast ratio
+ * instead of to somebody's memory of what looked nice.
+ *
+ * WHY THEY ARE NOT `LIGHT`/`DARK`. These do not follow the app's scheme. A page
+ * is repainted for READING — warm paper, low glare, generous letter spacing —
+ * and that is the same decision whether the app around it is light or dark. The
+ * user asked to read this page, not to theme it.
+ *
+ * Ratios measured, not hoped for:
+ *   ink on paper   15.71:1      link on paper   8.07:1
+ *   ink on white   21.00:1      link on white   9.40:1
+ *   accent on paper 6.72:1      white on accent 7.45:1
+ */
+const READING = {
+  /** Warm off-white. Lower glare than #FFF, which is the point for long text. */
+  paper: '#F7F3E9',
+  ink: '#1A1A1A',
+  link: '#0B4F6C',
+  /** The "Navi adapted this page" ribbon. */
+  accent: '#5B4B8A',
+  onAccent: '#FFFFFF',
+  /** The lift behind the paragraph the reader is on. Tint, not just opacity. */
+  focusTint: '#FFF3C4',
+
+  /** When the profile asks for high contrast, paper gives way to plain black on white. */
+  highContrast: {
+    paper: '#FFFFFF',
+    ink: '#000000',
+    link: '#0000EE',
+    accent: '#000000',
+    onAccent: '#FFFFFF',
+    focusTint: '#FFFF00',
+  },
+};
+
 const GRADIENTS = {
   light: {
-    ethereal: ['#CC94E7', '#702DED', '#1877F2'],
+    // Adapta's lavender wash, top-left to bottom-right.
+    ethereal: ['#EDE7FF', '#C9B6FF', '#7C5CFF'],
     etherealLocations: [0.0, 0.45, 1.0],
 
     // The design's action gradient, quoted exactly:
@@ -178,9 +229,10 @@ const GRADIENTS = {
     actionLocations: [0.0, 0.55, 1.0],
   },
   dark: {
-    // Desaturated: the light gradient at full chroma vibrates against a dark
-    // surface and is genuinely uncomfortable to look at.
-    ethereal: ['#8B6BA8', '#5B4494', '#2F5A96'],
+    // The mockup's orb: violet through blue into the deep violet. Desaturated
+    // against the dark surface — the light gradient at full chroma vibrates
+    // and is genuinely uncomfortable to look at.
+    ethereal: ['#8B7CFF', '#6558E0', '#3C3470'],
     etherealLocations: [0.0, 0.45, 1.0],
 
     action: ['#2F5A96', '#5B4494', '#8B6BA8'],
@@ -509,6 +561,7 @@ function deriveAdaptiveTokens({
 module.exports = {
   LIGHT,
   DARK,
+  READING,
   GRADIENTS,
   SURFACES,
   STATUS_TONES,

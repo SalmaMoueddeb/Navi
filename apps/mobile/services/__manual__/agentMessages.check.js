@@ -25,6 +25,7 @@ const {
   actionStatusMessage,
   planFailureMessage,
   unreadPageMessage,
+  stallAskMessage,
 } = require('../calculations/agentMessages');
 
 let checks = 0;
@@ -187,6 +188,25 @@ check('ref inconnu never reaches the user', () => {
 check('friendly wait why passes through', () => {
   const why = 'Je ne trouve pas le champ sur cette page — nouvel essai';
   assert.equal(actionStatusMessage(why), why);
+});
+
+check('covered stall never invents Remplissez Chercher', () => {
+  const text = stallAskMessage({
+    reason: 'covered',
+    fieldLabel: 'Chercher',
+    lastActionType: 'click',
+  });
+  assert.ok(/masque|bandeau|cookies/i.test(text), text);
+  assert.ok(!/Remplissez/i.test(text), text);
+});
+
+check('type stall may still name the field', () => {
+  const text = stallAskMessage({
+    reason: 'repeat',
+    fieldLabel: 'Chercher',
+    lastActionType: 'type',
+  });
+  assert.ok(/Remplissez.*Chercher/i.test(text), text);
 });
 
 console.log(`\n${checks} checks passed`);

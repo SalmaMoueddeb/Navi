@@ -26,7 +26,6 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
-  Keyboard,
   Platform,
   ScrollView,
   StyleSheet,
@@ -35,16 +34,19 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { STATUS_COPY, toneColor } from '@/constants/naviAgentStatus';
 import { NaviFonts, NaviType } from '@/constants/naviFonts';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { tabBarClearancePx } from '@/lib/tabBarClearance';
 import {
   isAgentAwaitingUser,
   routeFor,
   submitUserTurn,
 } from '@/services/NaviBrowserConversation';
+import { useKeyboardOffset } from '@/hooks/useKeyboardOffset';
 import { claimComposer } from '@/services/naviComposerPresence';
 import { terminalActions } from '@/services/calculations/actionNarration';
 import { getMessages, isSending, subscribeMessages } from '@/services/naviChatSession';
@@ -63,6 +65,38 @@ function agentIsLive(agentState) {
   return status === 'running' || status === 'paused' || !!awaitingUser;
 }
 
+/** Stall / stuck / retry asks → show Oui-style chips. */
+function isBinaryAgentAsk(question) {
+  const q = String(question || '').toLowerCase();
+  if (!q) return false;
+  return (
+    /réessaie|reessaie|autrement|ne progresse|même action|besoin de vous|continuer/.test(
+      q
+    ) && /réessaie|reessaie|continuer|prêt|pret|main/.test(q)
+  );
+}
+
+function isFieldFillAsk(question) {
+  const q = String(question || '').toLowerCase();
+  return /remplissez|que faut-il|information|mettre dans|champ/.test(q);
+}
+
+async function readClipboardText() {
+  try {
+    const clip = require('expo-clipboard');
+    if (clip?.getStringAsync) return await clip.getStringAsync();
+  } catch {
+    /* optional */
+  }
+  try {
+    const { Clipboard } = require('react-native');
+    if (Clipboard?.getString) return await Clipboard.getString();
+  } catch {
+    /* optional */
+  }
+  return '';
+}
+
 export default function NaviChatDock({
   onOpenTask,
   agentState = null,
@@ -70,10 +104,13 @@ export default function NaviChatDock({
   onAgentPause,
   onAgentResume,
   onAgentDismiss,
+  /** Extra px above the tab bar so the dock does not cover BrowserScreen Adapter. */
+  chromeLift = 0,
 }) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
-  const { colors } = tokens;
+  const { colors, minTouchTarget } = tokens;
+  const insets = useSafeAreaInsets();
 
   const [expanded, setExpanded] = useState(false);
   // Chevron always wins: even when an answer is required, the user can collapse
@@ -82,7 +119,6 @@ export default function NaviChatDock({
   const [messages, setMessages] = useState(getMessages);
   const [busy, setBusy] = useState(isSending);
   const [input, setInput] = useState('');
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [listening, setListening] = useState(false);
   const [micNotice, setMicNotice] = useState(null);
   const scrollRef = useRef(null);
@@ -91,22 +127,10 @@ export default function NaviChatDock({
   const agentActive = agentIsActive(agentState);
   const live = agentIsLive(agentState);
 
-  // The sheet is absolutely positioned at bottom:0, which a KeyboardAvoidingView
-  // cannot lift — and BrowserScreen's browsing branch has no KAV to inherit, so
-  // adding one here would also mean adding one to a tree built without it.
-  // Tracking the keyboard and offsetting `bottom` keeps the fix inside the dock.
-  useEffect(() => {
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const onShow = Keyboard.addListener(showEvent, (e) =>
-      setKeyboardHeight(e.endCoordinates?.height || 0)
-    );
-    const onHide = Keyboard.addListener(hideEvent, () => setKeyboardHeight(0));
-    return () => {
-      onShow.remove();
-      onHide.remove();
-    };
-  }, []);
+  // The same hook the Navi tab uses. The overlap measurement below was written
+  // here first and moved out unchanged — one of the two composers being right
+  // and the other wrong is how this bug stayed hidden.
+  const keyboardHeight = useKeyboardOffset();
 
   useEffect(() => {
     const unsubscribe = subscribeMessages((next) => {
@@ -244,24 +268,108 @@ export default function NaviChatDock({
     }).start();
   }, [ratio, progress]);
 
+  const awaitingUserAnswer = !!agentState?.awaitingUser;
+  const isHandoff =
+    agentActive &&
+    agentState?.status === 'awaiting_user' &&
+    !awaitingUserAnswer;
+  const statusTitle = isHandoff
+    ? STATUS_COPY.awaiting_handoff?.title || 'Tout est prêt — à vous sur la page'
+    : awaitingUserAnswer
+      ? STATUS_COPY.awaiting_user?.title || 'Navi attend votre réponse'
+      : STATUS_COPY[agentState?.status]?.title;
+
+  const progressPrefix =
+    agentActive &&
+    agentState?.attempt != null &&
+    agentState?.attemptMax != null
+      ? `Tentative ${agentState.attempt}/${agentState.attemptMax}`
+      : null;
+
   const statusLine = agentActive
-    ? agentState.message || STATUS_COPY[agentState.status]?.title || 'Navi travaille…'
+    ? [
+        progressPrefix,
+        agentState.message || statusTitle || 'Navi travaille…',
+        agentState.progressHint && !agentState.message?.includes?.('Tentative')
+          ? agentState.progressHint
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' — ')
     : busy
       ? 'Navi écrit…'
       : lastNavi?.text || 'Parler à Navi';
 
-  const meta = agentActive ? STATUS_COPY[agentState.status] || STATUS_COPY.running : null;
+  const meta = agentActive
+    ? isHandoff
+      ? STATUS_COPY.awaiting_handoff || STATUS_COPY.awaiting_user
+      : STATUS_COPY[agentState.status] || STATUS_COPY.running
+    : null;
   const statusColor = meta ? toneColor(meta.tone, colors) : colors.primary;
   const showStepCounter =
     agentActive &&
     (agentState.status === 'running' || agentState.status === 'paused') &&
     typeof agentState.steps === 'number' &&
     agentState.stepBudget;
-  const awaitingUserAnswer = !!agentState?.awaitingUser;
+
+  const pendingQuestion = agentState?.question || agentState?.message || '';
+  const showBinaryChips =
+    awaitingUserAnswer && isBinaryAgentAsk(pendingQuestion);
+  const showPaste =
+    awaitingUserAnswer && isFieldFillAsk(pendingQuestion);
+
+  const pasteFromClipboard = useCallback(async () => {
+    const text = String((await readClipboardText()) || '').trim();
+    if (text) setInput(text);
+  }, []);
+
+  const renderCompactAnswer = () => (
+    <View style={s.compactComposer}>
+      <TextInput
+        style={s.compactInput}
+        value={input}
+        onChangeText={setInput}
+        onSubmitEditing={() => send(input)}
+        placeholder="Répondre…"
+        placeholderTextColor={colors.textMuted}
+        returnKeyType="send"
+      />
+      {showPaste ? (
+        <TouchableOpacity
+          style={[s.agentBtn, s.agentBtnSecondary, s.compactIconBtn]}
+          onPress={pasteFromClipboard}
+          accessibilityRole="button"
+          accessibilityLabel="Coller"
+        >
+          <Ionicons name="clipboard-outline" size={18} color={colors.textPrimary} />
+        </TouchableOpacity>
+      ) : null}
+      <TouchableOpacity
+        style={[s.sendBtn, !canSend && s.sendBtnOff, s.compactSend]}
+        onPress={() => send(input)}
+        disabled={!canSend}
+        accessibilityRole="button"
+        accessibilityLabel="Envoyer"
+      >
+        <Ionicons
+          name="arrow-up"
+          size={18}
+          color={canSend ? colors.textOnPrimary : colors.textMuted}
+        />
+      </TouchableOpacity>
+    </View>
+  );
+
+  // Same footprint as BrowserScreen / NaviTabBar — no double gap.
+  const tabBarClearance = tabBarClearancePx(minTouchTarget, insets.bottom);
+  const floatingBottom =
+    keyboardHeight > 0
+      ? keyboardHeight
+      : tabBarClearance + Math.max(0, chromeLift);
 
   const renderVoiceChrome = (floating) => (
     <View
-      style={floating ? [s.voiceBar, { bottom: keyboardHeight || (Platform.OS === 'ios' ? 88 : 68) }] : s.voiceChrome}
+      style={floating ? [s.voiceBar, { bottom: floatingBottom }] : s.voiceChrome}
     >
       {!floating ? <View style={s.dragHandle} accessibilityElementsHidden /> : null}
       <TouchableOpacity
@@ -275,7 +383,10 @@ export default function NaviChatDock({
         ) : (
           <Ionicons name="chatbubble-ellipses" size={18} color={colors.primary} />
         )}
-        <Text style={s.voiceStatusText} numberOfLines={1}>
+        <Text
+          style={s.voiceStatusText}
+          numberOfLines={awaitingUserAnswer || isHandoff ? 3 : 1}
+        >
           {statusLine}
         </Text>
         {showStepCounter ? (
@@ -333,14 +444,37 @@ export default function NaviChatDock({
       {agentActive && live ? (
         <View style={s.agentActions}>
           {awaitingUserAnswer ? (
+            <>
+              {showBinaryChips ? (
+                <TouchableOpacity
+                  style={[s.agentBtn, s.agentBtnPrimary]}
+                  onPress={() => submitUserTurn('oui', {})}
+                  accessibilityRole="button"
+                  accessibilityLabel="Réessaie autrement"
+                >
+                  <Ionicons name="refresh" size={16} color={colors.textOnPrimary} />
+                  <Text style={s.agentBtnPrimaryText}>Réessaie autrement</Text>
+                </TouchableOpacity>
+              ) : null}
+              <TouchableOpacity
+                style={[s.agentBtn, s.agentBtnSecondary]}
+                onPress={onAgentStop}
+                accessibilityRole="button"
+                accessibilityLabel="Continuer moi-même"
+              >
+                <Ionicons name="hand-left" size={16} color={colors.textPrimary} />
+                <Text style={s.agentBtnSecondaryText}>Continuer moi-même</Text>
+              </TouchableOpacity>
+            </>
+          ) : isHandoff ? (
             <TouchableOpacity
-              style={[s.agentBtn, s.agentBtnSecondary]}
-              onPress={onAgentStop}
+              style={[s.agentBtn, s.agentBtnPrimary]}
+              onPress={onAgentDismiss}
               accessibilityRole="button"
-              accessibilityLabel="Continuer moi-même"
+              accessibilityLabel="Continuer sur la page"
             >
-              <Ionicons name="hand-left" size={16} color={colors.textPrimary} />
-              <Text style={s.agentBtnSecondaryText}>Continuer moi-même</Text>
+              <Ionicons name="checkmark" size={16} color={colors.textOnPrimary} />
+              <Text style={s.agentBtnPrimaryText}>C’est noté</Text>
             </TouchableOpacity>
           ) : (
             <>
@@ -385,7 +519,7 @@ export default function NaviChatDock({
         style={[
           s.bigMic,
           listening && s.bigMicActive,
-          agentActive && live && !awaitingUserAnswer && s.bigMicCompact,
+          s.bigMicCompact,
         ]}
         onPress={toggleMic}
         accessibilityRole="button"
@@ -394,13 +528,15 @@ export default function NaviChatDock({
       >
         <Ionicons
           name={listening ? 'radio-outline' : 'mic'}
-          size={agentActive && live && !awaitingUserAnswer ? 22 : 28}
+          size={22}
           color={colors.textOnPrimary}
         />
-        {!(agentActive && live && !awaitingUserAnswer) ? (
-          <Text style={s.bigMicLabel}>{listening ? 'J’écoute…' : 'Parler à Navi'}</Text>
-        ) : null}
+        <Text style={s.bigMicLabel} numberOfLines={1}>
+          {listening ? 'J’écoute…' : 'Parler'}
+        </Text>
       </TouchableOpacity>
+
+      {floating && awaitingUserAnswer ? renderCompactAnswer() : null}
 
       {micNotice ? (
         <Text style={s.micNotice} accessibilityLiveRegion="polite">
@@ -415,7 +551,16 @@ export default function NaviChatDock({
   }
 
   return (
-    <View style={[s.sheet, { bottom: keyboardHeight }]}>
+    <View
+      style={[
+        s.sheet,
+        {
+          bottom: keyboardHeight,
+          // Keep the composer in the remaining viewport above the keyboard.
+          maxHeight: keyboardHeight > 0 ? '38%' : '45%',
+        },
+      ]}
+    >
       {renderVoiceChrome(false)}
 
       <ScrollView
@@ -423,6 +568,7 @@ export default function NaviChatDock({
         style={s.transcript}
         contentContainerStyle={s.transcriptContent}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="interactive"
       >
         {messages.length === 0 ? (
           <Text style={s.empty}>
@@ -439,12 +585,24 @@ export default function NaviChatDock({
               onReject={() => send('non')}
               onPickOption={(option) => send(option)}
               onOpenTask={onOpenTask}
+              onMessageSelect={(text) => {
+                setInput(text);
+                if (!expanded && !needsAnswer) {
+                  setExpanded(true);
+                  setUserCollapsed(false);
+                }
+              }}
             />
           ))
         )}
       </ScrollView>
 
-      <View style={s.composer}>
+      <View
+        style={[
+          s.composer,
+          keyboardHeight > 0 ? { paddingBottom: 8 } : null,
+        ]}
+      >
         <TextInput
           style={s.input}
           value={input}
@@ -454,7 +612,21 @@ export default function NaviChatDock({
           placeholderTextColor={colors.textMuted}
           returnKeyType="send"
           multiline
+          onFocus={() => {
+            setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 80);
+          }}
         />
+        {showPaste ? (
+          <TouchableOpacity
+            style={[s.agentBtn, s.agentBtnSecondary, s.compactIconBtn]}
+            onPress={pasteFromClipboard}
+            accessibilityRole="button"
+            accessibilityLabel="Coller"
+          >
+            <Ionicons name="clipboard-outline" size={18} color={colors.textPrimary} />
+            <Text style={s.agentBtnSecondaryText}>Coller</Text>
+          </TouchableOpacity>
+        ) : null}
         <TouchableOpacity
           style={[s.sendBtn, !canSend && s.sendBtnOff]}
           onPress={() => send(input)}
@@ -517,8 +689,8 @@ function makeStyles(t) {
     },
     dragHandle: {
       alignSelf: 'center',
-      width: 36,
-      height: 4,
+      width: 32,
+      height: 3,
       borderRadius: 2,
       backgroundColor: sf.barIdle,
       marginTop: 8,
@@ -533,7 +705,7 @@ function makeStyles(t) {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
-      gap: 10,
+      gap: 8,
     },
     bigMicCompact: {
       minHeight: Math.max(tap, 44),
@@ -669,6 +841,33 @@ function makeStyles(t) {
       fontFamily: NaviFonts.regular,
       fontSize: font(13),
       color: c.textMuted,
+    },
+    compactComposer: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      paddingHorizontal: 12,
+      paddingTop: 8,
+      paddingBottom: 4,
+    },
+    compactInput: {
+      flex: 1,
+      minHeight: Math.min(tap, 40),
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderRadius: 14,
+      backgroundColor: c.surfaceAlt,
+      color: c.textPrimary,
+      fontSize: font(14),
+    },
+    compactIconBtn: {
+      minHeight: Math.min(tap, 40),
+      paddingHorizontal: 10,
+    },
+    compactSend: {
+      width: Math.min(tap, 40),
+      height: Math.min(tap, 40),
+      borderRadius: 20,
     },
   });
 }

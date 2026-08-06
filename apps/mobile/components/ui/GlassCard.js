@@ -33,7 +33,7 @@ import { BlurView } from 'expo-blur';
 import { Platform, StyleSheet, View } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 
 const DEPTHS = {
   soft: { fill: 'glassSoft', border: 'glassSoftBorder', intensity: 18 },

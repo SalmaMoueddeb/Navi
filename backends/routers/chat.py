@@ -78,6 +78,72 @@ def _mistral_client():
     return make_client(config.get_agent_key("chat"))
 
 
+def _emit_reply_delta(
+    delta: str,
+    *,
+    buffer_for_clamp: bool,
+    reply_chunks: list[str],
+):
+    """Yield an SSE token, or buffer when denial clamp needs the full reply."""
+    if not delta:
+        return
+    if buffer_for_clamp:
+        reply_chunks.append(delta)
+        return
+    yield _sse("token", {"text": delta})
+
+
+def _stream_chat_reply(messages, buffer_for_clamp: bool, reply_chunks: list[str]):
+    """
+    Stream via OpenRouter Flash → Kimi, then Mistral.
+    """
+    try:
+        import openrouter_client
+    except ImportError:
+        openrouter_client = None  # type: ignore
+
+    if openrouter_client is not None and openrouter_client.openrouter_configured():
+        for label, model_fn in (
+            ("openrouter_flash", openrouter_client.openrouter_model_flash),
+            ("openrouter_kimi", openrouter_client.openrouter_model_kimi),
+        ):
+            try:
+                print("[chat] provider", {"provider": label})
+                for delta in openrouter_client.stream_chat(
+                    messages, max_tokens=1024, model=model_fn()
+                ):
+                    yield from _emit_reply_delta(
+                        delta,
+                        buffer_for_clamp=buffer_for_clamp,
+                        reply_chunks=reply_chunks,
+                    )
+                return
+            except Exception as or_exc:  # noqa: BLE001
+                print(
+                    f"[chat] {label} failed, trying next: "
+                    f"{type(or_exc).__name__}: {or_exc}"
+                )
+                reply_chunks.clear()
+
+    client = _mistral_client()
+    from mistral_client import mistral_slot
+
+    print("[chat] provider", {"provider": "mistral"})
+    with mistral_slot():
+        stream = client.chat.stream(
+            model=config.CHAT_MODEL, messages=messages, max_tokens=1024
+        )
+        for chunk in stream:
+            delta = getattr(chunk.data.choices[0].delta, "content", None)
+            if not delta:
+                continue
+            yield from _emit_reply_delta(
+                delta,
+                buffer_for_clamp=buffer_for_clamp,
+                reply_chunks=reply_chunks,
+            )
+
+
 def _analyse_conversation(turn: ChatTurn, profile: dict) -> Optional[dict]:
     """Agent 3. Never fatal: a failed analysis must not cost the user a reply."""
     try:
@@ -175,6 +241,8 @@ PAGE_CONTEXT_KEYS = (
     # Session follow-up hint (last search). Injected by the chat route when the
     # client sends session_context — never trusted as page content.
     "session_context",
+    # Last chat turns (role + text) for follow-up / site-switch awareness.
+    "recent_turns",
 )
 PAGE_CONTEXT_LIST_CAP = 20
 PAGE_CONTEXT_FIELD_KEYS = ("name", "type", "label", "required")
@@ -246,6 +314,17 @@ def _sanitize_page_context(raw: Optional[dict]) -> Optional[dict]:
                     continue
                 fields.append({k: field[k] for k in PAGE_CONTEXT_FIELD_KEYS if k in field})
             clean[key] = fields
+        elif key == "recent_turns":
+            turns = []
+            if isinstance(value, list):
+                for turn in value[:8]:
+                    if not isinstance(turn, dict):
+                        continue
+                    role = str(turn.get("role") or "user")[:20]
+                    text = str(turn.get("text") or "").strip()[:200]
+                    if text:
+                        turns.append({"role": role, "text": text})
+            clean[key] = turns
         elif key == "session_context":
             clean[key] = str(value)[:1500]
         else:
@@ -509,6 +588,14 @@ async def _stream_turn(
                         ),
                         "short_circuit": web_task.get("status")
                         in ("feasible", "needs_clarification"),
+                        # HOP 2 OF THE GOAL PLUMBING. The SSE ships the whole
+                        # dict, so these survive by construction — but this is
+                        # the first place the goal is observable, and a zero
+                        # here means Agent 5 produced nothing rather than that
+                        # something downstream dropped it. Worth being able to
+                        # tell those apart from one log line.
+                        "sub_goals": len(web_task.get("sub_goals") or []),
+                        "has_user_goal": bool(web_task.get("user_goal")),
                     },
                     ensure_ascii=False,
                 ),
@@ -539,30 +626,8 @@ async def _stream_turn(
     buffer_for_clamp = _looks_like_web_task(analysis, turn.message, page_context)
     reply_chunks: list[str] = []
     try:
-        client = _mistral_client()
-        # THE ONE CALL THE CONCURRENCY GATE CANNOT WRAP.
-        #
-        # `mistral_client` queues `chat.complete` transparently, so the six
-        # agents that use it are covered without knowing. Streaming is different:
-        # `chat.stream` returns immediately and the work happens while this loop
-        # consumes the generator, so a wrapper around the call would release the
-        # slot before a single token had arrived. Held across the iteration
-        # instead — this is a long-lived slot, and that is correct: the model is
-        # busy for the whole of it.
-        from mistral_client import mistral_slot
-
-        with mistral_slot():
-            stream = client.chat.stream(
-                model=config.CHAT_MODEL, messages=messages, max_tokens=1024
-            )
-            for chunk in stream:
-                delta = getattr(chunk.data.choices[0].delta, "content", None)
-                if not delta:
-                    continue
-                if buffer_for_clamp:
-                    reply_chunks.append(delta)
-                else:
-                    yield _sse("token", {"text": delta})
+        for event in _stream_chat_reply(messages, buffer_for_clamp, reply_chunks):
+            yield event
     except Exception as exc:  # noqa: BLE001
         yield _sse("error", {"message": f"Le modèle est indisponible : {exc}"})
         yield _sse("done", {"session_id": turn.session_id, "current_state_saved": bool(analysis)})

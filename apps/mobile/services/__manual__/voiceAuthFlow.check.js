@@ -80,10 +80,19 @@ check('every step that asks also listens', () => {
 
 // --- the password ----------------------------------------------------------
 
-check('the password listens like email (cloud STT OK)', () => {
+check('the password is recognised ON DEVICE', () => {
+  // REVERSED DELIBERATELY. This used to assert `onDevice: false` — "listens
+  // like email, cloud STT OK" — which meant the spoken secret was uploaded for
+  // recognition and its text was then POSTed to a server LLM by
+  // `correctAuthField`, in a backend whose docstring promises it never accepts
+  // password audio and never logs password contents.
+  //
+  // The trade the old decision made was accuracy for privacy. It is no longer a
+  // trade: `spokenToPassword` now does the whole normalisation locally, which
+  // is all the cloud path was buying.
   const step = nextStep({ mode: 'login', values: { email: 'a@b.co' } });
   assert.strictEqual(step.field, 'password');
-  assert.strictEqual(step.onDevice, false);
+  assert.strictEqual(step.onDevice, true);
   assert.strictEqual(step.secret, true);
 });
 
@@ -167,8 +176,16 @@ check('spoken French digits become a compact PIN', () => {
   assert.ok(!confirm.includes('7'), confirm);
 });
 
-check('mixed letter passwords keep letters and compact digits', () => {
-  assert.strictEqual(spokenToPassword('soleil 2 0 2 4'), 'soleil 2024');
+check('a mixed password has no space in it', () => {
+  // CHANGED DELIBERATELY: this asserted 'soleil 2024', with a space.
+  //
+  // That space came from the old all-or-nothing rule — digits were only joined
+  // when the WHOLE utterance was numeric, so a letter anywhere left everything
+  // space-separated. Nobody dictating `soleil2024` means to include a space,
+  // and the resulting password silently did not match the one they had set.
+  // A space is now only produced by saying « espace ».
+  assert.strictEqual(spokenToPassword('soleil 2 0 2 4'), 'soleil2024');
+  assert.strictEqual(spokenToPassword('soleil espace 2024'), 'soleil 2024');
 });
 
 check('an address dictated with separators survives', () => {
@@ -203,6 +220,71 @@ check('confirmation accepts how people actually answer', () => {
   for (const no of ['non', 'pas du tout', 'recommence', '']) {
     assert.strictEqual(isAffirmative(no), false, no);
   }
+});
+
+// --- dictated passwords: numbers, symbols, case ----------------------------
+//
+// WHAT WAS WRONG. `FR_DIGIT_WORDS` stopped at « neuf », and conversion only
+// happened when the WHOLE utterance was numeric. So « soleil deux mille
+// vingt-quatre » — soleil2024, about as common a password shape as exists —
+// was typed into the field as those words, and the user found out at a failed
+// login. Spoken symbols and « majuscule » were handled only by the server
+// prompt, which is the thing this work removes from the password path.
+
+check('THE COMMON SHAPE: a word plus a spoken year', () => {
+  assert.strictEqual(
+    spokenToPassword('mon mot de passe est soleil deux mille vingt-quatre'),
+    'soleil2024'
+  );
+});
+
+check('spoken digits are a SEQUENCE, not a sum', () => {
+  // « un deux trois quatre » is 1234. A single composition rule makes it 10.
+  assert.strictEqual(spokenToPassword('un deux trois quatre'), '1234');
+  assert.strictEqual(spokenToPassword('zero sept huit neuf'), '0789');
+});
+
+check('spoken numbers above nine are composed', () => {
+  assert.strictEqual(spokenToPassword('quarante-deux'), '42');
+  assert.strictEqual(spokenToPassword('soixante-quinze'), '75');
+  assert.strictEqual(spokenToPassword('quinze'), '15');
+  assert.strictEqual(spokenToPassword('cent vingt trois'), '123');
+});
+
+check('spoken symbols and case markers are applied', () => {
+  assert.strictEqual(spokenToPassword('majuscule S oleil tiret neuf'), 'Soleil-9');
+  assert.strictEqual(spokenToPassword('soleil tiret bas neuf'), 'soleil_9');
+  // Two-word symbols must beat their one-word prefix: « tiret bas » is _, not -.
+  assert.ok(!spokenToPassword('soleil tiret bas neuf').includes('-'));
+});
+
+check('THE ARTICLE GUARD: « un » before a word is French, not a digit', () => {
+  // The case the old all-or-nothing rule existed to protect.
+  const out = spokenToPassword('un mot de passe long');
+  assert.ok(!out.startsWith('1'), 'must not become 1motdepasselong');
+});
+
+check('a mis-hearing is surfaced by length, not rejected', () => {
+  // A minimum length was tried here and reverted: rejecting a short hearing is
+  // indistinguishable, to the user, from rejecting their actual password.
+  // `passwordLengthConfirm` is the safeguard — it says how many characters were
+  // heard, before anything is submitted.
+  assert.strictEqual(looksUsable('password', 'a'), true);
+  assert.ok(/1\s*caract/i.test(passwordLengthConfirm('a')));
+  assert.ok(/10\s*caract/i.test(passwordLengthConfirm('soleil2024')));
+});
+
+check('THE PRIVACY RULE: the password step never leaves the device', () => {
+  const step = nextStep({ mode: 'login', values: { email: 'a@b.c' } });
+  assert.strictEqual(step.field, 'password');
+  assert.strictEqual(step.onDevice, true, 'secret audio must not go to cloud STT');
+  assert.strictEqual(step.readBack, false, 'and must never be spoken back');
+});
+
+check('non-secret fields still use cloud STT', () => {
+  const step = nextStep({ mode: 'login', values: {} });
+  assert.strictEqual(step.field, 'email');
+  assert.strictEqual(step.onDevice, false);
 });
 
 console.log(`\n${checks} checks passed`);

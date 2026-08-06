@@ -230,10 +230,13 @@ function RootNavigator() {
       // STT correction before intent routing (welcome / auth / app).
       if (trimmed) {
         try {
-          trimmed = await correctUtterance(trimmed, {
+          // `.text` — `correctUtterance` now reports whether correction
+          // actually ran, so a timeout stops looking like a clean transcript.
+          const correction = await correctUtterance(trimmed, {
             context: { step: current },
             timeoutMs: 4000,
           });
+          trimmed = correction.text;
         } catch {
           // Keep original.
         }
@@ -396,10 +399,14 @@ function RootNavigator() {
       ) : null}
 
       {/* Wake + mic on every step; conversation loop only in the main app. */}
+      {/* Engine always, button only where there is no docked mic.
+          The Navigation tab docks its own into the bottom bar; a second
+          floating one there is the overlay that covered the composer. */}
       <NaviFloatingMic
         style={{}}
         onVoiceResult={handleGlobalVoice}
         enableConversation={step === 'app'}
+        headless={step === 'app'}
       />
       <VoiceStatusIndicator />
     </>

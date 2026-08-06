@@ -33,6 +33,38 @@
 const REPEAT_ACTION_LIMIT = 2;
 
 /**
+ * Host + path for navigate identity (no query/hash — those can carry secrets
+ * and churn). Used so two navigates to the same Wikipedia article collide,
+ * while home vs article do not.
+ */
+function navigateUrlKey(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  try {
+    const withScheme = /^[a-z]+:\/\//i.test(raw) ? raw : `https://${raw}`;
+    const u = new URL(withScheme);
+    const host = u.hostname.replace(/^www\./i, '').toLowerCase();
+    let path = u.pathname || '/';
+    if (path.length > 1 && path.endsWith('/')) path = path.slice(0, -1);
+    return `${host}${path}`;
+  } catch {
+    return raw
+      .toLowerCase()
+      .replace(/^[a-z]+:\/\//, '')
+      .replace(/^www\./, '')
+      .split(/[?#]/)[0]
+      .replace(/\/$/, '');
+  }
+}
+
+/** True when both URLs point at the same host+path (ignoring www / trailing /). */
+function urlsMatch(a, b) {
+  const ka = navigateUrlKey(a);
+  const kb = navigateUrlKey(b);
+  return !!ka && !!kb && ka === kb;
+}
+
+/**
  * A stable identity for an action.
  *
  * THE TYPED LENGTH, NOT THE TYPED TEXT. Two different queries that happen to be
@@ -41,11 +73,17 @@ const REPEAT_ACTION_LIMIT = 2;
  * into a value that is logged and compared. The false-positive costs one
  * clarifying question; the alternative leaks what someone typed.
  *
+ * Navigate includes host+path so reloading the same page is a repeat, while
+ * going from `/wiki/` to `/wiki/Rome` is a new action.
+ *
  * `null` and `undefined` refs collapse to the same key, which is correct: a
  * page-level action like `scroll` has no target to distinguish.
  */
 function actionKey(action) {
   if (!action || typeof action !== 'object' || !action.type) return '';
+  if (action.type === 'navigate') {
+    return `navigate|${navigateUrlKey(action.url)}|0`;
+  }
   const value = action.type === 'type' ? action.text : action.value;
   const size = typeof value === 'string' ? value.length : 0;
   return `${action.type}|${action.ref ?? ''}|${size}`;
@@ -90,6 +128,8 @@ function countsAsProgress(result, repeats) {
 
 module.exports = {
   actionKey,
+  navigateUrlKey,
+  urlsMatch,
   trackRepeat,
   countsAsProgress,
   REPEAT_ACTION_LIMIT,

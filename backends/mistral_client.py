@@ -192,18 +192,48 @@ _AGENT_KEY_ENV = {
     "chat": "CHAT_API_KEY",
 }
 
+# Extension pool — separate workspace from mobile. Falls back to EXT_MISTRAL then
+# the mobile slot / shared key so a half-configured deploy still boots.
+_EXT_AGENT_KEY_ENV = {
+    "agent3": "EXT_AGENT3_API_KEY",
+    "agent4": "EXT_AGENT4_API_KEY",
+    "agent5": "EXT_AGENT5_API_KEY",
+    "agent6": "EXT_AGENT6_API_KEY",
+    "agent8": "EXT_AGENT8_API_KEY",
+    "chat": "EXT_CHAT_API_KEY",
+}
 
-def agent_key(slot):
+
+def agent_key(slot, client=None):
     """
     The API key for one agent, falling back to the shared `MISTRAL_API_KEY`.
 
-    An unknown slot falls back rather than raising: a missing key is already
-    handled by `make_client`, and crashing a route over a typo in a slot name
-    would be a worse failure than the one it reports.
+    When `client` is "extension" (or request context says so), prefer EXT_* keys
+    so the web extension does not burn the mobile quota.
 
-    NEVER LOG THE RETURN VALUE — log the slot name. Attribution is the entire
-    reason the slots exist, and a key in a log is a key that has leaked.
+    NEVER LOG THE RETURN VALUE — log the slot name.
     """
+    who = client
+    if who is None:
+        try:
+            from navi_client import get_navi_client
+
+            who = get_navi_client()
+        except Exception:  # noqa: BLE001
+            who = "mobile"
+    who = (who or "mobile").lower()
+
+    if who == "extension":
+        ext_name = _EXT_AGENT_KEY_ENV.get(slot)
+        if ext_name:
+            specific = os.getenv(ext_name)
+            if specific and specific.strip():
+                return specific
+        shared_ext = os.getenv("EXT_MISTRAL_API_KEY")
+        if shared_ext and shared_ext.strip():
+            return shared_ext
+        # Fall through to mobile keys if extension pool is empty.
+
     env_name = _AGENT_KEY_ENV.get(slot)
     if env_name:
         specific = os.getenv(env_name)

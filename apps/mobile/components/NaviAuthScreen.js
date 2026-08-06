@@ -26,7 +26,7 @@ import {
 import { isNegative, markVoicePreferred } from '@/services/naviVoiceSession';
 import { correctAuthField } from '@/services/voice/correctUtterance';
 import { NaviFonts, NaviType } from '@/constants/naviFonts';
-import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import NaviOrb from './ui/NaviOrb';
 import NaviScreenBackground from './ui/NaviScreenBackground';
 import naviVoice from './NaviVoice';
@@ -263,7 +263,20 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
             ? spokenToPassword(heard.text)
             : String(heard.text || '').trim();
 
-      if (heard.ok && value) {
+      // THE PASSWORD NEVER LEAVES THE PHONE.
+      //
+      // This used to send every field, including `password`, to
+      // `/api/v1/voice/correct` — so the secret the user had just spoken was
+      // POSTed to a server LLM, in a file whose own docstring promises it never
+      // accepts password audio and never logs password contents.
+      //
+      // `spokenToPassword` above now does deterministically what that prompt
+      // claimed to do — digits, tens, « deux mille vingt-quatre », spoken
+      // symbols, « majuscule X » — so there is nothing left to gain from the
+      // round trip, and two implementations of one normalisation would drift.
+      const isSecret = step.field === 'password';
+
+      if (heard.ok && value && !isSecret) {
         try {
           const corrected = await correctAuthField(step.field, heard.text, {
             timeoutMs: 4000,
@@ -271,8 +284,6 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
           if (corrected) {
             if (step.field === 'email') {
               value = spokenToEmail(corrected) || value;
-            } else if (step.field === 'password') {
-              value = spokenToPassword(corrected) || value;
             } else {
               value = String(corrected).trim() || value;
             }

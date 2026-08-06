@@ -33,10 +33,28 @@ import { agentDebug } from '@/services/calculations/naviAgentDebug';
 import { frenchTaskLabel } from '@/services/calculations/taskLabels';
 import { getNaviContextManager } from '@/services/NaviContextManager';
 import { productsFromResultSample } from '@/services/calculations/productFilters';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+
+const STORAGE_KEY = '@navi_chat_messages';
 
 let service = null;
 let messages = [];
 let inFlight = false;
+
+// Load persisted messages asynchronously
+AsyncStorage.getItem(STORAGE_KEY).then((data) => {
+  if (data) {
+    try {
+      const parsed = JSON.parse(data);
+      if (Array.isArray(parsed) && messages.length === 0) {
+        messages = parsed;
+        notify();
+      }
+    } catch (e) {
+      console.warn('Failed to load chat history', e);
+    }
+  }
+});
 
 /** Matches chat replies that falsely claim Navi cannot browse. */
 const NAV_DENIAL_RE =
@@ -159,6 +177,21 @@ export function getMessages() {
   return messages;
 }
 
+/**
+ * Last N transcript turns for Agent 5 / Agent 8 session awareness.
+ * Role + clipped text only — no images, no webTask blobs.
+ */
+export function getRecentTurns(limit = 6) {
+  const max = Math.max(1, Math.min(12, Number(limit) || 6));
+  return messages
+    .filter((m) => m && (m.role === 'user' || m.role === 'navi') && m.text)
+    .slice(-max)
+    .map((m) => ({
+      role: m.role === 'navi' ? 'navi' : 'user',
+      text: String(m.text).replace(/\s+/g, ' ').trim().slice(0, 200),
+    }));
+}
+
 /** True while a reply is streaming. Both surfaces must respect it. */
 export function isSending() {
   return inFlight;
@@ -172,6 +205,8 @@ export function subscribeMessages(listener) {
 function setMessages(next) {
   messages = next;
   notify();
+  // Persist asynchronously without blocking
+  AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => {});
 }
 
 /** Append a message and return its index, so the caller can update it later. */
@@ -347,7 +382,31 @@ export function reportAgentOutcome(result, { task = null, pageContext = null } =
   // so the floating sheet and the conversation can never describe the same run
   // differently. Null means this status should say nothing — `stopped` is the
   // user having pressed "Reprendre la main".
-  const text = transcriptFor(result.status, { site, message: result.message });
+  // Prefer the agent's history-based flag — step count alone includes failed
+  // attempts and would soften a true cold failure.
+  const hadProgress = result.hadProgress === true;
+
+  // WHAT THE RUN ACTUALLY FOUND, so a `budget` or `stuck` ending reports the
+  // task rather than the step counter. Agent 6's reading of the page is
+  // preferred over `result_sample`: it is the model's answer to "what are the
+  // results here", where the sample is whatever link labels the snapshot
+  // happened to carry. Both are already on hand — neither costs a call.
+  const findings =
+    result.goalProgress?.result_items?.length
+      ? result.goalProgress.result_items
+      : (pageContext?.result_sample || []).map((item) =>
+          typeof item === 'string' ? { title: item } : item
+        );
+
+  const text = transcriptFor(result.status, {
+    site,
+    message: result.message,
+    hadProgress,
+    findings,
+    // Names the one step that was left, so "je n'ai pas pu aller plus loin"
+    // says what "plus loin" would have been.
+    subGoals: result.subGoals || task?.sub_goals || null,
+  });
   if (!text) return;
 
   const ctx = getNaviContextManager();
@@ -403,4 +462,5 @@ export function resetChatSession() {
   service?.reset();
   inFlight = false;
   setMessages([]);
+  AsyncStorage.removeItem(STORAGE_KEY).catch(() => {});
 }

@@ -19,12 +19,14 @@ from routers import voice as voice_router  # noqa: E402
 def test_parse_bias_defaults():
     bias = voice_router._parse_bias(None)
     assert "Navi" in bias
+    assert "HeyNavi" in bias
     assert "med.tn" in bias
+    assert all(" " not in w and "," not in w for w in bias)
 
 
 def test_parse_bias_json():
-    bias = voice_router._parse_bias('["foo","bar"]')
-    assert bias == ["foo", "bar"]
+    bias = voice_router._parse_bias('["foo","bar","Hey Navi"]')
+    assert bias == ["foo", "bar", "HeyNavi"]
 
 
 def test_transcribe_rejects_password_purpose():
