@@ -5,10 +5,10 @@ import { submitUserTurn } from '@/services/NaviBrowserConversation';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { admitTask } from '@/services/calculations/agentGuards';
 import {
-    getMessages,
-    isSending,
-    resetChatSession,
-    subscribeMessages,
+  getMessages,
+  isSending,
+  resetChatSession,
+  subscribeMessages,
 } from '@/services/naviChatSession';
 import { offerTask } from '@/services/naviTaskHandoff';
 import { Ionicons } from '@expo/vector-icons';
@@ -17,17 +17,17 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    ActionSheetIOS,
-    Alert,
-    Animated, Easing,
-    Image,
-    KeyboardAvoidingView, PanResponder, Platform,
-    ScrollView,
-    StatusBar,
-    StyleSheet,
-    Text, TextInput, TouchableOpacity,
-    useWindowDimensions,
-    View,
+  ActionSheetIOS,
+  Alert,
+  Animated, Easing,
+  Image,
+  Keyboard, PanResponder, Platform,
+  ScrollView,
+  StatusBar,
+  StyleSheet,
+  Text, TextInput, TouchableOpacity,
+  useWindowDimensions,
+  View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import NaviMessageBubble from './NaviMessageBubble';
@@ -36,6 +36,15 @@ import GlassCard from './ui/GlassCard';
 import NaviChip from './ui/NaviChip';
 import NaviOrb from './ui/NaviOrb';
 import NaviScreenBackground from './ui/NaviScreenBackground';
+
+/**
+ * How much room the floating dock needs above wherever it is anchored, so the
+ * last message is never left underneath it. Split in two because the chip row
+ * only exists on an empty thread — folding it into one number left a strip of
+ * dead scroll at the end of every conversation.
+ */
+const COMPOSER_CLEARANCE = 150;
+const CHIPS_CLEARANCE = 54;
 
 // ── Pinch-to-zoom for the conversation ─────
 // Scaling the TEXT rather than transform-scaling the view: a transform would
@@ -87,7 +96,48 @@ export default function NaviIntakeScreen() {
   const insets = useSafeAreaInsets();
   const tabBarHeight = Math.max(72, tokens.minTouchTarget + 28);
   const tabBarSpace = tabBarHeight + Math.max(insets.bottom, 14) + 14;
-  const s = useMemo(() => makeStyles(tokens, tabBarSpace), [tokens, tabBarSpace]);
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
+
+  /**
+   * Lift the composer over the keyboard.
+   *
+   * A `KeyboardAvoidingView` cannot do this job here, which is why the one that
+   * used to wrap this screen had no effect. The dock below is `position:
+   * absolute`, and Yoga resolves an absolute child's `bottom` against its
+   * parent's border box — padding is not part of that measurement, so
+   * `behavior="padding"` moves everything on the screen except the one element
+   * that needs to move. `NaviChatDock` hit the same wall and settled on
+   * tracking the keyboard directly; this is that approach.
+   */
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  useEffect(() => {
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const onShow = Keyboard.addListener(showEvent, (e) =>
+      setKeyboardHeight(e.endCoordinates?.height || 0)
+    );
+    const onHide = Keyboard.addListener(hideEvent, () => setKeyboardHeight(0));
+    return () => {
+      onShow.remove();
+      onHide.remove();
+    };
+  }, []);
+
+  // Where the dock sits above the bottom of the screen. With the keyboard up the
+  // tab bar is behind it, so its clearance would only open a gap — anchor to the
+  // keyboard instead. The scroll padding is derived from the same number, or the
+  // newest reply ends up underneath the composer that just rose over it.
+  const dockBottom = keyboardHeight > 0 ? keyboardHeight + 10 : Math.max(10, tabBarSpace + 10);
+  const bodyPadBottom = dockBottom + COMPOSER_CLEARANCE + (messages.length === 0 ? CHIPS_CLEARANCE : 0);
+
+  // Growing that padding makes room at the end of the thread but does not move
+  // the viewport, so the reply the user was reading would simply end up behind
+  // the risen dock. Follow it down.
+  useEffect(() => {
+    if (keyboardHeight <= 0) return undefined;
+    const timer = setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 150);
+    return () => clearTimeout(timer);
+  }, [keyboardHeight]);
 
   // One orb, four states, driven by what the screen already knows. The design
   // makes the orb the primary status channel — but it is never the only one:
@@ -344,8 +394,11 @@ export default function NaviIntakeScreen() {
 
   const handleVoicePress = useCallback(async () => {
     if (listening) {
-      naviVoice.stopDictation();
+      // Stop means stop. `stopDictation` would still deliver the partial through
+      // `onFinal`, i.e. send a message the user just cancelled.
+      naviVoice.abortListening();
       setListening(false);
+      setInputText('');
       return;
     }
 
@@ -412,7 +465,7 @@ export default function NaviIntakeScreen() {
   );
 
   return (
-    <KeyboardAvoidingView style={s.container} behavior={Platform.OS === 'ios' ? 'padding' : undefined} keyboardVerticalOffset={90}>
+    <View style={s.container}>
       {/* Follows the scheme, or dark mode renders black status text on a black
           bar and the top of the screen looks empty. */}
       <StatusBar barStyle={tokens.scheme === 'dark' ? 'light-content' : 'dark-content'} />
@@ -466,7 +519,7 @@ export default function NaviIntakeScreen() {
       <ScrollView
         ref={scrollRef}
         style={s.body}
-        contentContainerStyle={s.bodyC}
+        contentContainerStyle={[s.bodyC, { paddingBottom: bodyPadBottom }]}
         showsVerticalScrollIndicator={false}
         {...pinchResponder.panHandlers}
       >
@@ -484,9 +537,10 @@ export default function NaviIntakeScreen() {
         {messages.map(renderMsg)}
       </ScrollView>
 
-      {/* The bottom stack: suggestion chips, then the composer, both floating
-          clear of the tab bar rather than sitting on a bar of their own. */}
-      <View style={s.dock} pointerEvents="box-none">
+      {/* The bottom stack: suggestion chips, then the composer, floating clear
+          of the tab bar rather than sitting on a bar of their own — and clear of
+          the keyboard once one is up, via `dockBottom`. */}
+      <View style={[s.dock, { bottom: dockBottom }]} pointerEvents="box-none">
         {attachedImage && (
           <GlassCard depth="base" radius={22} style={s.previewBar} contentStyle={s.previewRow}>
             <Image source={{ uri: attachedImage.uri }} style={s.previewImg} />
@@ -507,19 +561,25 @@ export default function NaviIntakeScreen() {
 
         {/* Every chip is one tap to a whole task — the lowest-effort input on
             the screen, and the one a user who finds typing hard relies on. They
-            wrap rather than scroll so none of them can hide off-edge. */}
-        <View style={s.chips}>
-          {SUGGESTIONS.map((c, i) => (
-            <NaviChip
-              key={i}
-              label={c.label}
-              onPress={() => (c.action === 'photo' ? pickImage() : setInputText(c.label))}
-              accessibilityHint={
-                c.action === 'photo' ? 'Ouvre la caméra ou la galerie' : 'Place ce texte dans le message'
-              }
-            />
-          ))}
-        </View>
+            wrap rather than scroll so none of them can hide off-edge.
+
+            Empty thread only. The dock floats over the conversation, so once
+            messages exist the chips sit on top of them and cover the newest
+            replies — the part of the screen the user is actually reading. */}
+        {messages.length === 0 && (
+          <View style={s.chips}>
+            {SUGGESTIONS.map((c, i) => (
+              <NaviChip
+                key={i}
+                label={c.label}
+                onPress={() => (c.action === 'photo' ? pickImage() : setInputText(c.label))}
+                accessibilityHint={
+                  c.action === 'photo' ? 'Ouvre la caméra ou la galerie' : 'Place ce texte dans le message'
+                }
+              />
+            ))}
+          </View>
+        )}
 
         <GlassCard depth="base" radius={30} style={s.composerShell} contentStyle={s.composer}>
           <TouchableOpacity
@@ -565,23 +625,18 @@ export default function NaviIntakeScreen() {
           </TouchableOpacity>
         </GlassCard>
       </View>
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 
 /**
- * One-tap starting points. These are the same six the screen has always
- * offered — five fill the composer, one opens the picker — restyled as the
- * design's glass chips and moved from the empty state to a permanent row, so
- * they are still reachable once a conversation is under way.
+ * One-tap starting points for the empty state. Only three prompts remain so
+ * the dock stays compact and easy to scan.
  */
 const SUGGESTIONS = [
-  { label: 'Explique-moi la relativité' },
-  { label: 'Écris-moi un poème' },
-  { label: 'Aide-moi avec du code' },
-  { label: 'Traduis en anglais' },
-  { label: 'Analyse une photo', action: 'photo' },
-  { label: 'Résous un problème de maths' },
+  { label: 'Raconte-moi une blague' },
+  { label: 'Aide-moi à rester concentré' },
+  { label: 'Ouvre YouTube' },
 ];
 
 /**
@@ -596,7 +651,7 @@ const SUGGESTIONS = [
  * together; hardcoding a size here would leave one label at 11pt while the rest
  * of the conversation is at 22.
  */
-function makeStyles(t, tabBarSpace) {
+function makeStyles(t) {
   const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
   const control = Math.max(38, tap * 0.86);
 
@@ -630,9 +685,9 @@ function makeStyles(t, tabBarSpace) {
     },
     zoomPillText: { fontFamily: NaviFonts.bold, fontSize: font(12), color: c.accent },
 
-    // Bottom padding clears the whole floating stack — chips, composer and the
-    // tab bar — so the last message is never hidden behind them.
-    bodyC: { paddingHorizontal: 18, paddingTop: 4, paddingBottom: tabBarSpace + 190 },
+    // `paddingBottom` is supplied by the caller: it tracks the dock, which moves
+    // with the keyboard, so it cannot be a constant here.
+    bodyC: { paddingHorizontal: 18, paddingTop: 4 },
     hero: { alignItems: 'center', paddingTop: 12 },
     heroTitle: {
       ...NaviType.displayLg, fontSize: font(27), lineHeight: font(30),
@@ -643,9 +698,9 @@ function makeStyles(t, tabBarSpace) {
       color: c.textSecondary, textAlign: 'center', marginTop: 8,
     },
 
+    // `bottom` is supplied by the caller — it is the keyboard-aware anchor.
     dock: {
-      position: 'absolute', left: 14, right: 14,
-      bottom: tabBarSpace - 14, gap: 10,
+      position: 'absolute', left: 14, right: 14, gap: 10,
     },
     chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
 

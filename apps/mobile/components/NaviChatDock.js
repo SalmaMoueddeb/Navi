@@ -156,14 +156,16 @@ export default function NaviChatDock({
       await naviVoice.stop();
     }
     if (listening) {
-      naviVoice.stopDictation();
+      // `stopDictation` ends the utterance, which the quiet-retry below reads as
+      // "heard nothing" and answers by opening the mic again — so the tap that
+      // was meant to stop looked like it did nothing.
+      naviVoice.abortListening();
       setListening(false);
       return;
     }
     setMicNotice(null);
     setListening(true);
     // Prefer speakThenListen timing (grace + silence-after-speech + quiet retry).
-    setListening(true);
     const heard = await naviVoice.speakThenListen({
       say: '',
       retries: 0,
@@ -172,6 +174,7 @@ export default function NaviChatDock({
       emptyPrompt: '',
     });
     setListening(false);
+    if (heard.reason === 'cancelled') return;
     const trimmed = String(heard.text || '').trim();
     if (!trimmed) {
       setMicNotice('Je n’ai rien entendu — réessaie.');
