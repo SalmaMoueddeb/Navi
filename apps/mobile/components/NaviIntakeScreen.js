@@ -1,41 +1,41 @@
-import { Ionicons } from '@expo/vector-icons';
-import { LinearGradient } from 'expo-linear-gradient';
-import * as ImagePicker from 'expo-image-picker';
-import { useRouter } from 'expo-router';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ActionSheetIOS,
-  Alert,
-  Animated, Easing,
-  Image,
-  KeyboardAvoidingView, PanResponder, Platform,
-  ScrollView,
-  StatusBar,
-  StyleSheet,
-  Text, TextInput, TouchableOpacity,
-  useWindowDimensions,
-  View,
-} from 'react-native';
-import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/app/naviDesignSystem';
+import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { submitUserTurn } from '@/services/NaviBrowserConversation';
+import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
+import { admitTask } from '@/services/calculations/agentGuards';
+import {
+    getMessages,
+    isSending,
+    resetChatSession,
+    subscribeMessages,
+} from '@/services/naviChatSession';
+import { offerTask } from '@/services/naviTaskHandoff';
+import { Ionicons } from '@expo/vector-icons';
+import * as ImagePicker from 'expo-image-picker';
+import { LinearGradient } from 'expo-linear-gradient';
+import { useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+    ActionSheetIOS,
+    Alert,
+    Animated, Easing,
+    Image,
+    KeyboardAvoidingView, PanResponder, Platform,
+    ScrollView,
+    StatusBar,
+    StyleSheet,
+    Text, TextInput, TouchableOpacity,
+    useWindowDimensions,
+    View,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import NaviMessageBubble from './NaviMessageBubble';
+import naviVoice from './NaviVoice';
 import GlassCard from './ui/GlassCard';
 import NaviChip from './ui/NaviChip';
 import NaviOrb from './ui/NaviOrb';
 import NaviScreenBackground from './ui/NaviScreenBackground';
-import { NAVI_TAB_BAR_SPACE } from './ui/NaviTabBar';
-import {
-  getMessages,
-  isSending,
-  resetChatSession,
-  subscribeMessages,
-} from '@/services/naviChatSession';
-import { submitUserTurn } from '@/services/NaviBrowserConversation';
-import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
-import { offerTask } from '@/services/naviTaskHandoff';
-import { admitTask } from '@/services/calculations/agentGuards';
-import NaviMessageBubble from './NaviMessageBubble';
-import naviVoice from './NaviVoice';
 
 // ── Pinch-to-zoom for the conversation ─────
 // Scaling the TEXT rather than transform-scaling the view: a transform would
@@ -50,6 +50,11 @@ const TEXT_ZOOM_MAX = 2.2;
 function touchDistance(touches) {
   const [a, b] = touches;
   return Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
+}
+
+function getTouches(nativeEvent) {
+  const rawTouches = nativeEvent.touches ?? nativeEvent.changedTouches ?? [];
+  return Array.isArray(rawTouches) ? rawTouches : Array.from(rawTouches);
 }
 
 // The model is called by the backend, not from here.
@@ -73,12 +78,16 @@ export default function NaviIntakeScreen() {
   const [isTyping, setIsTyping] = useState(isSending);
   const [mood, setMood] = useState('idle');
   const [attachedImage, setAttachedImage] = useState(null);
+  const [listening, setListening] = useState(false);
   const [textZoom, setTextZoom] = useState(1);
   const scrollRef = useRef(null);
   const { tokens } = useNaviTheme();
-  const s = useMemo(() => makeStyles(tokens), [tokens]);
   const { colors, gradients } = tokens;
   const window = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const tabBarHeight = Math.max(72, tokens.minTouchTarget + 28);
+  const tabBarSpace = tabBarHeight + Math.max(insets.bottom, 14) + 14;
+  const s = useMemo(() => makeStyles(tokens, tabBarSpace), [tokens, tabBarSpace]);
 
   // One orb, four states, driven by what the screen already knows. The design
   // makes the orb the primary status channel — but it is never the only one:
@@ -115,14 +124,17 @@ export default function NaviIntakeScreen() {
     () =>
       PanResponder.create({
         onStartShouldSetPanResponder: () => false,
-        onMoveShouldSetPanResponder: (evt) => evt.nativeEvent.touches.length === 2,
+        onMoveShouldSetPanResponder: (evt) => {
+          const touches = getTouches(evt.nativeEvent);
+          return touches.length === 2;
+        },
         onPanResponderGrant: (evt) => {
-          const touches = evt.nativeEvent.touches;
+          const touches = getTouches(evt.nativeEvent);
           if (touches.length !== 2) return;
           pinchStartRef.current = { distance: touchDistance(touches), zoom: textZoomRef.current };
         },
         onPanResponderMove: (evt) => {
-          const touches = evt.nativeEvent.touches;
+          const touches = getTouches(evt.nativeEvent);
           const start = pinchStartRef.current;
           if (touches.length !== 2 || !start || start.distance <= 0) return;
           const ratio = touchDistance(touches) / start.distance;
@@ -330,6 +342,53 @@ export default function NaviIntakeScreen() {
     setAttachedImage(null);
   };
 
+  const handleVoicePress = useCallback(async () => {
+    if (listening) {
+      naviVoice.stopDictation();
+      setListening(false);
+      return;
+    }
+
+    setListening(true);
+    const started = await naviVoice.startDictation({
+      onPartial: setInputText,
+      onFinal: async (text) => {
+        setListening(false);
+        const trimmed = String(text || '').trim();
+        if (!trimmed) {
+          setInputText('');
+          return;
+        }
+        setInputText(trimmed);
+        await send(trimmed, { interactionMode: 'voice' });
+      },
+      onError: (code) => {
+        setListening(false);
+        setInputText('');
+        if (code === 'unavailable') {
+          Alert.alert('Dictée indisponible', 'La dictée demande une version installée de l’app.');
+          return;
+        }
+        if (code === 'permission_denied') {
+          Alert.alert('Micro nécessaire', "Navi a besoin du micro pour t'écouter.");
+          return;
+        }
+        Alert.alert('Erreur de dictée', "Je n'ai pas réussi à écouter. Réessaie.");
+      },
+    });
+    if (!started) {
+      setListening(false);
+    }
+  }, [listening, send]);
+
+  useEffect(() => {
+    return () => {
+      if (listening) {
+        naviVoice.cancelDictation();
+      }
+    };
+  }, [listening]);
+
   // ── Render message ───────────────────────
 
   // The pinch gesture and the user's adaptive text size are the SAME multiplier,
@@ -373,12 +432,12 @@ export default function NaviIntakeScreen() {
         </View>
         <View style={s.hRight}>
           <TouchableOpacity
-            onPress={() => naviVoice.toggle()}
+            onPress={handleVoicePress}
             style={s.headerBtn}
             accessibilityRole="button"
-            accessibilityLabel={naviVoice.isEnabled ? 'Couper la voix' : 'Activer la voix'}
+            accessibilityLabel={listening ? 'Arrêter la dictée' : 'Parler à Navi'}
           >
-            <Ionicons name={naviVoice.isEnabled ? 'volume-high' : 'volume-mute'} size={18} color={colors.accent} />
+            <Ionicons name={listening ? 'stop-circle' : 'mic'} size={18} color={colors.accent} />
           </TouchableOpacity>
           {messages.length > 0 && (
             <TouchableOpacity
@@ -537,7 +596,7 @@ const SUGGESTIONS = [
  * together; hardcoding a size here would leave one label at 11pt while the rest
  * of the conversation is at 22.
  */
-function makeStyles(t) {
+function makeStyles(t, tabBarSpace) {
   const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
   const control = Math.max(38, tap * 0.86);
 
@@ -573,7 +632,7 @@ function makeStyles(t) {
 
     // Bottom padding clears the whole floating stack — chips, composer and the
     // tab bar — so the last message is never hidden behind them.
-    bodyC: { paddingHorizontal: 18, paddingTop: 4, paddingBottom: NAVI_TAB_BAR_SPACE + 190 },
+    bodyC: { paddingHorizontal: 18, paddingTop: 4, paddingBottom: tabBarSpace + 190 },
     hero: { alignItems: 'center', paddingTop: 12 },
     heroTitle: {
       ...NaviType.displayLg, fontSize: font(27), lineHeight: font(30),
@@ -586,7 +645,7 @@ function makeStyles(t) {
 
     dock: {
       position: 'absolute', left: 14, right: 14,
-      bottom: NAVI_TAB_BAR_SPACE - 14, gap: 10,
+      bottom: tabBarSpace - 14, gap: 10,
     },
     chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
 
