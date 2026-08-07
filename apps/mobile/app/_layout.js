@@ -15,6 +15,7 @@ import { saveResultsLocally } from '@/services/MiniGamesResultsService';
 import naviNarrator from '@/services/NaviNarrator';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { claimAnonymousSync, startNaviSync } from '@/services/naviSyncClient';
+import { subscribeMiniGamesReplay } from '@/services/naviMiniGamesReplay';
 import {
   classifyPreAuthIntent,
   markVoicePreferred,
@@ -105,6 +106,19 @@ function RootNavigator() {
   useEffect(() => {
     startNaviSync();
   }, []);
+
+  /**
+   * « Refaire les mini-jeux », from Compte.
+   *
+   * That screen is inside the tab navigator and cannot reach this state, so it
+   * asks over `naviMiniGamesReplay`. It has already cleared the onboarding key
+   * by the time this fires; all that is left is to show the games.
+   *
+   * `onMiniGamesFinished` already knows how to land afterwards — it sends a
+   * signed-in player straight back to the app — so a replay needs no exit path
+   * of its own.
+   */
+  useEffect(() => subscribeMiniGamesReplay(() => setStep('miniGames')), []);
 
   useEffect(() => {
     loadVoicePreferences().then((prefs) => {
@@ -422,11 +436,21 @@ function RootNavigator() {
           It used to run headless here because the tab bar drew its own docked
           mic — but a mic laid out inside that bar can never be dragged off it,
           and this component already owns the chat-head gesture. The bar keeps
-          the gap in its middle; this parks in it, and can be pulled out. */}
+          the gap in its middle; this parks in it, and can be pulled out.
+
+          EXCEPT DURING THE MINI-GAMES, where it runs headless. Two of the three
+          challenges are drag-and-tilt measurements over the whole screen, and a
+          draggable bubble floating on top of one is both a target that steals
+          touches and — worse — a second moving object in a game whose entire
+          purpose is to record how precisely this person moves. The engine and
+          the wake word stay live; only the button and the overlay are skipped,
+          so "Hey Navi" still works through the games. */}
       <NaviFloatingMic
         style={{}}
         onVoiceResult={handleGlobalVoice}
         enableConversation={step === 'app'}
+        dockToTabBar={step === 'app'}
+        headless={step === 'miniGames'}
       />
     </>
   );

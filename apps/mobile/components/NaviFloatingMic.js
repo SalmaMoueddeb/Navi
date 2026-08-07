@@ -57,6 +57,17 @@ const TOP_LIMIT = 60;
 const BOTTOM_LIMIT = 24;
 
 /**
+ * How much of the bottom edge the mic keeps clear on a screen with no tab bar.
+ *
+ * Welcome, the mini-games and auth all stack their calls to action along the
+ * bottom — « Commencer l'aventure » over « Plus tard », which measures about
+ * 146pt with its padding. Parked at its docked height the mic sat squarely on
+ * top of them: the two buttons the whole onboarding depends on, covered by a
+ * draggable orb, on the first screen a new user ever sees.
+ */
+const CTA_CLEARANCE = 150;
+
+/**
  * The glyph over the sphere, per state — matching the docked mic in
  * `ui/NaviTabBar`. There is deliberately no red stop badge: it covered the orb
  * at exactly the moment the orb has the most to say, and put a second, louder
@@ -75,6 +86,14 @@ export default function NaviFloatingMic({
   style,
   /** When true (main app), keep listening across turns. */
   enableConversation = true,
+  /**
+   * Whether the tab bar exists on this screen.
+   *
+   * True in the app: the bubble parks in the gap the bar reserves for it.
+   * False on welcome, the mini-games and auth, which have no bar and stack
+   * their buttons along the bottom — there it parks above them instead.
+   */
+  dockToTabBar = false,
   /**
    * Run the engine, draw nothing.
    *
@@ -132,13 +151,18 @@ export default function NaviFloatingMic({
    * dock used to sit half above the glass, which read as balancing on it.
    */
   const home = useMemo(() => {
-    const barBottom = Math.max(insets.bottom, 14);
+    const safeBottom = Math.max(insets.bottom, 14);
+    const x = SCREEN_WIDTH / 2 - size / 2;
+
+    if (!dockToTabBar) {
+      // No bar to sit in — sit ABOVE whatever the screen has put at its bottom
+      // edge instead of on top of it.
+      return { x, y: SCREEN_HEIGHT - safeBottom - CTA_CLEARANCE - size - 12 };
+    }
+
     const barHeight = naviTabBarHeight(tokens);
-    return {
-      x: SCREEN_WIDTH / 2 - size / 2,
-      y: SCREEN_HEIGHT - barBottom - barHeight / 2 - size / 2,
-    };
-  }, [insets.bottom, tokens, size]);
+    return { x, y: SCREEN_HEIGHT - safeBottom - barHeight / 2 - size / 2 };
+  }, [insets.bottom, tokens, size, dockToTabBar]);
 
   const pan = useRef(new Animated.ValueXY(home)).current;
   // Whether the bubble has been dragged off home — the snap-back target only
@@ -154,11 +178,41 @@ export default function NaviFloatingMic({
   homeRef.current = home;
   sizeRef.current = size;
 
-  // A bubble parked at home has to follow the bar if the bar moves under it.
-  // It must NOT follow while displaced — that is the user's chosen position.
+  /**
+   * Keeping the bubble where it belongs as the app moves around it.
+   *
+   * TWO DIFFERENT RULES, and the distinction is the point:
+   *
+   * A parked bubble follows its home when the home itself shifts — the safe
+   * area changes, the profile grows the touch target. It must NOT follow while
+   * displaced: that position is the user's choice and moving it would undo a
+   * deliberate action.
+   *
+   * CHANGING SHELL OVERRIDES BOTH. Crossing between the app and a screen with
+   * no tab bar (onboarding, the games, auth) moves the mic's home from the bar
+   * to above the calls to action, and a position dragged out on one of those
+   * screens means nothing on the other — left alone, a bubble parked over the
+   * mini-games' buttons would still be sitting there once you were in the app.
+   * So it springs back to its default place on every crossing.
+   */
+  const wasDocked = useRef(dockToTabBar);
   useEffect(() => {
+    const shellChanged = wasDocked.current !== dockToTabBar;
+    wasDocked.current = dockToTabBar;
+
+    if (shellChanged) {
+      displaced.current = false;
+      Animated.spring(pan, {
+        toValue: home,
+        useNativeDriver: false,
+        friction: 6,
+        tension: 50,
+      }).start();
+      return;
+    }
+
     if (!displaced.current) pan.setValue(home);
-  }, [home, pan]);
+  }, [home, dockToTabBar, pan]);
 
   useEffect(() => {
     const timer = setTimeout(() => {

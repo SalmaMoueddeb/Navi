@@ -14,6 +14,7 @@ import {
   syncPayloadFromValues,
 } from '@/services/capabilityLab';
 import { enqueueSync } from '@/services/naviSyncClient';
+import { requestMiniGamesReplay } from '@/services/naviMiniGamesReplay';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -353,7 +354,13 @@ export default function CompteScreen() {
             // in step with the real onboarding.
             const AsyncStorage = (await import('@react-native-async-storage/async-storage')).default;
             await AsyncStorage.removeItem('@navi/mini_games_onboarding_done');
-            Alert.alert('C’est noté', 'Les jeux démarreront au prochain lancement de Navi.');
+
+            // AND START THEM, rather than promising them for next launch. The
+            // root layout owns the step machine and is not in this screen's
+            // tree, so it is asked over the bus. Clearing the key first means a
+            // request that somehow goes unheard still degrades to the old
+            // behaviour instead of losing the intent entirely.
+            requestMiniGamesReplay();
           },
         },
       ]

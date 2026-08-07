@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, PanResponder, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, Path, Polyline } from 'react-native-svg';
+import NaviOrb from '../ui/NaviOrb';
 import { computeFollowPathMetrics, sampleGuidePath } from './calculations/followPathCalculations';
 import { Footer, GlassCard, Medallion, PrimaryButton, ScreenBackground, TopBar } from './GameChrome';
 import { COLORS } from './theme';
@@ -13,6 +14,13 @@ const FINISH_RADIUS = 26;
 const GRAB_RADIUS = 40;
 const ON_TRACK_BAND = 16;
 const RUNNER_R = 19;
+// The dot the player drags IS the Navi orb — the same object that answers them
+// everywhere else in the app, not a coloured circle that happens to be here.
+// `NaviOrb` draws its sphere at 80% of the size it is given, so the size that
+// produces a RUNNER_R-radius sphere is the radius divided by that fraction. The
+// glow and the cast shadow spill past it, which is the point: they are what
+// make it read as the orb rather than as a disc.
+const RUNNER_ORB_SIZE = (RUNNER_R * 2) / 0.8;
 const GUIDE_D = 'M 20 65 C 100 65, 60 160, 130 155 C 220 150, 190 260, 258 275';
 
 // Checkpoints along the guide path. The user must pass near each one before the
@@ -297,10 +305,17 @@ export default function FollowPathGame({ onFinish }) {
               <Circle cx={FINISH.x} cy={FINISH.y} r={16} fill="none" stroke={COLORS.ink} strokeWidth={2} opacity={0.3} />
             </Svg>
 
-            <Animated.View
-              pointerEvents="none"
-              style={[s.runner, { transform: runnerPos.getTranslateTransform() }, offTrack ? s.runnerOff : s.runnerOn]}
-            />
+            <Animated.View pointerEvents="none" style={[s.runner, { transform: runnerPos.getTranslateTransform() }]}>
+              {/* `float={false}`: this orb's position is the measurement. Its
+                  own idle drift would put a few pixels between the finger and
+                  the dot in the one game built to record that distance. */}
+              <NaviOrb size={RUNNER_ORB_SIZE} mode="idle" float={false} />
+              {/* Off the line is still a COLOUR here, not just a shape swap —
+                  the orb's gradient is fixed, so the state rides on a ring
+                  around it. It remains the redundant channel: the trail turns
+                  the same red and the footer says « Hors ligne » in words. */}
+              {offTrack ? <View style={s.runnerAlert} /> : null}
+            </Animated.View>
 
             <View style={s.hintFoot} pointerEvents="none">
               <Text style={s.hintFootText}>{hint}</Text>
@@ -323,21 +338,24 @@ const s = StyleSheet.create({
   hintBar: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 999 },
   hintText: { textAlign: 'center', fontSize: 13, fontWeight: '500', color: COLORS.inkBody },
   arena: { flex: 1, borderRadius: 36, overflow: 'hidden' },
+  // A RUNNER_R*2 box centred on the touch point, exactly as before — the orb is
+  // centred inside it and allowed to overflow, so `placeRunner`'s arithmetic and
+  // every hit test stay in the units the metrics were calibrated in.
   runner: {
     position: 'absolute',
     width: RUNNER_R * 2,
     height: RUNNER_R * 2,
-    borderRadius: RUNNER_R,
-    borderWidth: 3,
-    borderColor: '#fff',
-    shadowColor: COLORS.trackShadow,
-    shadowOpacity: 0.4,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 5,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  runnerOn: { backgroundColor: COLORS.c2 },
-  runnerOff: { backgroundColor: COLORS.offTrack, shadowColor: COLORS.offTrack, shadowOpacity: 0.55 },
+  runnerAlert: {
+    position: 'absolute',
+    width: RUNNER_R * 2 + 10,
+    height: RUNNER_R * 2 + 10,
+    borderRadius: RUNNER_R + 5,
+    borderWidth: 3,
+    borderColor: COLORS.offTrack,
+  },
   hintFoot: { position: 'absolute', bottom: 10, left: 12, right: 12 },
   hintFootText: { textAlign: 'center', fontSize: 11.5, color: COLORS.inkBody, lineHeight: 16 },
   introWrap: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 18, paddingHorizontal: 28 },

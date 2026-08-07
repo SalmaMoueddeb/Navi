@@ -552,7 +552,16 @@ export default function GlassBalanceGame({ onFinish }) {
 
         <GlassCard style={s.arena}>
           <Animated.View style={[s.cup, { transform: [{ rotate: cupSpin }] }]}>
+            {/* The violet ground-glow, on its own layer because `cupInner`
+                clips its children — and a clipping layer on iOS becomes
+                `masksToBounds`, which erases any shadow set on it. Same reason
+                the orb hangs its cast shadow on a wrapper. */}
+            <View style={s.cupGlow} pointerEvents="none" />
             <View style={s.cupInner}>
+              {/* The empty air above the waterline, washed with the orb's ramp
+                  so the glass is lit by the same source as the liquid. Behind
+                  the water, which is opaque and covers it. */}
+              <LinearGradient colors={GRADIENTS.cupBody} style={StyleSheet.absoluteFill} />
               <Animated.View style={[s.waterBox, { transform: [{ rotate: waterSpin }] }]}>
                 {/* The top half of this box is empty and the bottom half is
                     liquid, so the boundary runs through its centre — the point
@@ -564,8 +573,13 @@ export default function GlassBalanceGame({ onFinish }) {
                     fill={GRADIENTS.water[0]}
                   />
                 </Svg>
-                <LinearGradient colors={GRADIENTS.water} style={s.waterBody} />
+                <LinearGradient colors={GRADIENTS.water} locations={GRADIENTS.waterLocations} style={s.waterBody} />
               </Animated.View>
+
+              {/* The specular streak sits ON TOP of the water: glass is in
+                  front of what it holds, and a highlight the liquid covers
+                  stops reading as a reflection the moment the cup fills. */}
+              <LinearGradient colors={GRADIENTS.cupSheen} style={s.cupSheen} pointerEvents="none" />
             </View>
           </Animated.View>
 
@@ -635,9 +649,35 @@ const s = StyleSheet.create({
     borderBottomLeftRadius: 68,
     borderBottomRightRadius: 68,
     borderWidth: 3,
-    borderColor: COLORS.glassBorder,
-    backgroundColor: COLORS.glassDense,
+    // WAS the neutral white glass every card uses — a translucent white at
+    // 0.76, which measures 1.4:1 here. The orb's violet is 5.41:1 and is the
+    // colour the water inside it is already made of.
+    borderColor: COLORS.cupRim,
+    backgroundColor: COLORS.cupBase,
     overflow: 'hidden',
+  },
+  cupGlow: {
+    ...StyleSheet.absoluteFillObject,
+    borderRadius: 18,
+    borderBottomLeftRadius: 68,
+    borderBottomRightRadius: 68,
+    backgroundColor: COLORS.cupBase,
+    shadowColor: COLORS.cupShadow,
+    shadowOpacity: 0.5,
+    shadowRadius: 22,
+    shadowOffset: { width: 0, height: 14 },
+    elevation: 10,
+  },
+  // Down the left of the glass, clear of the rim. Narrow and tall, because the
+  // highlight on a curved vertical surface is a streak rather than the orb's
+  // single ellipse.
+  cupSheen: {
+    position: 'absolute',
+    left: CUP_W * 0.15,
+    top: CUP_H * 0.09,
+    width: CUP_W * 0.1,
+    height: CUP_H * 0.44,
+    borderRadius: CUP_W * 0.05,
   },
   // Centred on the surface line: half the box hangs above it, half below, and
   // the rotation pivots on exactly that point.
