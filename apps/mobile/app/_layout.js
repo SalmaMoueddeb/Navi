@@ -23,11 +23,12 @@ import { interpretCommand } from '@/services/naviIntentClassifier';
 import { getNaviContextManager } from '@/services/NaviContextManager';
 import { correctUtterance } from '@/services/voice/correctUtterance';
 import { loadVoicePreferences } from '@/services/voice/voicePreferences';
+import { isExpoGo } from '@/services/voice/voiceDiagnostics';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Stack, router } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, View } from 'react-native';
+import { ActivityIndicator, Text, View } from 'react-native';
 import { useFonts } from 'expo-font';
 import {
   Manrope_400Regular,
@@ -92,11 +93,12 @@ const sessionStore = createMiniGamesSessionStore(AsyncStorage);
 function RootNavigator() {
   const [step, setStep] = useState('welcome');
   const [initializing, setInitializing] = useState(true);
+  const [voiceLimited, setVoiceLimited] = useState(false);
   const userIdRef = useRef(null);
   const stepRef = useRef(step);
   const authRef = useRef(null);
   const { applyLocalAdaptation, tokens } = useNaviTheme();
-  const { colors } = tokens;
+  const { colors, font } = tokens;
 
   useEffect(() => {
     stepRef.current = step;
@@ -104,6 +106,10 @@ function RootNavigator() {
 
   useEffect(() => {
     startNaviSync();
+  }, []);
+
+  useEffect(() => {
+    setVoiceLimited(isExpoGo() || !naviVoice.isAvailable);
   }, []);
 
   useEffect(() => {
@@ -235,7 +241,6 @@ function RootNavigator() {
    */
   const handleGlobalVoice = useCallback(
     async (text) => {
-      markVoicePreferred();
       const current = stepRef.current;
       let trimmed = String(text || '').trim();
       // STT correction before intent routing (welcome / auth / app).
@@ -257,12 +262,14 @@ function RootNavigator() {
       const action = interpretation?.action;
 
       if (action?.type === 'stop_conversation') {
+        markVoicePreferred();
         await naviVoice.speak("D'accord, à plus tard !");
         naviVoice.exitConversation({ resumeWake: true });
         return;
       }
 
       if (action?.type === 'navigate_auth') {
+        markVoicePreferred();
         const mode = action.mode === 'signup' ? 'register' : 'login';
         await naviVoice.speak(
           mode === 'login'
@@ -270,6 +277,7 @@ function RootNavigator() {
             : "Je vous emmène à l'inscription."
         );
         if (current === 'auth') {
+          await naviVoice.stop();
           authRef.current?.switchMode?.(mode);
           authRef.current?.startVoiceGuide?.();
           return;
@@ -286,6 +294,7 @@ function RootNavigator() {
       }
 
       if (current === 'welcome') {
+        markVoicePreferred();
         if (intent === 'auth' || intent === 'login') {
           await naviVoice.speak('D’accord, on va à la connexion.');
           await skipGamesToAuth();
@@ -309,6 +318,7 @@ function RootNavigator() {
       }
 
       if (current === 'miniGames') {
+        markVoicePreferred();
         if (intent === 'skip_games' || intent === 'auth' || intent === 'login') {
           await naviVoice.speak('D’accord, on passe à la connexion.');
           await onMiniGamesFinished(null);
@@ -319,19 +329,23 @@ function RootNavigator() {
 
       if (current === 'auth') {
         if (authRef.current?.isBusy?.()) return;
+        await naviVoice.stop();
         if (intent === 'register') {
           authRef.current?.switchMode?.('register');
         } else if (intent === 'login' || intent === 'auth') {
           authRef.current?.switchMode?.('login');
         }
-        // Bare "Hey Navi" or any command starts the field-by-field guide.
+        // Bare "Hey Navi" (empty after wake strip) or similar → consent, then fields.
         authRef.current?.startVoiceGuide?.();
         return;
       }
 
       if (current === 'app') {
+        markVoicePreferred();
         // Bare wake: prompt only — FloatingMic conversation mode listens next.
+        // If conversation is already open, skip a second "Oui ?" (empty turns).
         if (!trimmed) {
+          if (naviVoice.inConversation) return;
           await naviVoice.speak('Oui ? Que voulez-vous faire ?');
           return;
         }
@@ -399,6 +413,25 @@ function RootNavigator() {
 
       {step === 'app' ? (
         <>
+          {voiceLimited ? (
+            <View
+              style={{
+                position: 'absolute',
+                top: 48,
+                left: 16,
+                right: 16,
+                zIndex: 10000,
+                backgroundColor: colors.textPrimary,
+                borderRadius: 16,
+                padding: 12,
+              }}
+              accessibilityRole="alert"
+            >
+              <Text style={{ color: colors.background, fontSize: font(13) }}>
+                Voix limitée — installe l&apos;application (pas Expo Go) pour « Hey Navi » et la dictée.
+              </Text>
+            </View>
+          ) : null}
           <NaviTouchCapture>
             <Stack screenOptions={{ headerShown: false }}>
               <Stack.Screen name="(tabs)" options={{ headerShown: false }} />

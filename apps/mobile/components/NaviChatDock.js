@@ -53,6 +53,7 @@ import { getMessages, isSending, subscribeMessages, dismissVoiceReadPrompt } fro
 import NaviActionNarration from './NaviActionNarration';
 import NaviMessageBubble from './NaviMessageBubble';
 import naviVoice from './NaviVoice';
+import { interpretVoiceResult, messageForDictationError } from '@/services/voice/voiceMicHandler';
 
 function agentIsActive(agentState) {
   if (!agentState || agentState.status === 'idle') return false;
@@ -193,23 +194,35 @@ export default function NaviChatDock({
     }
     setMicNotice(null);
     setListening(true);
-    // Prefer speakThenListen timing (grace + silence-after-speech + quiet retry).
-    const heard = await naviVoice.speakThenListen({
-      say: '',
-      retries: 0,
-      quietEmptyRetries: 1,
-      onPartial: setInput,
-      emptyPrompt: '',
+    const result = await naviVoice.activateVoiceInteraction({
+      onAccepted: async () => {
+        const heard = await naviVoice.speakThenListen({
+          say: '',
+          retries: 0,
+          quietEmptyRetries: 1,
+          onPartial: setInput,
+          emptyPrompt: '',
+          silenceMs: 6000,
+          preferVoxtral: true,
+        });
+        if (heard.reason === 'cancelled') return;
+        const interpreted = interpretVoiceResult(heard);
+        if (interpreted.userMessage) {
+          setMicNotice(interpreted.userMessage);
+          naviVoice.clearListenFailure();
+          return;
+        }
+        const spoken = interpreted.text;
+        if (!spoken) {
+          setMicNotice(messageForDictationError('empty'));
+          return;
+        }
+        setInput(spoken);
+        send(spoken, { interactionMode: 'voice' });
+      },
     });
     setListening(false);
-    if (heard.reason === 'cancelled') return;
-    const trimmed = String(heard.text || '').trim();
-    if (!trimmed) {
-      setMicNotice('Je n’ai rien entendu — réessaie.');
-      return;
-    }
-    setInput(trimmed);
-    send(trimmed, { interactionMode: 'voice' });
+    if (result === 'declined' || result === 'cancelled') return;
   }, [listening, send]);
 
   // A dictation left running when the dock unmounts would keep the microphone

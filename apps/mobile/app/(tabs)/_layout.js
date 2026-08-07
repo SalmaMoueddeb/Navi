@@ -5,6 +5,8 @@ import { useCallback } from 'react';
 import naviVoice from '@/components/NaviVoice';
 import NaviTabBar from '@/components/ui/NaviTabBar';
 import { submitUserTurn } from '@/services/NaviBrowserConversation';
+import { messageForDictationError } from '@/services/voice/voiceMicHandler';
+import { Alert } from 'react-native';
 
 /**
  * A tab's glyph, declared beside the route it belongs to.
@@ -42,12 +44,36 @@ export default function TabLayout() {
     }
 
     try {
-      await naviVoice.startDictation({
-        onFinal: async (text) => {
-          const spoken = String(text || '').trim();
-          if (spoken) await submitUserTurn(spoken, { interactionMode: 'voice' });
+      const result = await naviVoice.activateVoiceInteraction({
+        onAccepted: async () => {
+          const started = await naviVoice.startDictation({
+            onFinal: async (text) => {
+              const spoken = String(text || '').trim();
+              if (spoken) {
+                await submitUserTurn(spoken, { interactionMode: 'voice' });
+                return;
+              }
+              const failure = naviVoice.lastListenFailure;
+              if (failure === 'unavailable' || failure === 'permission_denied') {
+                Alert.alert('Micro', messageForDictationError(failure));
+              } else if (!failure || failure === 'empty') {
+                Alert.alert('Micro', messageForDictationError('empty'));
+              }
+              naviVoice.clearListenFailure();
+            },
+            onError: (code) => {
+              Alert.alert('Micro', messageForDictationError(code));
+              naviVoice.clearListenFailure();
+            },
+          });
+          if (!started) {
+            const failure = naviVoice.lastListenFailure || 'unavailable';
+            Alert.alert('Micro', messageForDictationError(failure));
+            naviVoice.clearListenFailure();
+          }
         },
       });
+      if (result === 'busy') return;
     } catch {
       // Failing silently here prevents duplicate alerts
     }

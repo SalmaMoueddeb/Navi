@@ -105,6 +105,22 @@ check('navie triggers wake (fuzzy)', () => {
   assert.equal(shouldTriggerWake('navie'), true);
 });
 
+check('he navi and ok navi trigger wake', () => {
+  assert.equal(shouldTriggerWake('he navi'), true);
+  assert.equal(shouldTriggerWake('ok navi'), true);
+  assert.equal(shouldTriggerWake('ecoute navi'), true);
+});
+
+check('bare ecoute does not trigger wake', () => {
+  assert.equal(shouldTriggerWake('ecoute'), false);
+  assert.equal(shouldTriggerWake('écoute'), false);
+});
+
+check('navigation and navire do not trigger wake', () => {
+  assert.equal(shouldTriggerWake('navigation'), false);
+  assert.equal(shouldTriggerWake('un grand navire'), false);
+});
+
 check('connecter is NOT a wake without acceptDirectAuth', () => {
   assert.equal(shouldTriggerWake('connecter', { acceptDirectAuth: false }), false);
 });
@@ -134,6 +150,17 @@ check('stripSpokenPassword removes filler', () => {
       assert.equal(mod.shouldTriggerWake('hey navi'), true);
       assert.equal(mod.shouldTriggerWake('connecter', { acceptDirectAuth: true }), true);
       assert.equal(mod.containsWakePhrase('navie'), true);
+    });
+
+    check('live phrases.js accepts mispronunciations', () => {
+      for (const said of ['mavi', 'ma vie', 'nahvi', 'he navi', 'ok navi']) {
+        assert.equal(mod.matchesWakePhrase(said), true, said);
+      }
+      assert.equal(mod.matchesWakePhrase('ravi de te voir'), false);
+      assert.equal(mod.matchesWakePhrase('navigation'), false);
+      assert.equal(mod.matchesWakePhrase('un grand navire'), false);
+      assert.equal(mod.matchesWakePhrase('ecoute'), false);
+      assert.equal(mod.stripWakePhrase('hey mavi ouvre med.tn').toLowerCase().includes('ouvre'), true);
     });
   } else {
     console.log('  skip  phrases.js ESM live import (mirrors used)');

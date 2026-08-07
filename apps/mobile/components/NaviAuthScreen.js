@@ -25,11 +25,25 @@ import {
 } from '@/services/calculations/voiceAuthFlow';
 import { isNegative, markVoicePreferred } from '@/services/naviVoiceSession';
 import { correctAuthField } from '@/services/voice/correctUtterance';
+import { AUTH_CONTEXT_BIAS } from '@/services/voice/voxtralTranscribe';
 import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import NaviOrb from './ui/NaviOrb';
 import NaviScreenBackground from './ui/NaviScreenBackground';
 import naviVoice from './NaviVoice';
+
+/** Voxtral first for auth dictation (email, name, oui/non). Password stays on-device. */
+function authVoiceListen(extra = {}) {
+  const secret = !!extra.secret;
+  return {
+    preferVoxtral: !secret,
+    voxtralPurpose: secret ? undefined : 'auth',
+    voxtralBias: secret ? undefined : AUTH_CONTEXT_BIAS,
+    silenceMs: 6000,
+    ...extra,
+    ...(secret ? { preferVoxtral: false } : {}),
+  };
+}
 
 const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
   const { tokens } = useNaviTheme();
@@ -48,14 +62,17 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const mascotScale = useRef(new Animated.Value(1)).current;
+  const [voiceGuiding, setVoiceGuiding] = useState(false);
+  const voiceValues = useRef({ name: '', email: '', password: '' });
+  const voiceCancelled = useRef(false);
+  const authSucceeded = useRef(false);
+  const passwordInputRef = useRef(null);
+  const passwordLiveRef = useRef('');
 
   useEffect(() => {
     Animated.timing(fadeAnim, { toValue: 1, duration: 800, useNativeDriver: true }).start();
     updateNaviMessage();
-    const timer = setTimeout(() => {
-      naviVoice.authGreeting(mode);
-    }, 500);
-    return () => { clearTimeout(timer); naviVoice.stop(); };
+    // No unsolicited greeting — wait for « Navi » or « Faire à la voix ».
   }, []);
 
   useEffect(() => {
@@ -65,38 +82,26 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
 
   // ── Voice-guided sign-in ───────────────────
   //
-  // The screen already spoke and never listened, on the surface with the most
-  // typing and the smallest targets in the app. This closes that loop: Navi asks
-  // for a field, listens, fills it, reads it back, and moves on.
-  //
-  // The sequencing lives in `calculations/voiceAuthFlow` so it can be exercised
-  // by `npm run check` rather than only by talking to a phone. This component
-  // does the parts only it can: touching state and the recogniser.
+  // Consent is owned by `naviVoice.activateVoiceInteraction`. This screen only
+  // runs the field-by-field guide after voice is accepted.
   //
   // THE PASSWORD IS DICTATABLE — your decision, and the reason is real: a user
   // who cannot type a long password on a phone keyboard is otherwise locked out
   // of their own account. The flow module marks it `secret`, which means the
   // recogniser is asked to stay on-device and the value is never read back,
   // never logged, and never put in an accessibility label.
-  const [voiceGuiding, setVoiceGuiding] = useState(false);
-  const voiceValues = useRef({ name: '', email: '', password: '' });
-  const voiceCancelled = useRef(false);
-  const authSucceeded = useRef(false);
-  const passwordInputRef = useRef(null);
-  const passwordLiveRef = useRef('');
-
   const stopVoiceGuide = useCallback(() => {
     voiceCancelled.current = true;
     setVoiceGuiding(false);
     naviVoice.stop();
     naviVoice.cancelDictation();
+    naviVoice.endGuidedMicSession();
   }, []);
 
   const switchMode = useCallback((newMode) => {
     if (loading || authSucceeded.current) return;
     setMode(newMode);
     naviVoice.stop();
-    setTimeout(() => naviVoice.authGreeting(newMode), 300);
   }, [loading]);
 
   const submitWithValues = useCallback(
@@ -150,18 +155,8 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
     [onLogin, stopVoiceGuide]
   );
 
-  const runVoiceGuide = useCallback(async () => {
-    if (loading || authSucceeded.current) return;
-    if (voiceGuiding) {
-      stopVoiceGuide();
-      return;
-    }
-
+  const runFieldGuide = useCallback(async () => {
     markVoicePreferred();
-    voiceCancelled.current = false;
-    setVoiceGuiding(true);
-    voiceValues.current = { name, email, password };
-
     const onDeviceReady = await naviVoice.isOnDeviceAvailable();
 
     for (let turn = 0; turn < 16; turn += 1) {
@@ -194,29 +189,11 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
 
       const fieldRetries = 2;
       const isPassword = step.field === 'password';
-      const heard = await naviVoice.speakThenListen({
-        say: step.say,
-        onDevice: step.onDevice,
-        secret: !!step.secret,
-        // Email/name: Voxtral preferred; password: OS only (never upload secret audio).
-        preferVoxtral: !step.secret,
-        retries: fieldRetries,
-        quietEmptyRetries: 1,
-        // Password: longer silence so slow letter-by-letter dictation survives.
-        silenceMs: isPassword ? 5000 : undefined,
-        noSpeechTimeoutMs: isPassword ? 15000 : undefined,
-        dictationTimeoutMs: isPassword ? 25000 : undefined,
-        emptyPrompt:
-          step.field === 'email'
-            ? 'Je vous écoute. Épellez votre email lentement.'
-            : 'Je vous écoute. Ou dites « taper » pour le clavier.',
-      });
-      if (voiceCancelled.current) return;
 
-      // Password: optional keyboard path (« taper »).
-      if (step.field === 'password' && isTypingRequest(heard.text)) {
+      // Spec: never upload password audio — if on-device STT is missing, type it.
+      if (isPassword && !onDeviceReady) {
         await naviVoice.speak(
-          "D'accord, tapez votre mot de passe. Dites « prêt » quand vous avez fini."
+          "La reconnaissance hors ligne n'est pas disponible. Tapez votre mot de passe, puis dites « prêt »."
         );
         setShowPassword(false);
         setTimeout(() => passwordInputRef.current?.focus?.(), 300);
@@ -225,6 +202,7 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
           retries: 2,
           quietEmptyRetries: 1,
           emptyPrompt: "Dites « prêt » quand le mot de passe est tapé.",
+          ...authVoiceListen(),
         });
         if (voiceCancelled.current) return;
         if (!isReadyAfterTyping(ready.text) && !isAffirmative(ready.text)) {
@@ -244,6 +222,103 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
           retries: 1,
           quietEmptyRetries: 1,
           emptyPrompt: 'Dites oui ou non.',
+          ...authVoiceListen(),
+        });
+        if (voiceCancelled.current) return;
+        if (!confirm.ok || isNegative(confirm.text) || !isAffirmative(confirm.text)) {
+          await naviVoice.speak('D’accord, on recommence le mot de passe.');
+          voiceValues.current.password = '';
+          setPassword('');
+          continue;
+        }
+        continue;
+      }
+
+      let heard = await naviVoice.speakThenListen({
+        say: step.say,
+        onDevice: step.onDevice,
+        secret: !!step.secret,
+        retries: fieldRetries,
+        quietEmptyRetries: 1,
+        silenceMs: isPassword ? 6000 : 6000,
+        noSpeechTimeoutMs: isPassword ? 15000 : undefined,
+        dictationTimeoutMs: isPassword ? 25000 : undefined,
+        emptyPrompt:
+          step.field === 'email'
+            ? 'Je vous écoute. Épellez votre email lentement.'
+            : 'Je vous écoute. Ou dites « taper » pour le clavier.',
+        ...authVoiceListen({ secret: !!step.secret, onDevice: step.onDevice }),
+      });
+      if (voiceCancelled.current) return;
+
+      if (
+        !heard.ok &&
+        (heard.reason === 'unavailable' || heard.reason === 'permission_denied')
+      ) {
+        await naviVoice.speak(
+          heard.reason === 'permission_denied'
+            ? "Navi a besoin du micro et de la reconnaissance vocale. Ouvre les réglages de l'application."
+            : "La dictée vocale nécessite l'application installée, pas Expo Go."
+        );
+        continue;
+      }
+
+      if (!heard.ok && step.onDevice && !isPassword) {
+        await naviVoice.speak(
+          'Je réessaie sans le mode hors ligne. Si ça échoue, installe la reconnaissance vocale française dans les réglages du téléphone.'
+        );
+        heard = await naviVoice.speakThenListen({
+          say: step.say,
+          onDevice: false,
+          secret: false,
+          retries: 1,
+          quietEmptyRetries: 0,
+          emptyPrompt: 'Je vous écoute.',
+          ...authVoiceListen({ secret: false, onDevice: false }),
+        });
+        if (voiceCancelled.current) return;
+      }
+
+      if (!heard.ok && isPassword && step.onDevice) {
+        await naviVoice.speak(
+          "Je n'ai pas entendu le mot de passe. Tapez-le au clavier, ou dites « taper »."
+        );
+        continue;
+      }
+
+      // Password: optional keyboard path (« taper »).
+      if (step.field === 'password' && isTypingRequest(heard.text)) {
+        await naviVoice.speak(
+          "D'accord, tapez votre mot de passe. Dites « prêt » quand vous avez fini."
+        );
+        setShowPassword(false);
+        setTimeout(() => passwordInputRef.current?.focus?.(), 300);
+        const ready = await naviVoice.speakThenListen({
+          say: '',
+          retries: 2,
+          quietEmptyRetries: 1,
+          emptyPrompt: "Dites « prêt » quand le mot de passe est tapé.",
+          ...authVoiceListen(),
+        });
+        if (voiceCancelled.current) return;
+        if (!isReadyAfterTyping(ready.text) && !isAffirmative(ready.text)) {
+          await naviVoice.speak('On réessaie le mot de passe.');
+          continue;
+        }
+        const livePassword = String(passwordLiveRef.current || password || '').trim();
+        if (!livePassword) {
+          await naviVoice.speak("Je n'ai pas trouvé de mot de passe. On réessaie.");
+          continue;
+        }
+        voiceValues.current.password = livePassword;
+        setPassword(livePassword);
+        const lengthConfirm = passwordLengthConfirm(livePassword);
+        const confirm = await naviVoice.speakThenListen({
+          say: lengthConfirm,
+          retries: 1,
+          quietEmptyRetries: 1,
+          emptyPrompt: 'Dites oui ou non.',
+          ...authVoiceListen(),
         });
         if (voiceCancelled.current) return;
         if (!confirm.ok || isNegative(confirm.text) || !isAffirmative(confirm.text)) {
@@ -263,17 +338,6 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
             ? spokenToPassword(heard.text)
             : String(heard.text || '').trim();
 
-      // THE PASSWORD NEVER LEAVES THE PHONE.
-      //
-      // This used to send every field, including `password`, to
-      // `/api/v1/voice/correct` — so the secret the user had just spoken was
-      // POSTed to a server LLM, in a file whose own docstring promises it never
-      // accepts password audio and never logs password contents.
-      //
-      // `spokenToPassword` above now does deterministically what that prompt
-      // claimed to do — digits, tens, « deux mille vingt-quatre », spoken
-      // symbols, « majuscule X » — so there is nothing left to gain from the
-      // round trip, and two implementations of one normalisation would drift.
       const isSecret = step.field === 'password';
 
       if (heard.ok && value && !isSecret) {
@@ -293,7 +357,6 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
         }
       }
 
-      // Password: always confirm length on the normalized secret.
       if (step.field === 'password') {
         value = spokenToPassword(value);
       }
@@ -314,6 +377,7 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
           retries: 1,
           quietEmptyRetries: 1,
           emptyPrompt: 'Dites oui ou non.',
+          ...authVoiceListen(),
         });
         if (voiceCancelled.current) return;
         if (!confirm.ok || isNegative(confirm.text)) {
@@ -325,6 +389,7 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
             say: 'Dites oui pour confirmer, ou non pour recommencer.',
             retries: 0,
             quietEmptyRetries: 1,
+            ...authVoiceListen(),
           });
           if (voiceCancelled.current) return;
           if (!isAffirmative(again.text)) {
@@ -339,6 +404,7 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
           retries: 1,
           quietEmptyRetries: 1,
           emptyPrompt: 'Dites oui ou non.',
+          ...authVoiceListen(),
         });
         if (voiceCancelled.current) return;
         if (!confirm.ok || isNegative(confirm.text) || !isAffirmative(confirm.text)) {
@@ -358,14 +424,48 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
 
     setVoiceGuiding(false);
   }, [
-    voiceGuiding,
-    stopVoiceGuide,
     loading,
     mode,
     name,
     email,
     password,
     submitWithValues,
+  ]);
+
+  const runVoiceGuide = useCallback(async () => {
+    if (loading || authSucceeded.current) return;
+    if (voiceGuiding) {
+      stopVoiceGuide();
+      return;
+    }
+
+    voiceCancelled.current = false;
+    setVoiceGuiding(true);
+    voiceValues.current = { name, email, password };
+
+    const result = await naviVoice.activateVoiceInteraction({
+      onAccepted: async () => {
+        await naviVoice.beginGuidedMicSession();
+        try {
+          await runFieldGuide();
+        } finally {
+          naviVoice.endGuidedMicSession();
+        }
+      },
+    });
+
+    if (result !== 'accepted') {
+      setVoiceGuiding(false);
+      updateNaviMessage();
+    }
+  }, [
+    voiceGuiding,
+    stopVoiceGuide,
+    loading,
+    name,
+    email,
+    password,
+    runFieldGuide,
   ]);
 
   useImperativeHandle(
@@ -478,7 +578,9 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
               onPress={runVoiceGuide}
               accessibilityRole="button"
               accessibilityLabel={
-                voiceGuiding ? 'Arrêter la saisie vocale' : 'Se connecter à la voix'
+                voiceGuiding
+                  ? 'Arrêter la saisie vocale'
+                  : 'Se connecter à la voix, ou dites Hey Navi'
               }
               accessibilityState={{ busy: voiceGuiding }}
             >

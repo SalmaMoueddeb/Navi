@@ -52,7 +52,7 @@ export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
     }
 
     const timer = setTimeout(() => {
-      naviVoice.welcomeGreeting();
+      // No unsolicited greeting — wait for « Navi » or the mic.
     }, reduceMotion ? 300 : 1200);
 
     return () => {

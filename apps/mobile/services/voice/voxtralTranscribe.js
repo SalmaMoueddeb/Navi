@@ -28,6 +28,31 @@ const DEFAULT_BIAS = [
   'inscription',
 ];
 
+/** Biasing for login/signup dictation (email spelling, oui/non, domains). */
+export const AUTH_CONTEXT_BIAS = [
+  ...DEFAULT_BIAS,
+  'oui',
+  'non',
+  'ouais',
+  'clavier',
+  'taper',
+  'email',
+  'arobase',
+  'arrobase',
+  'at',
+  'point',
+  'gmail',
+  'hotmail',
+  'outlook',
+  'yahoo',
+  'orange',
+  'prénom',
+  'prenom',
+  'mot de passe',
+  'prêt',
+  'pret',
+];
+
 let Audio = null;
 try {
   Audio = require('expo-av').Audio;
@@ -78,7 +103,7 @@ export function createVoiceControl() {
  */
 export async function recordUtterance({
   maxMs = 12000,
-  silenceMs = 1500,
+  silenceMs = 6000,
   noSpeechMs = 6000,
   control = null,
   onLevel = null,
@@ -261,8 +286,9 @@ export async function transcribeUri(uri, { purpose = 'utterance', bias = DEFAULT
  */
 export async function voxtralDictate({
   purpose = 'utterance',
+  bias,
   maxMs = 12000,
-  silenceMs = 1500,
+  silenceMs = 6000,
   noSpeechMs = 6000,
   control = null,
   onLevel = null,
@@ -271,6 +297,9 @@ export async function voxtralDictate({
   if (!isVoxtralRecordingAvailable()) return '';
   const uri = await recordUtterance({ maxMs, silenceMs, noSpeechMs, control, onLevel });
   if (!uri || control?.cancelled) return '';
-  const text = await transcribeUri(uri, { purpose });
+  const text = await transcribeUri(uri, {
+    purpose,
+    bias: bias || DEFAULT_BIAS,
+  });
   return control?.cancelled ? '' : text;
 }

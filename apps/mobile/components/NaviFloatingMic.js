@@ -26,7 +26,7 @@ import {
   subscribeComposerPresence,
 } from '@/services/naviComposerPresence';
 import { markVoicePreferred } from '@/services/naviVoiceSession';
-import { getVoicePreferences } from '@/services/voice/voicePreferences';
+import { messageForDictationError } from '@/services/voice/voiceMicHandler';
 import naviVoice from './NaviVoice';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
@@ -116,14 +116,20 @@ export default function NaviFloatingMic({
   }, []);
 
   const deliverOnce = useCallback(
-    (text, { allowEmpty = false } = {}) => {
+    (text, { allowEmpty = false, errorCode = null } = {}) => {
       setIsListening(false);
       setMicReady(false);
       const trimmed = (text || '').trim();
+      const failure = errorCode || naviVoice.lastListenFailure;
       if (!trimmed && !allowEmpty) {
         setHeard('');
-        // Quiet: conversation / speakThenListen already retries; only flash on tap path.
+        if (failure === 'unavailable' || failure === 'permission_denied') {
+          flash(messageForDictationError(failure));
+          naviVoice.clearListenFailure();
+          return;
+        }
         flash('Je n’ai rien entendu.');
+        naviVoice.clearListenFailure();
         return;
       }
       if (trimmed) {
@@ -171,32 +177,54 @@ export default function NaviFloatingMic({
         await onVoiceResultRef.current?.(trimmed);
       },
     });
-  }, []);
+  }, [flash]);
+
+  const activateThen = useCallback(
+    async (seed, onAccepted) => {
+      setNotice(null);
+      setIsListening(true);
+      setMicReady(false);
+      try {
+        const result = await naviVoice.activateVoiceInteraction({
+          seedUtterance: seed,
+          onAccepted: async (acceptedSeed) => {
+            setMicReady(true);
+            await onAccepted(acceptedSeed);
+          },
+        });
+        if (result !== 'accepted') {
+          setIsListening(false);
+          setMicReady(false);
+          if (result === 'busy') {
+            flash('Navi est occupée — réessayez');
+          }
+        }
+      } catch (err) {
+        console.warn('[voice] activateThen failed:', err?.message || err);
+        setIsListening(false);
+        setMicReady(false);
+        flash('Erreur voix — réessayez');
+      }
+    },
+    [flash]
+  );
 
   const oneShotListen = useCallback(async () => {
     markVoicePreferred();
     setHeard('');
     setNotice(null);
-    // Overlay up straight away — a tap needs an acknowledgement, and the scrim
-    // is what makes the session cancellable — but `micReady` keeps it honest
-    // about whether the mic is open yet.
     setMicReady(false);
     setIsListening(true);
     const started = await naviVoice.startDictation({
       onPartial: setHeard,
       onStart: () => setMicReady(true),
-      onFinal: (text) => deliverOnce(text),
+      onFinal: (text) => deliverOnce(text, { errorCode: naviVoice.lastListenFailure }),
       onError: (code) => {
         setIsListening(false);
         setMicReady(false);
         setHeard('');
-        flash(
-          code === 'unavailable'
-            ? 'La dictée demande une version installée de l’app.'
-            : code === 'permission_denied'
-              ? 'Navi a besoin du micro pour t’écouter.'
-              : 'Je n’ai pas réussi à écouter. Réessaie.'
-        );
+        flash(messageForDictationError(code));
+        naviVoice.clearListenFailure();
       },
     });
     if (!started) setIsListening(false);
@@ -210,20 +238,27 @@ export default function NaviFloatingMic({
       const ok = await naviVoice.startWakeWordListener(
         (command) => {
           const seed = String(command || '').trim();
-          const auto = getVoicePreferences().autoConversation !== false;
-          if (enableConversationRef.current && auto) {
-            openConversation({ seedUtterance: seed });
-            return;
-          }
-          if (enableConversationRef.current && !auto) {
-            // Pref off: one-shot deliver into chat, no keep-listening loop.
-            deliverOnce(seed, { allowEmpty: true });
-            return;
-          }
-          // Pre-auth: hand off to host (auth guide / welcome).
-          deliverOnce(seed, { allowEmpty: true });
+          // Fire-and-forget async: the native wake callback must not block.
+          void (async () => {
+            try {
+              if (enableConversationRef.current) {
+                await activateThen(seed, (acceptedSeed) =>
+                  openConversation({ seedUtterance: acceptedSeed })
+                );
+                return;
+              }
+              await activateThen(seed, (acceptedSeed) =>
+                deliverOnce(acceptedSeed, { allowEmpty: true })
+              );
+            } catch (err) {
+              console.warn('[voice] wake handler failed:', err?.message || err);
+            }
+          })();
         },
-        { acceptDirectAuth }
+        {
+          acceptDirectAuth,
+          onUnavailable: () => flash('Wake indisponible — appuie sur le micro'),
+        }
       );
       if (!ok && !cancelled) {
         flash('Wake indisponible — appuie sur le micro');
@@ -237,7 +272,7 @@ export default function NaviFloatingMic({
       naviVoice.cancelDictation();
       if (echoTimer.current) clearTimeout(echoTimer.current);
     };
-  }, [openConversation, deliverOnce, flash, enableConversation]);
+  }, [openConversation, deliverOnce, flash, enableConversation, activateThen]);
 
   // Leaving the app step closes conversation so auth/welcome regain one-shot mic.
   useEffect(() => {
@@ -259,21 +294,18 @@ export default function NaviFloatingMic({
   }, [flash]);
 
   const handlePress = useCallback(async () => {
-    // While the mic is live this has exactly one meaning: stop. The conversation
-    // check has to come first — during a listening turn `isListening` is also
-    // true, and ending only that turn let the loop reopen the mic half a second
-    // later, which reads as the tap having done nothing at all.
     if (naviVoice.inConversation || naviVoice.isListening) {
       await stopEverything();
       return;
     }
     if (enableConversationRef.current) {
-      // Empty seed → host speaks « Oui ? », then conversation listens.
-      await openConversation({ seedUtterance: '' });
+      await activateThen('', (seed) => openConversation({ seedUtterance: seed }));
       return;
     }
-    await oneShotListen();
-  }, [openConversation, oneShotListen, stopEverything]);
+    await activateThen('', async () => {
+      await oneShotListen();
+    });
+  }, [openConversation, oneShotListen, stopEverything, activateThen]);
 
   const pressRef = useRef(handlePress);
   pressRef.current = handlePress;

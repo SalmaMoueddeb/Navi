@@ -312,7 +312,26 @@ export async function sendChatMessage(
   } = {}
 ) {
   const trimmed = (text || '').trim();
-  if ((!trimmed && !image) || inFlight) return null;
+  if (!trimmed && !image) return null;
+
+  // A second voice turn while chat is still streaming used to return null with
+  // no bubble and no spoken feedback — mic kept listening, chat stayed empty.
+  if (inFlight) {
+    if (interactionMode === 'voice') {
+      try {
+        await naviVoice.speak('Un instant, je termine.');
+      } catch {
+        /* ignore */
+      }
+      const started = Date.now();
+      while (inFlight && Date.now() - started < 10000) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      if (inFlight) return null;
+    } else {
+      return null;
+    }
+  }
 
   const displayText = trimmed || 'Analyse cette image';
   setInteractionMode(interactionMode);
