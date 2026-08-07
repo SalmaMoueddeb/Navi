@@ -2590,6 +2590,20 @@ export class NaviBrowserAgent {
         const afterSnapshot = await this._snapshotWhenReady('elements', { quiet: true });
         const postEval = evaluateActionResult(action, result, snapshot, afterSnapshot);
 
+        // History is recorded before the after-snapshot exists. Patch `changed`
+        // when the page clearly moved so the planner does not see "SANS EFFET"
+        // on a successful YouTube-style SPA search.
+        if (
+          this._history.length &&
+          postEval.impact !== 'none' &&
+          postEval.impact !== 'minor'
+        ) {
+          const last = this._history[this._history.length - 1];
+          if (last && last.type === action?.type && last.ref === action?.ref) {
+            last.changed = true;
+          }
+        }
+
         if (postEval.impact === 'major' || postEval.impact === 'significant') {
           // Real movement. Forget the attempt history — a page that changed is a
           // new problem, and carrying counts across it would make the next

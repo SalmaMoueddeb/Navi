@@ -279,6 +279,35 @@ check('existing query params alone do not complete search', () => {
   assert.strictEqual(subGoals[1].done, false);
 });
 
+check('SPA search: heavy DOM refill completes search without URL change', () => {
+  const started = [{ ...WIKI_GOALS[0], done: true }, WIKI_GOALS[1], WIKI_GOALS[2]];
+  const { subGoals } = updateSubGoals(started, {
+    beforeUrl: 'https://www.youtube.com/',
+    afterUrl: 'https://www.youtube.com/',
+    targetSite: 'youtube.com',
+    history: [
+      { type: 'type', ok: true },
+      { type: 'click', ok: true, searchSubmit: true },
+    ],
+    analysis: null,
+    beforeElementCount: 15,
+    afterElementCount: 80,
+  });
+  assert.strictEqual(subGoals[1].done, true);
+});
+
+check('youtube results URL completes search', () => {
+  const goals = [{ order: 1, action: 'search', what: 'fnaf', done: false }];
+  assert.strictEqual(
+    isStepComplete(goals[0], {
+      beforeUrl: 'https://www.youtube.com/',
+      afterUrl: 'https://www.youtube.com/results?search_query=fnaf',
+      history: [{ type: 'submit', ok: true }],
+    }),
+    true
+  );
+});
+
 // --- helpers and hostile input ---------------------------------------------
 
 check('www and subdomains count as the target site', () => {

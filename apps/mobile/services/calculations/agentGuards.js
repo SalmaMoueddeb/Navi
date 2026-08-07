@@ -197,6 +197,25 @@ function normalizeSubGoals(raw) {
   }));
 }
 
+/**
+ * Default steps when Agent 5 omits `sub_goals` — without these, `allComplete`
+ * never fires and the planner re-runs search on every results page.
+ */
+function inferSubGoalsForTask(taskDescription, agent5Output, parameters = {}, userGoal = null) {
+  const normalized = normalizeSubGoals(agent5Output?.sub_goals);
+  if (normalized.length > 0) return normalized;
+
+  if (taskDescription === 'search_general') {
+    const what =
+      (parameters?.query && String(parameters.query).trim()) ||
+      (userGoal && String(userGoal).trim()) ||
+      'recherche';
+    return [{ order: 1, action: 'search', what: what.slice(0, 200), done: false }];
+  }
+
+  return [];
+}
+
 function matchesAny(patterns, ...texts) {
   const haystack = texts.filter(Boolean).join(' ');
   if (!haystack) return false;
@@ -367,7 +386,7 @@ function admitTask(agent5Output) {
         agent5Output.success_criteria.trim()
           ? agent5Output.success_criteria.trim().slice(0, 300)
           : null,
-      subGoals: normalizeSubGoals(agent5Output.sub_goals),
+      subGoals: inferSubGoalsForTask(taskDescription, agent5Output, parameters, userGoal),
       proposedOptions: Array.isArray(agent5Output.proposed_options)
         ? agent5Output.proposed_options.slice(0, 8)
         : [],
@@ -594,6 +613,7 @@ module.exports = {
   admitUserValue,
   checkAction,
   normalizeSubGoals,
+  inferSubGoalsForTask,
   MAX_SUB_GOALS,
   looksLikeTyposquat,
   isSameSite,

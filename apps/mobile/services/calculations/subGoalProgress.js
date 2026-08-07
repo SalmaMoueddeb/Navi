@@ -65,7 +65,7 @@ function sameOrigin(url, site) {
 
 /** A URL that is a search / results page rather than a piece of content. */
 const SEARCH_URL_RE =
-  /[?&](q|query|search|s|k|text|recherche)=|\/search\/result|\/search|\/recherche|special:search/i;
+  /[?&](q|query|search|s|k|text|recherche|search_query)=|\/search\/result|\/search|\/recherche|special:search|\/results\b/i;
 
 function looksLikeSearchUrl(url) {
   return SEARCH_URL_RE.test(String(url || ''));
@@ -130,6 +130,16 @@ function isStepComplete(goal, context) {
       const queryMoved = queryPart(beforeUrl) !== queryPart(afterUrl);
       const moved = pathMoved || queryMoved;
       if (state) return state === 'results' || state === 'article';
+      // SPA results (YouTube, etc.): DOM refills heavily without a URL change.
+      const beforeCount = Number(context.beforeElementCount);
+      const afterCount = Number(context.afterElementCount);
+      if (
+        Number.isFinite(beforeCount) &&
+        Number.isFinite(afterCount) &&
+        afterCount - beforeCount >= 10
+      ) {
+        return true;
+      }
       return !!moved;
     }
 

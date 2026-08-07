@@ -108,7 +108,7 @@ check('ok with nothing changed is the case that needs a strategy', () => {
   assert.strictEqual(evaluated.recovery.reason, 'silent_action');
 });
 
-check('the executor saying changed:false overrides a hopeful diff', () => {
+check('the executor saying changed:false overrides a hopeful diff for type', () => {
   // The page renders a spinner, so the element count moved — but the typed text
   // was reverted by the framework and the executor knows it.
   const after = snap({ elements: Array.from({ length: 30 }, (_, i) => ({ ref: String(i) })) });
@@ -119,6 +119,18 @@ check('the executor saying changed:false overrides a hopeful diff', () => {
     after
   );
   assert.strictEqual(evaluated.impact, 'none');
+});
+
+check('a click with changed:false but a heavy DOM refill counts as progress', () => {
+  const after = snap({ elements: Array.from({ length: 40 }, (_, i) => ({ ref: String(i) })) });
+  const evaluated = evaluateActionResult(
+    { type: 'click', ref: '5', why: 'Lancer la recherche' },
+    { ok: true, changed: false },
+    snap(),
+    after
+  );
+  assert.strictEqual(evaluated.impact, 'significant');
+  assert.strictEqual(evaluated.recovery, null);
 });
 
 check('a failed action always needs a strategy', () => {

@@ -13,6 +13,7 @@ const {
   admitTask,
   admitUserValue,
   checkAction,
+  inferSubGoalsForTask,
   looksLikeTyposquat,
   isSameSite,
   MIN_CONFIDENCE,
@@ -119,6 +120,24 @@ check('a missing task type with a site becomes search_general', () => {
   const result = admitTask(classification({ task_description: null }));
   assert.strictEqual(result.admitted, true);
   assert.strictEqual(result.task.taskDescription, 'search_general');
+});
+
+check('search_general without sub_goals gets a default search step', () => {
+  const result = admitTask(
+    classification({
+      task_description: 'search_general',
+      user_goal: 'Put markiplier game fnaf',
+      parameters: {},
+    })
+  );
+  assert.strictEqual(result.admitted, true);
+  assert.strictEqual(result.task.subGoals.length, 1);
+  assert.strictEqual(result.task.subGoals[0].action, 'search');
+  assert.ok(result.task.subGoals[0].what.includes('markiplier'));
+  assert.strictEqual(
+    inferSubGoalsForTask('search_general', { sub_goals: [] }, {}, 'test query')[0].what,
+    'test query'
+  );
 });
 
 check('a low-confidence guess is refused', () => {

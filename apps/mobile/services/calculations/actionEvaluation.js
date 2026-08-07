@@ -180,6 +180,28 @@ function evaluateActionResult(action, result, beforeSnapshot, afterSnapshot) {
   // The in-page executor's own verdict, which knows things a snapshot diff
   // cannot — whether typed text survived the framework's next render.
   if (result.changed === false) {
+    const type = action?.type;
+    // Typed text reverted: trust the executor even if a spinner moved the DOM.
+    if (type === 'type') {
+      return {
+        impact: 'none',
+        changes,
+        recovery: { needsStrategy: true, reason: 'silent_action' },
+      };
+    }
+    // Clicks/submits on SPAs (YouTube search): URL unchanged but results rendered.
+    if (
+      (type === 'click' || type === 'submit') &&
+      (changes.elementDelta > SIGNIFICANT_ELEMENT_DELTA ||
+        changes.url ||
+        changes.title)
+    ) {
+      return {
+        impact: changes.url ? 'major' : 'significant',
+        changes,
+        recovery: null,
+      };
+    }
     return {
       impact: 'none',
       changes,
