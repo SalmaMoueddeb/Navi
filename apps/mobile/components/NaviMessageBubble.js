@@ -73,14 +73,15 @@ export default function NaviMessageBubble({
   // An empty Navi bubble is one that is still being written into.
   const awaitingFirstToken = isNavi && !message.text;
 
-  // Check if this is a grouped error
-  if (isNavi && isGroupedError(message)) {
-    return (
-      <View style={[s.msgRow, s.naviRow]}>
-        <NaviGroupedErrorBubble message={message} />
-      </View>
-    );
-  }
+  // A run of failures collapses into one bubble instead of a wall of them.
+  //
+  // THIS IS ONLY DECIDED HERE — it is rendered further down, after the hooks.
+  // It used to return early on this line, above five hooks, so a message that
+  // BECAME a grouped error (which is how they arrive: the group forms as the
+  // retries fail) rendered fewer hooks than it had the render before, and React
+  // tore the whole tree down with "Rendered fewer hooks than expected". Hooks
+  // cannot sit behind a condition; the early return goes below them.
+  const groupedError = isNavi && isGroupedError(message);
 
   const searchResults = message.searchResults || [];
   const hasSearchResults = searchResults.length > 0;
@@ -106,6 +107,16 @@ export default function NaviMessageBubble({
     loop.start();
     return () => loop.stop();
   }, [awaitingFirstToken, pulse]);
+
+  // Every hook above has run, so this return is safe: it changes what is drawn,
+  // never how many hooks were called.
+  if (groupedError) {
+    return (
+      <View style={[s.msgRow, s.naviRow]}>
+        <NaviGroupedErrorBubble message={message} />
+      </View>
+    );
+  }
 
   const task = message.webTask;
   const status = task?.status;

@@ -1,9 +1,23 @@
+import { Ionicons } from '@expo/vector-icons';
 import { Tabs } from 'expo-router';
 import { useCallback } from 'react';
 
 import naviVoice from '@/components/NaviVoice';
 import NaviTabBar from '@/components/ui/NaviTabBar';
 import { submitUserTurn } from '@/services/NaviBrowserConversation';
+
+/**
+ * A tab's glyph, declared beside the route it belongs to.
+ *
+ * FILLED WHEN SELECTED, OUTLINE OTHERWISE. That is the second, non-colour
+ * signal for which tab you are on — `NaviTabBar` already changes the label's
+ * weight for the same reason, and neither depends on being able to tell the
+ * active violet from the inactive grey.
+ */
+const tabIcon = (name) =>
+  function TabIcon({ color, focused, size }) {
+    return <Ionicons name={focused ? name : `${name}-outline`} size={size} color={color} />;
+  };
 
 /**
  * Four tabs: Browser, Chat, Scanner, Account.
@@ -44,10 +58,22 @@ export default function TabLayout() {
       screenOptions={{ headerShown: false }}
       tabBar={(props) => <NaviTabBar {...props} onMicPress={handleMicPress} />}
     >
-      <Tabs.Screen name="index" options={{ title: 'Navigation' }} />
-      <Tabs.Screen name="navi" options={{ title: 'Navi' }} />
-      <Tabs.Screen name="explore" options={{ title: 'Scanner' }} />
-      <Tabs.Screen name="compte" options={{ title: 'Compte' }} />
+      <Tabs.Screen
+        name="index"
+        options={{ title: 'Navigation', tabBarIcon: tabIcon('navigate') }}
+      />
+      <Tabs.Screen
+        name="navi"
+        options={{ title: 'Navi', tabBarIcon: tabIcon('chatbubble-ellipses') }}
+      />
+      <Tabs.Screen
+        name="explore"
+        options={{ title: 'Scanner', tabBarIcon: tabIcon('scan') }}
+      />
+      <Tabs.Screen
+        name="compte"
+        options={{ title: 'Compte', tabBarIcon: tabIcon('person-circle') }}
+      />
     </Tabs>
   );
 }
