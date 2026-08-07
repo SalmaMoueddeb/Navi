@@ -47,7 +47,6 @@ import {
   submitUserTurn,
 } from '@/services/NaviBrowserConversation';
 import { useKeyboardOffset } from '@/hooks/useKeyboardOffset';
-import { claimComposer } from '@/services/naviComposerPresence';
 import { terminalActions } from '@/services/calculations/actionNarration';
 import { getMessages, isSending, subscribeMessages, dismissVoiceReadPrompt } from '@/services/naviChatSession';
 import NaviActionNarration from './NaviActionNarration';
@@ -251,7 +250,11 @@ export default function NaviChatDock({
   }, [sheetExpanded]);
 
   // Always claim while this dock is mounted — the voice bar is a composer.
-  useEffect(() => claimComposer(), []);
+  // NOT CLAIMED ANY MORE. `claimComposer` exists to stop two microphones being
+  // on screen at once, and this dock no longer has one — claiming would only
+  // hide the single remaining mic on the one tab where people browse.
+  // The mechanism stays in `naviComposerPresence` for whatever grows a composer
+  // with a mic next; it simply has no claimant today.
 
   // A bar, not just a number. Watching 3/6 climb tells the user nothing about
   // whether the agent is working or stuck; a bar that moves alongside a sentence
@@ -302,7 +305,9 @@ export default function NaviChatDock({
         .join(' — ')
     : busy
       ? 'Navi écrit…'
-      : lastNavi?.text || 'Parler à Navi';
+      // No « Parler à Navi » fallback: the collapsed bar is not drawn at all
+      // when there is no last message, so this branch only ever runs with one.
+      : lastNavi?.text || '';
 
   const meta = agentActive
     ? isHandoff
@@ -533,28 +538,13 @@ export default function NaviChatDock({
         </View>
       ) : null}
 
-      {/* Mic stays available; keep it compact when the agent is mid-run so the
-          page stays the main surface. */}
-      <TouchableOpacity
-        style={[
-          s.bigMic,
-          listening && s.bigMicActive,
-          s.bigMicCompact,
-        ]}
-        onPress={toggleMic}
-        accessibilityRole="button"
-        accessibilityLabel={listening ? 'Arrêter d’écouter' : 'Parler à Navi'}
-        accessibilityState={{ busy: listening }}
-      >
-        <Ionicons
-          name={listening ? 'radio-outline' : 'mic'}
-          size={22}
-          color={colors.textOnPrimary}
-        />
-        <Text style={s.bigMicLabel} numberOfLines={1}>
-          {listening ? 'J’écoute…' : 'Parler'}
-        </Text>
-      </TouchableOpacity>
+      {/* NO MIC HERE ANY MORE.
+          This was a "Parler à Navi" button, and it was the second microphone on
+          the Navigation tab — which is why the floating one used to vanish the
+          moment you opened a page: `claimComposer` told it to hide so the two
+          would not sit eight millimetres apart doing the same thing. The mic is
+          the draggable orb now, on every screen including this one, so there is
+          nothing to hide from and nothing to duplicate. */}
 
       {floating && awaitingUserAnswer ? renderCompactAnswer() : null}
 
@@ -567,6 +557,16 @@ export default function NaviChatDock({
   );
 
   if (!sheetExpanded) {
+    // NOTHING TO SAY, NOTHING DRAWN.
+    //
+    // Collapsed and idle, this bar read « Parler à Navi » — an invitation to do
+    // the one thing the floating orb is already there for, laid across the
+    // bottom of the page the user is trying to read. It earns its place only
+    // when it is carrying something: an agent running, a reply being written,
+    // a question waiting, or the last thing Navi said.
+    const hasSomethingToShow = agentActive || busy || needsAnswer || !!lastNavi;
+    if (!hasSomethingToShow) return null;
+
     return renderVoiceChrome(true);
   }
 

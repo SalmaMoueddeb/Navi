@@ -484,14 +484,10 @@ export default function NaviIntakeScreen() {
           <Text style={s.hStatusText}>{orbStatus}</Text>
         </View>
         <View style={s.hRight}>
-          <TouchableOpacity
-            onPress={handleVoicePress}
-            style={s.headerBtn}
-            accessibilityRole="button"
-            accessibilityLabel={listening ? 'Arrêter la dictée' : 'Parler à Navi'}
-          >
-            <Ionicons name={listening ? 'stop-circle' : 'mic'} size={18} color={colors.accent} />
-          </TouchableOpacity>
+          {/* No mic here either. The draggable orb is the one microphone in the
+              app now, on every screen — a second one in this header would be
+              the same duplicate the browser dock had, just in a different
+              corner. Only "new conversation" remains. */}
           {messages.length > 0 && (
             <TouchableOpacity
               onPress={onReset}

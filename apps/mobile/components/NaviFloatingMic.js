@@ -22,10 +22,6 @@ import NaviListeningOverlay from './ui/NaviListeningOverlay';
 import NaviOrb from './ui/NaviOrb';
 import { naviMicSlot, naviTabBarHeight } from './ui/NaviTabBar';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
-import {
-  isComposerOpen,
-  subscribeComposerPresence,
-} from '@/services/naviComposerPresence';
 import { markVoicePreferred } from '@/services/naviVoiceSession';
 import { getVoicePreferences } from '@/services/voice/voicePreferences';
 import naviVoice from './NaviVoice';
@@ -102,7 +98,6 @@ export default function NaviFloatingMic({
   const [heard, setHeard] = useState('');
   const [notice, setNotice] = useState(null);
   const [showHint, setShowHint] = useState(true);
-  const [composerOpen, setComposerOpen] = useState(isComposerOpen);
   const { tokens } = useNaviTheme();
   const insets = useSafeAreaInsets();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
@@ -173,11 +168,6 @@ export default function NaviFloatingMic({
     }, 5000);
     return () => clearTimeout(timer);
   }, [hintAnim]);
-
-  useEffect(() => {
-    setComposerOpen(isComposerOpen());
-    return subscribeComposerPresence(setComposerOpen);
-  }, []);
 
   const flash = useCallback((message) => {
     setNotice(message);
@@ -439,7 +429,14 @@ export default function NaviFloatingMic({
     return isListening ? 'listening' : 'idle';
   }, [voiceStatus, isListening, micReady]);
 
-  if (composerOpen && !active) return null;
+  // THE MIC NO LONGER HIDES ITSELF.
+  //
+  // It used to disappear whenever a screen declared a composer open, because
+  // the chat dock over the Navigation tab had its own "Parler à Navi" button
+  // and two identical mics eight millimetres apart is worse than one. The dock
+  // has no mic now, so the rule had exactly one effect left: the mic vanished
+  // the moment you opened a page — on the one tab where you are most likely to
+  // want to ask for something.
 
   // Hooks above have already run — the engine, the wake listener and the
   // conversation loop are all live. Only the drawing is skipped.

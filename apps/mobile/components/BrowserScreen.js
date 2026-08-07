@@ -88,7 +88,7 @@ import NaviErrorRecovery from './NaviErrorRecovery';
 import GlassCard from './ui/GlassCard';
 import NaviOrb from './ui/NaviOrb';
 import NaviScreenBackground from './ui/NaviScreenBackground';
-import { NAVI_TAB_BAR_SPACE } from './ui/NaviTabBar';
+import { NAVI_TAB_BAR_SPACE, naviTabBarHeight } from './ui/NaviTabBar';
 import naviVoice from './NaviVoice';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
@@ -164,6 +164,14 @@ export default function BrowserScreen() {
   const insets = useSafeAreaInsets();
   // Exact footprint of NaviTabBar — no extra gap (that made a black band).
   const tabBarClearance = tabBarClearancePx(minTouchTarget, insets.bottom);
+
+  /**
+   * How far the browser's back/forward/home/refresh row is lifted so it lands
+   * just above the tab bar — the bar's own float distance, plus its height,
+   * plus a small breathing gap. Derived from the same two numbers the bar lays
+   * itself out with, so the two cannot drift apart.
+   */
+  const browserControlsLift = Math.max(insets.bottom, 14) + naviTabBarHeight(tokens) + 8;
 
   const webViewRef = useRef(null);
   // WHAT THE SCREENSHOT IS TAKEN OF, and why it is not `webViewRef`.
@@ -1891,8 +1899,17 @@ export default function BrowserScreen() {
       ) : null}
       </View>
 
-      {/* Browser controls, floating clear of the tab bar. */}
-      <View style={s.navBarWrap} pointerEvents="box-none">
+      {/* Browser controls, sitting DIRECTLY above the tab bar.
+          Measured against the bar's real geometry rather than the padding
+          constant: `NAVI_TAB_BAR_SPACE` assumes a 14pt safe-area inset, and on
+          a phone with a 34pt one that is 20pt out — enough to leave the
+          controls floating in the middle of nothing. `naviTabBarHeight` and the
+          live inset are what the bar itself lays out with, so this tracks it
+          exactly at every touch-target size. */}
+      <View
+        style={[s.navBarWrap, { marginBottom: browserControlsLift }]}
+        pointerEvents="box-none"
+      >
         <GlassCard depth="base" radius={26} overContent contentStyle={s.navBar}>
           <TouchableOpacity
             onPress={handleGoBack}
@@ -1953,22 +1970,10 @@ export default function BrowserScreen() {
             </TouchableOpacity>
           )}
 
-          {/* Page analysis. Never automatic — see NaviPageAnalysis. */}
-          <TouchableOpacity
-            onPress={handleExplainPage}
-            disabled={isAnalyzing}
-            style={s.navBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Expliquer cette page"
-            accessibilityHint="Navi lit cette page et vous explique à quoi elle sert"
-            accessibilityState={{ disabled: isAnalyzing, busy: isAnalyzing }}
-          >
-            {isAnalyzing ? (
-              <ActivityIndicator size="small" color={colors.accent} />
-            ) : (
-              <Ionicons name="help-circle-outline" size={23} color={colors.accent} />
-            )}
-          </TouchableOpacity>
+          {/* FOUR CONTROLS, and only the four a browser needs: back, forward,
+              home, reload. "Expliquer cette page" used to sit here as a fifth —
+              it is a Navi action, not a navigation one, and asking for it is
+              what the mic and the chat dock are for. */}
         </GlassCard>
       </View>
 
@@ -2230,7 +2235,8 @@ function makeStyles(t) {
     navBarWrap: {
       paddingHorizontal: 14,
       paddingBottom: 10,
-      marginBottom: NAVI_TAB_BAR_SPACE - 14,
+      // `marginBottom` is supplied at the call site from the live safe-area
+      // inset, which a stylesheet built from tokens alone cannot see.
     },
     navBar: {
       flexDirection: 'row',

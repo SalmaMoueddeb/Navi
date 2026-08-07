@@ -57,12 +57,17 @@ import GlassCard from './GlassCard';
 
 /**
  * Bar height + the 14pt it floats above the safe area + the 42pt the mic dock
- * rises above the glass. Screens pad by this, and the mic's overhang is part of
- * it — without that term the last line of a scrolled list stops directly under
- * the orb, which is opaque. 42 is half the dock's LARGEST diameter (84), so the
- * clearance holds at every touch-target size rather than only the default one.
+ * rises above the glass. Screens pad by this so a scrolled list does not end
+ * underneath the bar.
+ *
+ * THE MIC TERM WAS 42, from when the dock sat half above the glass. The bubble
+ * parks CENTRED on the bar now, so it barely clears it: 2pt at the smallest
+ * touch target, and nothing at the larger ones, where the bar grows faster than
+ * the bubble does. Reserving 42 pushed everything that pads by this a clear
+ * 38pt too high — visible as a gap between the browser's controls and the bar
+ * they are meant to sit just above.
  */
-export const NAVI_TAB_BAR_SPACE = 72 + 14 + 14 + 42;
+export const NAVI_TAB_BAR_SPACE = 72 + 14 + 14 + 4;
 
 /**
  * The bar's own height, and the width of the gap kept clear in its middle.
