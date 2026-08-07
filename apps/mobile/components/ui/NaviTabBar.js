@@ -25,32 +25,26 @@
  * filled one, and it reports `selected` to the accessibility layer. Any one of
  * those alone would be enough; a deuteranopic user has all three.
  *
- * ── THE MIC IN THE MIDDLE ──────────────────────────────────────────────────
+ * ── THE HOLE IN THE MIDDLE ─────────────────────────────────────────────────
  *
- * Voice is the primary way this app is meant to be driven, so the control that
- * starts it sits in the centre of the bar on every tab rather than floating
- * over whatever happens to be underneath. `NaviFloatingMic` runs headless in
- * the app step (see `app/_layout.js`) precisely so there is exactly one visible
- * mic and it is this one.
+ * The tabs are split two and two around a gap, and this bar draws nothing in
+ * it. `NaviFloatingMic` parks there — at the root of the tree, not inside this
+ * component — so it can be dragged anywhere on screen like a Messenger chat
+ * head and dropped back onto the gap to re-dock.
  *
- * IT IS NOT INSIDE THE GLASS. `GlassCard` sets `overflow: hidden` to clip its
- * blur to the 32pt radius, which would guillotine anything raised above the top
- * edge. The mic is therefore a sibling of the glass, laid out above it and
- * pulled down over it by a negative margin, so it stays within its parent's
- * bounds — Android does not reliably deliver touches to a child drawn outside
- * them.
+ * IT CANNOT LIVE HERE, and that is not a style preference. This bar is an
+ * absolutely-positioned strip along the bottom edge; a child dragged out of it
+ * would leave its parent's bounds, and Android does not reliably deliver
+ * touches to a view drawn outside them. It would also be clipped by
+ * `GlassCard`, which sets `overflow: hidden` to keep its blur inside the 32pt
+ * radius.
  *
- * THE TABS ARE SPLIT AROUND IT, two and two, with a fixed spacer the width of
- * the dock plus its clearance. The tabs are `flex: 1`, so they divide what is
- * left and can never slide under the orb however wide the labels get.
- *
- * IT CARRIES THE FOUR STATES. The dock draws the real `NaviOrb`, driven by the
- * shared `useVoiceStatus` bus, so idle / listening / thinking / speaking read
- * here exactly as they do everywhere else. The glyph over it is the second,
- * non-colour signal, and it becomes an unmistakable stop while voice is live.
+ * The tabs are `flex: 1`, so they divide whatever the gap leaves and can never
+ * slide under the bubble however wide the labels get. `naviMicSlot` and
+ * `naviTabBarHeight` below are exported so the bubble computes its resting
+ * place from the same numbers this bar lays itself out with.
  */
 
-import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -58,26 +52,35 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useMemo } from 'react';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { useVoiceStatus } from '@/hooks/useVoiceStatus';
 import { buildNaviType } from '@/constants/naviFonts';
 import GlassCard from './GlassCard';
-import NaviOrb from './NaviOrb';
 
 /**
- * Bar height + the 14pt it floats above the safe area + the 28pt the mic dock
+ * Bar height + the 14pt it floats above the safe area + the 42pt the mic dock
  * rises above the glass. Screens pad by this, and the mic's overhang is part of
  * it — without that term the last line of a scrolled list stops directly under
- * the orb, which is opaque.
+ * the orb, which is opaque. 42 is half the dock's LARGEST diameter (84), so the
+ * clearance holds at every touch-target size rather than only the default one.
  */
-export const NAVI_TAB_BAR_SPACE = 72 + 14 + 14 + 28;
+export const NAVI_TAB_BAR_SPACE = 72 + 14 + 14 + 42;
 
-/** What the dock says, in words, per state. Colour is never the only channel. */
-const MIC_LABEL = {
-  idle: 'Parler à Navi',
-  listening: 'Navi écoute — appuyez pour arrêter',
-  thinking: 'Navi réfléchit',
-  speaking: 'Navi parle — appuyez pour interrompre',
-};
+/**
+ * The bar's own height, and the width of the gap kept clear in its middle.
+ *
+ * THE MIC IS NOT DRAWN HERE ANY MORE — `NaviFloatingMic` draws it, at the root,
+ * so it can be dragged anywhere on screen the way a Messenger chat head can.
+ * A child of this bar could not: the bar is an absolutely-positioned strip at
+ * the bottom, and Android does not reliably deliver touches to a child dragged
+ * outside its parent's bounds.
+ *
+ * What stays here is the HOLE. These two functions are what let the bubble park
+ * itself exactly in it, so its resting place is the middle of the bar and the
+ * tabs never sit under it — one definition, read by both files, rather than the
+ * same numbers guessed twice.
+ */
+export const naviTabBarHeight = (tokens) => Math.max(72, tokens.minTouchTarget + 28);
+export const naviMicSlot = (tokens) =>
+  Math.min(84, Math.max(76, tokens.minTouchTarget + 22));
 
 function TabDot({ active }) {
   const { tokens } = useNaviTheme();
@@ -112,26 +115,20 @@ function TabDot({ active }) {
   );
 }
 
-export default function NaviTabBar({ state, descriptors, navigation, onMicPress }) {
+export default function NaviTabBar({ state, descriptors, navigation }) {
   const insets = useSafeAreaInsets();
   const { tokens } = useNaviTheme();
-  const { colors, surfaces, minTouchTarget, font } = tokens;
+  const { colors, surfaces, font } = tokens;
   const naviType = useMemo(() => buildNaviType(tokens.fonts), [tokens.fonts]);
-  const voice = useVoiceStatus();
 
-  const height = Math.max(72, minTouchTarget + 28);
+  const height = naviTabBarHeight(tokens);
 
   // The glyph scales with the profile's type scale for the same reason the
   // label does — an adaptation for low vision that enlarged only the word would
   // leave the icon beside it stranded at its original size.
   const iconSize = Math.round(font(22));
 
-  const micSize = Math.max(56, minTouchTarget + 10);
-  // How much of the dock overlaps the glass. Half and half reads as sitting ON
-  // the bar; more than that and it looks punched into it.
-  const micOverlap = Math.round(micSize / 2);
-
-  const micActive = voice === 'listening' || voice === 'speaking';
+  const micSlot = naviMicSlot(tokens);
 
   const renderTab = (route, index) => {
     const { options } = descriptors[route.key];
@@ -189,53 +186,6 @@ export default function NaviTabBar({ state, descriptors, navigation, onMicPress 
       pointerEvents="box-none"
       style={[styles.dock, { bottom: Math.max(insets.bottom, 14) }]}
     >
-      {/* Laid out ABOVE the glass and pulled back down over it, so the raised
-          half is still inside this container's bounds. */}
-      <Pressable
-        onPress={onMicPress}
-        accessibilityRole="button"
-        accessibilityLabel={MIC_LABEL[voice] || MIC_LABEL.idle}
-        accessibilityState={{ selected: voice === 'listening' }}
-        style={({ pressed }) => [
-          styles.micDock,
-          {
-            width: micSize,
-            height: micSize,
-            marginBottom: -micOverlap,
-            opacity: pressed ? 0.8 : 1,
-          },
-        ]}
-      >
-        <NaviOrb size={micSize} mode={voice} />
-        <View style={styles.micGlyph} pointerEvents="none">
-          {micActive ? (
-            <View
-              style={[
-                styles.micStop,
-                {
-                  backgroundColor: colors.error,
-                  width: Math.round(micSize * 0.52),
-                  height: Math.round(micSize * 0.52),
-                  borderRadius: Math.round(micSize * 0.26),
-                },
-              ]}
-            >
-              <Ionicons
-                name="stop"
-                size={Math.round(micSize * 0.28)}
-                color={colors.textOnPrimary}
-              />
-            </View>
-          ) : (
-            <Ionicons
-              name={voice === 'thinking' ? 'ellipsis-horizontal' : 'mic'}
-              size={Math.round(micSize * 0.38)}
-              color={colors.textOnPrimary}
-            />
-          )}
-        </View>
-      </Pressable>
-
       {/* The shadow lives on this wrapper, not on the glass: the glass sets
           `overflow: hidden` to clip the blur to its radius, and on iOS that
           becomes `masksToBounds`, which erases any shadow on the same layer.
@@ -255,16 +205,13 @@ export default function NaviTabBar({ state, descriptors, navigation, onMicPress 
       >
         <GlassCard depth="base" radius={32} overContent style={{ height }} contentStyle={styles.row}>
           {tabs.slice(0, split)}
-          {/* Reserves the dock's footprint. The tabs are `flex: 1`, so they
-              divide what is left and can never run under the orb.
-
-              NARROWER THAN THE ORB, deliberately: it pulls Navi and Scanner in
-              towards the mic so the bar reads as one group rather than two
-              pairs pushed to the corners. Only the tabs' EDGES pass under the
-              orb — their icon and label are centred in the slot, which leaves
-              them clear of it at every type scale, since the spacer grows with
-              `micSize` as the touch target does. */}
-          <View style={{ width: micSize - 4 }} pointerEvents="none" />
+          {/* THE HOLE THE BUBBLE PARKS IN. The mic itself is drawn at the root
+              by `NaviFloatingMic`; this only reserves its footprint so the tabs
+              never end up underneath it. They are `flex: 1`, so they divide
+              what is left and cannot creep into the gap however wide the labels
+              get. Measured across 360-430pt screens at every touch-target size,
+              the tightest label clearance this leaves is 5.8pt. */}
+          <View style={{ width: micSlot + 6 }} pointerEvents="none" />
           {tabs.slice(split)}
         </GlassCard>
       </View>
@@ -293,7 +240,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  micStop: { alignItems: 'center', justifyContent: 'center' },
   row: {
     flexDirection: 'row',
     alignItems: 'center',

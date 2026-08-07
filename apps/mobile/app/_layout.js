@@ -418,11 +418,15 @@ function RootNavigator() {
           app, and the floating bubble before it — so the chip was a second copy
           of the same fact, pinned over the top of every screen. The full-screen
           listening overlay still announces the session in words. */}
+      {/* Visible on every step now, including the app.
+          It used to run headless here because the tab bar drew its own docked
+          mic — but a mic laid out inside that bar can never be dragged off it,
+          and this component already owns the chat-head gesture. The bar keeps
+          the gap in its middle; this parks in it, and can be pulled out. */}
       <NaviFloatingMic
         style={{}}
         onVoiceResult={handleGlobalVoice}
         enableConversation={step === 'app'}
-        headless={step === 'app'}
       />
     </>
   );

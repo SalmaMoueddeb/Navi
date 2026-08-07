@@ -90,6 +90,14 @@ import NaviOrb from './ui/NaviOrb';
 import NaviScreenBackground from './ui/NaviScreenBackground';
 import { NAVI_TAB_BAR_SPACE } from './ui/NaviTabBar';
 import naviVoice from './NaviVoice';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import {
+  hostOf,
+  loadSiteUsage,
+  recordVisit,
+  subscribeSiteUsage,
+  topSites,
+} from '@/services/naviSiteUsage';
 
 // ── Constants ──────────────────────────────
 
@@ -183,6 +191,23 @@ export default function BrowserScreen() {
   const [hasError, setHasError] = useState(false);
   const [errorInfo, setErrorInfo] = useState(null);
   const [showSuggestions, setShowSuggestions] = useState(false);
+
+  // The home grid's contents. Loaded once from disk, then kept live by the
+  // usage store so opening a site re-ranks the grid you come back to.
+  const [usedSites, setUsedSites] = useState([]);
+  useEffect(() => {
+    let alive = true;
+    loadSiteUsage(AsyncStorage).then(() => {
+      if (alive) setUsedSites(topSites(8));
+    });
+    const unsubscribe = subscribeSiteUsage((sites) => {
+      if (alive) setUsedSites(sites);
+    });
+    return () => {
+      alive = false;
+      unsubscribe();
+    };
+  }, []);
   const [filteredSuggestions, setFilteredSuggestions] = useState(SEARCH_SUGGESTIONS);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   // Whether THIS page currently has an adaptation on it — so the one button can
@@ -286,6 +311,9 @@ export default function BrowserScreen() {
     setAdaptFontScaleOffset(0);
     setSourceUrl(url);
     setCurrentUrl(url);
+    // THE ONE FUNNEL. Search, a tile, a voice command and the agent all arrive
+    // here, so counting the visit here counts every way in exactly once.
+    recordVisit(url, AsyncStorage);
   }, []);
 
   const handleSearch = useCallback((query) => {
@@ -305,6 +333,31 @@ export default function BrowserScreen() {
     setInputValue('');
     setShowSuggestions(false);
   }, [openUrl]);
+
+  /**
+   * What the grid draws: their own most-used sites, or the starter list until
+   * they have been anywhere.
+   *
+   * A visited host borrows the brand mark from `POPULAR_SITES` when we know it,
+   * because a recoloured or generic YouTube tile is harder to find at a glance
+   * than the real one. Anything unrecognised gets a neutral globe in the app's
+   * own blue — never an invented brand colour.
+   */
+  const homeTiles = useMemo(() => {
+    if (!usedSites.length) {
+      return POPULAR_SITES.map((site) => ({ ...site, key: site.url }));
+    }
+    return usedSites.map((site) => {
+      const known = POPULAR_SITES.find((p) => hostOf(p.url) === site.host);
+      return {
+        key: site.host,
+        url: site.url,
+        name: known?.name || site.host,
+        icon: known?.icon || 'globe-outline',
+        color: known?.color || colors.primary,
+      };
+    });
+  }, [usedSites, colors.primary]);
 
   const handleGoBack = () => {
     if (canGoBack) webViewRef.current?.goBack();
@@ -1513,13 +1566,20 @@ export default function BrowserScreen() {
             )}
           </View>
 
-          {/* Popular sites */}
+          {/* THE SITES THIS PERSON ACTUALLY USES, under the search bar.
+              This was a fixed "Sites populaires" grid — popular in general and
+              not necessarily to anybody in particular, so for someone whose
+              week is demarches.gouv.fr and ameli.fr it was eight tiles of
+              nothing. Until they have been anywhere, the old list stands in:
+              an empty screen would be worse than a generic one. */}
           <View style={s.popularContainer}>
-            <Text style={s.sectionTitle}>Sites populaires</Text>
+            <Text style={s.sectionTitle}>
+              {usedSites.length ? 'Vos sites' : 'Pour commencer'}
+            </Text>
             <View style={s.popularGrid}>
-              {POPULAR_SITES.map((site, index) => (
+              {homeTiles.map((site) => (
                 <TouchableOpacity
-                  key={index}
+                  key={site.key}
                   style={s.popularSite}
                   onPress={() => handlePopularSite(site.url)}
                   activeOpacity={0.7}
@@ -1532,7 +1592,9 @@ export default function BrowserScreen() {
                   <View style={s.popularIcon}>
                     <Ionicons name={site.icon} size={24} color={site.color} />
                   </View>
-                  <Text style={s.popularName}>{site.name}</Text>
+                  <Text style={s.popularName} numberOfLines={1}>
+                    {site.name}
+                  </Text>
                 </TouchableOpacity>
               ))}
             </View>
@@ -1992,6 +2054,14 @@ function makeStyles(t) {
       flex: 1,
     },
     homeContent: {
+      // CENTRED, NOT TOP-ALIGNED. The orb, the question and the search bar are
+      // the whole of this screen's purpose, and they used to sit under the
+      // status bar with the rest of the page empty beneath them. `flexGrow: 1`
+      // lets the content container fill the scroll view so `justifyContent` has
+      // something to centre within — without it the rule is inert, because the
+      // container is only as tall as its children.
+      flexGrow: 1,
+      justifyContent: 'center',
       paddingTop: Platform.OS === 'ios' ? 62 : 46,
       paddingHorizontal: 18,
       paddingBottom: NAVI_TAB_BAR_SPACE + 24,

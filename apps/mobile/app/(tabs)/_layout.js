@@ -1,10 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Tabs } from 'expo-router';
-import { useCallback } from 'react';
 
-import naviVoice from '@/components/NaviVoice';
 import NaviTabBar from '@/components/ui/NaviTabBar';
-import { submitUserTurn } from '@/services/NaviBrowserConversation';
 
 /**
  * A tab's glyph, declared beside the route it belongs to.
@@ -21,46 +18,23 @@ const tabIcon = (name) =>
 
 /**
  * Four tabs: Browser, Chat, Scanner, Account.
- * Uses the floating glass bar (NaviTabBar) with integrated voice handling.
+ *
+ * THE MIC IS NOT WIRED HERE. This file used to own a `handleMicPress` that
+ * started dictation and pass it to the bar's docked mic. The mic is a draggable
+ * chat head at the root now (`NaviFloatingMic`), and it already owns the richer
+ * flow — the wake word, the conversation loop and the turn-by-turn listening
+ * that a bare `startDictation` never had. Two entry points into the same engine
+ * is how the two of them ended up disagreeing about whether it was listening.
  */
 export default function TabLayout() {
-  /**
-   * One entry point for a spoken turn, shared with the chat composer.
-   */
-  const handleMicPress = useCallback(async () => {
-    if (naviVoice.isListening || naviVoice.inConversation) {
-      if (naviVoice.inConversation) {
-        await naviVoice.exitConversation({ resumeWake: true });
-      } else {
-        naviVoice.cancelDictation?.();
-      }
-      return;
-    }
-    if (naviVoice.isSpeaking) {
-      await naviVoice.stop();
-      return;
-    }
-
-    try {
-      await naviVoice.startDictation({
-        onFinal: async (text) => {
-          const spoken = String(text || '').trim();
-          if (spoken) await submitUserTurn(spoken, { interactionMode: 'voice' });
-        },
-      });
-    } catch {
-      // Failing silently here prevents duplicate alerts
-    }
-  }, []);
-
   return (
     <Tabs
       screenOptions={{ headerShown: false }}
-      tabBar={(props) => <NaviTabBar {...props} onMicPress={handleMicPress} />}
+      tabBar={(props) => <NaviTabBar {...props} />}
     >
       <Tabs.Screen
         name="index"
-        options={{ title: 'Navigation', tabBarIcon: tabIcon('navigate') }}
+        options={{ title: 'Navigate', tabBarIcon: tabIcon('navigate') }}
       />
       <Tabs.Screen
         name="navi"
