@@ -5,6 +5,7 @@ import { Accelerometer } from 'expo-sensors';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Easing, PanResponder, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import Svg, { Path } from 'react-native-svg';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import {
   accelerationToDegrees,
   createTiltSmoother,
@@ -550,7 +551,7 @@ export default function GlassBalanceGame({ onFinish }) {
           <Text style={[s.statusText, { color: bandColor }]}>{bandLabel}</Text>
         </View>
 
-        <GlassCard style={s.arena}>
+        <GlassCard style={s.arena} depth="veil">
           <Animated.View style={[s.cup, { transform: [{ rotate: cupSpin }] }]}>
             {/* The violet ground-glow, on its own layer because `cupInner`
                 clips its children — and a clipping layer on iOS becomes
@@ -641,7 +642,7 @@ const s = StyleSheet.create({
   },
   statusText: { fontSize: 12, fontWeight: '700', letterSpacing: 0.6 },
 
-  arena: { flex: 1, alignSelf: 'stretch', alignItems: 'center', justifyContent: 'center', gap: 26, borderRadius: 28 },
+  arena: { flex: 1, alignSelf: 'stretch', alignItems: 'center', justifyContent: 'center', gap: 26, borderRadius: NaviRadii.xl },
   cup: { width: CUP_W, height: CUP_H },
   cupInner: {
     ...StyleSheet.absoluteFillObject,
@@ -697,7 +698,7 @@ const s = StyleSheet.create({
   levelTick: { position: 'absolute', width: 2, height: '100%', backgroundColor: COLORS.border, opacity: 0.5 },
   bubble: { position: 'absolute', width: 18, height: 18, borderRadius: 9 },
 
-  helpCard: { alignSelf: 'stretch', paddingVertical: 14, paddingHorizontal: 16, alignItems: 'center', gap: 8, borderRadius: 20 },
+  helpCard: { alignSelf: 'stretch', paddingVertical: 14, paddingHorizontal: 16, alignItems: 'center', gap: 8, borderRadius: NaviRadii.md },
   helpText: { fontSize: 13, fontWeight: '500', color: COLORS.inkBody, textAlign: 'center' },
   helpIcons: { flexDirection: 'row', gap: 16 },
 });

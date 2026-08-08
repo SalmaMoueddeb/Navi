@@ -59,6 +59,8 @@ import {
   fontFaceJs,
 } from '@/components/webview/naviAdaptationScripts';
 import NaviReaderView from '@/components/NaviReaderView';
+import { useVoiceStatus } from '@/hooks/useVoiceStatus';
+import { supabase } from '@/lib/supabase';
 import { agentIsBusy } from '@/services/calculations/agentBusy';
 import { tabBarClearancePx } from '@/lib/tabBarClearance';
 import { presentationFor, capDenseSitePresentation } from '@/services/calculations/contentPresentation';
@@ -163,6 +165,38 @@ export default function BrowserScreen() {
   const { colors, minTouchTarget } = tokens;
   const windowSize = useWindowDimensions();
   const insets = useSafeAreaInsets();
+  // The home orb is the SAME object as the floating mic, reading the same bus,
+  // so the two never disagree about whether Navi is listening. This screen has
+  // no way of knowing that on its own — the engine lives elsewhere — which is
+  // exactly what `voiceEvents` exists to solve.
+  const voiceStatus = useVoiceStatus();
+  // Just the first name. The greeting is a hello, not a record: "Brahim, c'est
+  // Navi !" is what a person says, and « Brahim Zouari, c'est Navi ! » is what
+  // a form says.
+  const [firstName, setFirstName] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const { data } = await supabase.auth.getUser();
+        const user = data?.user;
+        // Same precedence Compte uses, so one person is called one thing in
+        // both places: the name they gave, else the local part of their email.
+        const label = user?.user_metadata?.full_name || user?.email?.split('@')[0] || '';
+        if (alive) setFirstName(String(label).trim().split(/[\s._-]+/)[0] || '');
+      } catch {
+        // Offline, or signed out. The greeting drops the name and still reads
+        // as a sentence — see `welcomeLine` below. It must never block the
+        // screen or show a half-finished « , c'est Navi ! ».
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const welcomeLine = firstName ? `${firstName}, c’est Navi !` : 'C’est Navi !';
   // Exact footprint of NaviTabBar — no extra gap (that made a black band).
   const tabBarClearance = tabBarClearancePx(minTouchTarget, insets.bottom);
 
@@ -1548,8 +1582,8 @@ export default function BrowserScreen() {
           keyboardShouldPersistTaps="handled"
         >
           <View style={s.mascotContainer}>
-            <NaviOrb size={120} mode="idle" />
-            <Text style={s.welcomeTitle}>Que veux-tu trouver ?</Text>
+            <NaviOrb size={120} mode={voiceStatus} />
+            <Text style={s.welcomeTitle}>{welcomeLine}</Text>
           </View>
 
           {/* Search bar */}

@@ -45,17 +45,39 @@ import {
   Sora_700Bold,
 } from '@expo-google-fonts/sora';
 
-let accessibleFontAssets = {};
-try {
-  accessibleFontAssets = {
-    OpenDyslexic_Regular: require('@fontsource/opendyslexic/files/opendyslexic-latin-400-normal.woff'),
-    OpenDyslexic_Bold: require('@fontsource/opendyslexic/files/opendyslexic-latin-700-normal.woff'),
-    AtkinsonHyperlegible_Regular: require('@fontsource/atkinson-hyperlegible/files/atkinson-hyperlegible-latin-400-normal.woff'),
-    AtkinsonHyperlegible_Bold: require('@fontsource/atkinson-hyperlegible/files/atkinson-hyperlegible-latin-700-normal.woff'),
-  };
-} catch {
-  accessibleFontAssets = {};
-}
+/**
+ * THE ACCESSIBILITY TYPEFACES — OpenDyslexic and Atkinson Hyperlegible.
+ *
+ * THESE USED TO BE `require(...woff)` OFF `@fontsource`, AND THAT IS WHY THE
+ * APP CAME UP BLANK. Three separate facts have to line up before it makes
+ * sense, so all three are written down:
+ *
+ *   1. `.woff` is a WEB font format. `expo-font` hands the file to Android's
+ *      and iOS's own font loaders, and both take `.ttf`/`.otf` only. A `.woff`
+ *      cannot load on a device no matter how it gets there.
+ *   2. Metro never even carried it. `woff` is not in Expo's `assetExts` (only
+ *      `ttf` and `otf` are) and there is no metro.config.js adding it, so the
+ *      export contains 34 ttf assets and zero woff — the `require` resolved to
+ *      a module with no font in it.
+ *   3. `useFonts` is `loadAsync(map).then(setLoaded).catch(setError)` — ONE
+ *      bad entry rejects the whole map, so `fontsLoaded` never turned true,
+ *      and `if (!fontsLoaded) return null` below rendered the entire app as
+ *      nothing, forever, behind a splash screen held open on purpose.
+ *
+ * The `try/catch` looked like it covered this and could not: it only catches a
+ * throwing `require`, not a font that resolves and then fails to load a tick
+ * later inside a promise.
+ *
+ * TO TURN THESE BACK ON: drop real `.ttf` files into `assets/fonts/` and point
+ * the entries below at them. `@fontsource` ships only `.woff`/`.woff2` for both
+ * families, so there is nothing in node_modules that will work — the files have
+ * to come from OpenDyslexic's own release and Atkinson Hyperlegible's.
+ *
+ * Until then the two accessibility profiles fall back to the system face.
+ * `services/calculations/appFonts.js` still maps them, and that mapping is
+ * correct — it is the files that are missing, not the wiring.
+ */
+const accessibleFontAssets = {};
 
 // A hung Supabase/network call used to leave a black spinner forever — and wake
 // words never start because the mic only mounts after login.
@@ -495,7 +517,7 @@ export default function RootLayout() {
   // re-lays-out a moment later once Sora and Manrope swap in. Sora is the
   // display face and Manrope the body face; see constants/naviFonts.js for why
   // the two jobs are not given to one family.
-  const [fontsLoaded] = useFonts({
+  const [fontsLoaded, fontError] = useFonts({
     Sora_400Regular,
     Sora_500Medium,
     Sora_600SemiBold,
@@ -508,7 +530,21 @@ export default function RootLayout() {
     ...accessibleFontAssets,
   });
 
-  if (!fontsLoaded) return null;
+  // A TYPEFACE MUST NEVER BE ABLE TO BLANK THE APP.
+  //
+  // This was `if (!fontsLoaded) return null`, and the second element of the
+  // tuple — the error — was dropped on the floor. `loadAsync` rejects as a
+  // whole if any single entry fails, so one unloadable font meant `fontsLoaded`
+  // stayed false for the life of the process and this line returned `null`
+  // forever: no screen, no error, and the splash still up because
+  // `preventAutoHideAsync` had already run. The one thing on screen was the
+  // thing that could not report the fault.
+  //
+  // Fonts are presentation. If they fail, the right outcome is the app in the
+  // system face — not no app. So the splash is held only while loading is still
+  // in flight, and an error lets the tree mount anyway.
+  if (!fontsLoaded && !fontError) return null;
+  if (fontError) console.warn('[fonts] falling back to system faces:', fontError?.message || fontError);
 
   return (
     <NaviAdaptationProvider>

@@ -46,27 +46,57 @@ let service = null;
 let messages = [];
 let inFlight = false;
 
-// Load persisted messages asynchronously
-AsyncStorage.getItem(STORAGE_KEY).then((data) => {
-  if (data) {
-    try {
-      const parsed = JSON.parse(data);
-      if (Array.isArray(parsed) && messages.length === 0) {
-        messages = parsed;
-        notify();
-      }
-    } catch (e) {
-      console.warn('Failed to load chat history', e);
-    }
-  }
-});
+/**
+ * Load persisted messages asynchronously.
+ *
+ * THIS IS WRAPPED BECAUSE IT USED TO KILL THE DEV SERVER. These two reads ran
+ * bare at module scope, and `AsyncStorage.getItem` does not merely return a
+ * rejected promise when there is no storage behind it — on the web build it
+ * reaches for `window.localStorage` and throws SYNCHRONOUSLY. A synchronous
+ * throw during module evaluation propagates straight out of the factory, so
+ * `expo start` (which prerenders the web routes in Node, where there is no
+ * `window`) died with `ReferenceError: window is not defined` before it ever
+ * finished booting. Nothing could connect to it — the phone's "no apps
+ * connected" and the dead QR were both this.
+ *
+ * The `.catch()` on the second chain was no protection: it catches rejections,
+ * and this was never a rejection.
+ *
+ * An import must not be able to take the process down. Storage hydration is
+ * best-effort by nature — a device with no history simply starts empty — so a
+ * failure here degrades to exactly that.
+ */
+function hydrateFromStorage() {
+  try {
+    AsyncStorage.getItem(STORAGE_KEY)
+      .then((data) => {
+        if (!data) return;
+        try {
+          const parsed = JSON.parse(data);
+          if (Array.isArray(parsed) && messages.length === 0) {
+            messages = parsed;
+            notify();
+          }
+        } catch (e) {
+          console.warn('Failed to load chat history', e);
+        }
+      })
+      .catch(() => {});
 
-AsyncStorage.getItem(SESSION_STORAGE_KEY)
-  .then((sid) => {
-    if (sid) getSharedChatbotService().sessionId = sid;
-  })
-  .then(() => resyncAgent5Session())
-  .catch(() => {});
+    AsyncStorage.getItem(SESSION_STORAGE_KEY)
+      .then((sid) => {
+        if (sid) getSharedChatbotService().sessionId = sid;
+      })
+      .then(() => resyncAgent5Session())
+      .catch(() => {});
+  } catch (e) {
+    // No storage in this environment — the web prerender pass, mainly. The app
+    // starts with an empty history rather than not starting.
+    console.debug('[chat] storage unavailable at startup:', e?.message);
+  }
+}
+
+hydrateFromStorage();
 
 /** Drop stale confirmation chips when the server has no pending_confirmation. */
 export async function resyncAgent5Session() {

@@ -246,7 +246,7 @@ const s = StyleSheet.create({
     width: 110,
     height: 110,
     borderRadius: 55,
-    backgroundColor: COLORS.glassDense,
+    backgroundColor: COLORS.veil,
     borderWidth: 1,
     borderColor: COLORS.glassBorder,
     alignItems: 'center',
