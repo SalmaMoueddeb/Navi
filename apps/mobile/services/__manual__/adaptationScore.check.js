@@ -25,6 +25,8 @@ const {
   undoableSelectors,
   visibleArea,
   hidesAfterAutoUndo,
+  countsTowardReadingArea,
+  readingFlowArea,
 } = require('../calculations/adaptationScore');
 
 let checks = 0;
@@ -236,6 +238,26 @@ check('one paragraph hidden out of ten is a choice, not a failure', () => {
   const before = Array.from({ length: 10 }, () => rect(340, 200));
   const after = before.map((r, i) => (i === 3 ? rect(340, 0) : r));
   assert.strictEqual(scoreAdaptation(before, after).lostContent, false);
+});
+
+check('fixed text inside a reading root does not inflate keptRatio baseline', () => {
+  const flow = [
+    { width: 340, height: 400, position: 'static' },
+    { width: 340, height: 380, position: 'static' },
+  ];
+  const withStickyPromo = [
+    ...flow,
+    { width: 360, height: 800, position: 'fixed' },
+  ];
+  assert.strictEqual(readingFlowArea(withStickyPromo), readingFlowArea(flow));
+  assert.ok(countsTowardReadingArea('fixed') === false);
+  assert.ok(countsTowardReadingArea('sticky') === false);
+  assert.ok(countsTowardReadingArea('static') === true);
+
+  const before = readingFlowArea(withStickyPromo);
+  const after = readingFlowArea(flow);
+  const ratio = after / before;
+  assert.ok(ratio >= MIN_KEPT_RATIO, 'hiding fixed overlay must not look like content loss');
 });
 
 console.log(`\n${checks} checks passed.`);

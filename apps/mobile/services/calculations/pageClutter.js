@@ -93,6 +93,22 @@ const AD_SELECTORS = [
 ];
 
 /**
+ * Sticky promotional overlays — platform chrome, never main content.
+ *
+ * Distinct from consent modals: these are permanent e-commerce promos (Fnac
+ * "Bons plans" bar). They must stay hidden through auto-undo — rolling them
+ * back to "protect" reading area is exactly backwards when the bar *is* the
+ * thing distorting keptRatio.
+ */
+const STICKY_PROMO_SELECTORS = [
+  // Fnac — bottom "Bons plans" fixed bar
+  '.f-sticky__promo',
+  '.f-sticky__promo--content',
+  // Fnac — skip links (hidden but can inflate area measurements)
+  '.f-skipLinks',
+];
+
+/**
  * A fixed or sticky element bigger than this share of the viewport is covering
  * the page rather than framing it.
  *
@@ -113,7 +129,7 @@ const PROTECTED_ROLES = ['main', 'article', 'form', 'search'];
  * them — and so this module stays pure and testable under node.
  */
 function knownClutterSelectors() {
-  return [...CONSENT_SELECTORS, ...MODAL_SELECTORS, ...AD_SELECTORS];
+  return [...CONSENT_SELECTORS, ...MODAL_SELECTORS, ...AD_SELECTORS, ...STICKY_PROMO_SELECTORS];
 }
 
 /**
@@ -265,5 +281,6 @@ module.exports = {
   CONSENT_SELECTORS,
   MODAL_SELECTORS,
   AD_SELECTORS,
+  STICKY_PROMO_SELECTORS,
   OVERSIZE_STICKY_PCT,
 };

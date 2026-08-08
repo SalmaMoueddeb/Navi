@@ -276,6 +276,12 @@ check('Compte Grand / large scale activates Atkinson in Adapter', () => {
     buildAdaptationScript({}, { fontScale: 1.25 }, { fontFamily: 'system' })
   );
   assert.ok(byScale.includes('Atkinson Hyperlegible'), 'fontScale ≥ 1.25 → Atkinson');
+  const byFloorScript = buildAdaptationScript(
+    {},
+    { fontScale: 1.15, textSize: 'normal' },
+    { fontFamily: 'system' }
+  );
+  assert.ok(byFloorScript.includes('Atkinson Hyperlegible'), 'reading floor 1.15 → Atkinson');
 });
 
 check('profile floors raise above the base 1.15', () => {
@@ -306,8 +312,51 @@ check('muted selectors force ink colour in generated CSS', () => {
   const { css } = runInFakeDom(buildAdaptationScript({}, { fontScale: 1 }));
   assert.ok(css.includes('[class*="muted"]'), 'muted class in CSS');
   assert.ok(css.includes('[class*="gray"]') || css.includes('[class*="grey"]'), 'gray class');
-  assert.ok(/main span/.test(css) || /main[^\{]*span/.test(css) || css.includes('main span'), 'span ink in column');
   assert.ok(css.includes('#1A1A1A'), 'ink colour');
+});
+
+check('injected script includes WCAG faint-text pass (naviNeedsInk)', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(script.includes('naviNeedsInk'), 'contrast helper injected');
+  assert.ok(script.includes('faintCandidates'), 'page-wide faint scan');
+  assert.ok(script.includes('repainted'), 'repaint counter');
+});
+
+check('injected script pauses video/audio and marquee', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(script.includes('__naviHold'), 'play listener hold');
+  assert.ok(script.includes('player.pause()'), 'pause players');
+  assert.ok(script.includes('marquees[mq].stop()'), 'stop marquee');
+});
+
+check('clearAdaptationJs removes media hold listeners', () => {
+  const undo = clearAdaptationJs();
+  assert.ok(undo.includes('removeEventListener(\'play\', player.__naviHold)'));
+  assert.ok(undo.includes('delete player.__naviHold'));
+});
+
+check('faint pass handles leaf wrappers and fnac footer', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(script.includes('nodeVisibleText'), 'leaf text helper');
+  assert.ok(script.includes('naviBgIsDark'), 'dark surface detection');
+  assert.ok(script.includes('#FnacFooter'), 'fnac footer selector');
+  assert.ok(script.includes('footer[role="contentinfo"]'), 'contentinfo footer');
+  assert.ok(script.includes("setImportant(footer, 'background', bg)"), 'dark footer → cream');
+});
+
+check('siteRules drive carousel, faint, and footer inject', () => {
+  const script = buildAdaptationScript(
+    {
+      siteRules: {
+        carouselTracks: ['.site-carousel'],
+        footerDark: '#FnacFooter',
+        faintSelectors: ['address'],
+      },
+    },
+    { fontScale: 1 }
+  );
+  assert.ok(script.includes('.site-carousel'));
+  assert.ok(script.includes('repaintFaintNode'));
 });
 
 check('linearise is opt-in: an unmeasured profile keeps the page layout', () => {
@@ -571,6 +620,12 @@ check('THE SILENT HOLE: reading area is summed over text blocks', () => {
   assert.ok(
     !/roots\[i\]\.getClientRects\(\)/.test(script),
     'the roots own rect must no longer be what is measured'
+  );
+  assert.ok(
+    /getComputedStyle\(nodes\[b\]\)\.position/.test(script) &&
+      script.includes("pos === 'fixed'") &&
+      script.includes("pos === 'sticky'"),
+    'fixed/sticky blocks are excluded from keptRatio baseline'
   );
 });
 

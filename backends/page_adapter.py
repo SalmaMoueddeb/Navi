@@ -267,11 +267,130 @@ def build_page_outline(structure: dict[str, Any]) -> list[str]:
     return out
 
 
+FOCUS_ROOT_FORBIDDEN = {"html", "body", "*", ":root", "div", "span"}
+
+SITE_RULE_LIST_LIMITS = {
+    "carouselTracks": 8,
+    "carouselSlides": 8,
+    "singleRotators": 5,
+    "focusRoots": 4,
+    "faintSelectors": 10,
+    "readingColumns": 4,
+}
+
+
+def _safe_site_rule_selector(selector: Any, offered: Optional[set[str]] = None) -> Optional[str]:
+    """Selector for siteRules — same injection safety as hides, map-constrained."""
+    if not is_safe_hide_selector(selector):
+        return None
+    text = str(selector).strip()
+    if offered is not None:
+        if text not in offered:
+            mapped = _selector_on_map(text, offered)
+            if mapped is None:
+                print(f"[page_adapter] refused siteRules selector not on the page: {text[:60]}")
+                return None
+            text = mapped
+    return text
+
+
+def _safe_site_rule_list(
+    raw: Any,
+    offered: Optional[set[str]],
+    max_items: int,
+) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        text = _safe_site_rule_selector(item, offered)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _safe_focus_roots(raw: Any, offered: Optional[set[str]]) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if not text or len(text) > MAX_SELECTOR_CHARS:
+            continue
+        bare = text.lower().split("[", 1)[0].strip()
+        if bare in FOCUS_ROOT_FORBIDDEN:
+            continue
+        if re.search(r"[{}<>;]", text) or "@" in text:
+            continue
+        if offered is not None:
+            if text not in offered:
+                mapped = _selector_on_map(text, offered)
+                if mapped is None:
+                    continue
+                text = mapped
+        if text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+        if len(out) >= SITE_RULE_LIST_LIMITS["focusRoots"]:
+            break
+    return out
+
+
+def _safe_reading_columns(raw: Any, offered: Optional[set[str]]) -> list[str]:
+    return _safe_focus_roots(raw, offered)
+
+
+def sanitize_site_rules(
+    raw: Any,
+    offered: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """Model siteRules reduced to selectors present on the feature map."""
+    data = raw if isinstance(raw, dict) else {}
+    if offered is not None and not offered:
+        return {}
+
+    rules: dict[str, Any] = {}
+    for key in ("carouselTracks", "carouselSlides", "singleRotators", "faintSelectors"):
+        picked = _safe_site_rule_list(
+            data.get(key),
+            offered,
+            SITE_RULE_LIST_LIMITS[key],
+        )
+        if picked:
+            rules[key] = picked
+
+    focus = _safe_focus_roots(data.get("focusRoots"), offered)
+    if focus:
+        rules["focusRoots"] = focus
+
+    reading_cols = _safe_reading_columns(data.get("readingColumns"), offered)
+    if reading_cols:
+        rules["readingColumns"] = reading_cols
+
+    footer_raw = data.get("footerDark")
+    if isinstance(footer_raw, str) and footer_raw.strip():
+        footer = _safe_site_rule_selector(footer_raw.strip(), offered)
+        if footer:
+            rules["footerDark"] = footer
+
+    return rules
+
+
 def sanitize_adaptation(
     parsed: Any,
     offered: Optional[set[str]] = None,
     *,
     page_outline: Optional[list[str]] = None,
+    offered_features: Optional[set[str]] = None,
 ) -> dict:
     """A model's proposal, reduced to what may safely be injected."""
     data = parsed if isinstance(parsed, dict) else {}
@@ -304,6 +423,10 @@ def sanitize_adaptation(
             data.get("elementsToHideSelectors"), offered
         ),
         "pageOutline": list(page_outline or []),
+        "siteRules": sanitize_site_rules(
+            data.get("siteRules"),
+            offered_features,
+        ),
     }
 
 
@@ -330,6 +453,15 @@ Ton travail :
 4. elementsToHideSelectors — UNIQUEMENT des sélecteurs présents dans la CARTE
    fournie. N'invente aucun sélecteur. Les bandeaux de consentement déjà traités
    côté client (Didomi, etc.) n'ont pas besoin d'être re-proposés.
+5. siteRules — règles de page structurées, UNIQUEMENT à partir de la CARTE DES
+   FONCTIONNALITÉS (feature_map) :
+   - carouselTracks / carouselSlides : carrousels animés (role carousel)
+   - singleRotators : bannière hero à une seule image qui change
+   - footerDark : pied de page sombre (role footer)
+   - faintSelectors : adresses ou texte gris (role address)
+   - focusRoots / readingColumns : colonnes de lecture (role readingRoot)
+   Ne propose siteRules que si le profil indique reduceMotion, hesitation_rate
+   élevé, ou reading_comfort bas. Sinon renvoie siteRules: {}.
 
 RÈGLES ABSOLUES :
 - Ne masque JAMAIS body, main, h1, ni le contenu principal (isLandmark / main).
@@ -398,15 +530,32 @@ def _render_clutter_map(blocks: list[dict[str, Any]]) -> str:
     return "\n".join(lines) or "  (carte vide — masque peu ou rien)"
 
 
+def _render_feature_map(blocks: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for block in blocks[:40]:
+        if not isinstance(block, dict):
+            continue
+        sel = str(block.get("selector") or "").strip()
+        if not sel:
+            continue
+        role = str(block.get("role") or "?")
+        area = block.get("areaPct")
+        sample = str(block.get("textSample") or "")[:100].replace("\n", " ")
+        lines.append(f"  - {sel} | {role} | {area}% | « {sample} »")
+    return "\n".join(lines) or "  (carte vide — pas de siteRules)"
+
+
 def build_prompt(
     url: str,
     structure: dict[str, Any],
     profile: dict[str, Any],
     clutter_map: Optional[list[dict[str, Any]]] = None,
+    feature_map: Optional[list[dict[str, Any]]] = None,
 ) -> str:
     headings = (structure.get("headings") or [])[:10]
     text = str(structure.get("main_content_text") or "")[:1500]
     blocks = clutter_map if isinstance(clutter_map, list) else []
+    features = feature_map if isinstance(feature_map, list) else []
 
     return f"""PAGE : {url}
 
@@ -415,6 +564,9 @@ PROFIL D'ACCESSIBILITÉ (mesures réelles) :
 
 CARTE DES BLOCS (choisis UNIQUEMENT parmi ces sélecteurs pour masquer) :
 {_render_clutter_map(blocks)}
+
+CARTE DES FONCTIONNALITÉS (choisis UNIQUEMENT parmi ces sélecteurs pour siteRules) :
+{_render_feature_map(features)}
 
 STRUCTURE (résumé) :
   titres : {headings}
@@ -434,6 +586,7 @@ def adapt_page(
     structure: dict[str, Any],
     profile: dict[str, Any],
     clutter_map: Optional[list[dict[str, Any]]] = None,
+    feature_map: Optional[list[dict[str, Any]]] = None,
 ) -> dict:
     """
     Structure + optional clutter map + profile -> a safe adaptation.
@@ -453,8 +606,20 @@ def adapt_page(
         blocks = []
         offered = None
 
+    if isinstance(feature_map, list):
+        feature_blocks = feature_map
+        offered_features = {
+            str(b.get("selector") or "").strip()
+            for b in feature_blocks
+            if isinstance(b, dict) and str(b.get("selector") or "").strip()
+        }
+    else:
+        offered_features = None
+
     system = SYSTEM_PROMPT
-    user = build_prompt(url, structure, profile, clutter_map=blocks)
+    user = build_prompt(
+        url, structure, profile, clutter_map=blocks, feature_map=feature_blocks if isinstance(feature_map, list) else []
+    )
 
     # The cascade lives in `llm_chain` — see its docstring for why three copies
     # of it was a bug and not just duplication.
@@ -474,5 +639,10 @@ def adapt_page(
     # error. `sanitize_adaptation` turns it into an empty-but-valid adaptation,
     # and the device still applies its deterministic clutter pass on top.
     outline = build_page_outline(structure)
-    result = sanitize_adaptation(parsed, offered=offered, page_outline=outline)
+    result = sanitize_adaptation(
+        parsed,
+        offered=offered,
+        page_outline=outline,
+        offered_features=offered_features,
+    )
     return result

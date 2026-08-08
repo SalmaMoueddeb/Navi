@@ -180,6 +180,8 @@ class AdaptRequest(BaseModel):
     html: Optional[str] = None
     # Ranked blocks from CLUTTER_MAP_SCRIPT — selectors the model may choose.
     clutter_map: Optional[list[dict[str, Any]]] = None
+    # Carousel, footer, address, reading-root candidates for siteRules.
+    feature_map: Optional[list[dict[str, Any]]] = None
     # Client profile fingerprint — aligns server prompt with on-device CSS.
     capabilities: Optional[list[dict[str, Any]]] = None
     tokens: Optional[dict[str, Any]] = None
@@ -226,7 +228,8 @@ async def adapt_site(
     profile = database.fetch_profile(user.user_id) or {}
     caps = database.get_capabilities(user.user_id)
     profile = {**profile, "capabilities": caps}
-    if payload.capabilities is not None:
+    # Client may send capabilities: [] before device seed — must not wipe DB.
+    if payload.capabilities:
         profile = {**profile, "capabilities": payload.capabilities}
     if payload.tokens:
         profile = {
@@ -239,10 +242,12 @@ async def adapt_site(
         structure,
         profile,
         clutter_map=payload.clutter_map,
+        feature_map=payload.feature_map,
     )
 
     # Never the page's text back to the caller — they already have it. Only what
     # to change about it.
+    site_keys = list((adaptation.get("siteRules") or {}).keys())
     print(
         "[page_adapter] done",
         {
@@ -250,6 +255,8 @@ async def adapt_site(
             "css_chars": len(adaptation["cssOverrides"]),
             "level": adaptation["readingLevel"],
             "map_blocks": len(payload.clutter_map or []),
+            "feature_blocks": len(payload.feature_map or []),
+            "site_rules_keys": site_keys,
         },
     )
     return adaptation

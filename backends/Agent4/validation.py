@@ -30,6 +30,7 @@ FULL_VALIDATION_SCHEMA = ValidationSchema(
     version="2.0",
     fields={
         "font_scale": FieldValidation(allowed_types=["float", "int"], min_value=0.5, max_value=3.0, high_stakes=False),
+        "font_family": FieldValidation(allowed_types=["string"], allowed_values=["system", "atkinson", "dyslexia", "opendyslexic"], high_stakes=False),
         "contrast": FieldValidation(allowed_types=["string"], allowed_values=["low", "normal", "high"], high_stakes=False),
         "touch_target": FieldValidation(allowed_types=["string"], allowed_values=["normal", "medium", "large"], high_stakes=False),
         "pacing": FieldValidation(allowed_types=["string"], allowed_values=["slow", "normal", "fast"], high_stakes=False),

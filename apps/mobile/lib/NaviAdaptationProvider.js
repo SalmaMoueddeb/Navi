@@ -167,6 +167,7 @@ export function NaviAdaptationProvider({ children }) {
     if (Array.isArray(profile.capabilities) && profile.capabilities.length) {
       try {
         getSharedNaviUserStateAgent()?.seedCapabilities?.(profile.capabilities);
+        setCapabilitiesTick((n) => n + 1);
       } catch {
         // Seeding is how the profile reaches the theme; a telemetry-side failure
         // must not take the rest of the profile down with it.

@@ -38,6 +38,13 @@ def _value(capabilities: list[dict], name: str) -> Optional[float]:
     return None
 
 
+def _string_value(capabilities: list[dict], name: str) -> Optional[str]:
+    for row in capabilities:
+        if row.get("name") == name and isinstance(row.get("value"), str):
+            return row["value"]
+    return None
+
+
 def derive_adaptation(capabilities: list[dict]) -> Optional[dict]:
     """Capability rows -> an adaptation, or None. Conservative: only easier."""
     changes: dict = {}
@@ -102,6 +109,12 @@ def derive_adaptation(capabilities: list[dict]) -> Optional[dict]:
         reasons.append("rythme plus lent")
     if reaction_ms is not None and reaction_ms >= REACTION_VERY_SLOW_MS:
         changes["fontScale"] = max(changes.get("fontScale") or 1.0, 1.25)
+
+    font_family = _string_value(capabilities, "font_family")
+    if font_family and font_family != "system":
+        changes["fontFamily"] = font_family
+        if not any("lecture" in r for r in reasons):
+            reasons.append("police de lecture")
 
     if not changes:
         return None
@@ -186,6 +199,12 @@ def handoff_to_proposal(handoff: Any) -> Optional[dict]:
         changes["reduceMotion"] = True
         reasons.append("rythme plus lent")
 
+    font_family = _field_value(handoff, "font_family")
+    if isinstance(font_family, str) and font_family != "system":
+        changes["fontFamily"] = font_family
+        if not any("lecture" in r for r in reasons):
+            reasons.append("police de lecture")
+
     if not changes:
         return None
 
@@ -202,7 +221,7 @@ def _profile_id(changes: dict) -> str:
 
 
 def _describe_changes(proposed: dict, active: dict) -> list[dict]:
-    tokens = ("fontScale", "minTouchTarget", "contrast", "reduceMotion", "pacing")
+    tokens = ("fontScale", "minTouchTarget", "contrast", "reduceMotion", "pacing", "fontFamily")
     return [
         {"token": token, "from": active.get(token), "to": proposed[token]}
         for token in tokens
@@ -245,6 +264,19 @@ def build_suggestions(proposed: dict, active: Optional[dict] = None) -> list[dic
                 "token": "contrast",
                 "from": active.get("contrast") or "normal",
                 "to": "high",
+            }
+        )
+    font_fam = proposed.get("fontFamily")
+    if font_fam and font_fam != active.get("fontFamily"):
+        font_names = {"atkinson": "Atkinson Hyperlegible", "dyslexia": "Dyslexia", "opendyslexic": "OpenDyslexic"}
+        display_name = font_names.get(font_fam, font_fam.capitalize())
+        suggestions.append(
+            {
+                "id": "fontFamily",
+                "label": f"Police {display_name}",
+                "token": "fontFamily",
+                "from": active.get("fontFamily", "system"),
+                "to": font_fam,
             }
         )
     if proposed.get("reduceMotion") and not active.get("reduceMotion"):

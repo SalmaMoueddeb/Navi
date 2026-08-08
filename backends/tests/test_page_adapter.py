@@ -192,6 +192,7 @@ def test_no_model_answer_still_yields_a_usable_object():
             "cssOverrides",
             "elementsToHideSelectors",
             "pageOutline",
+            "siteRules",
         }
 
 
@@ -436,3 +437,63 @@ def test_single_quoted_data_navi_block_maps_to_device_stamp():
         page_adapter._selector_on_map("[data-navi-block='b7']", OFFERED)
         == '[data-navi-block="b7"]'
     )
+
+
+FEATURE_OFFERED = {
+    "#FnacFooter",
+    ".hero-slider",
+    ".hero-slide",
+    "main",
+    "address.store-line",
+}
+
+
+def test_site_rules_refuse_selectors_not_on_feature_map():
+    raw = {
+        "siteRules": {
+            "carouselTracks": [".invented-carousel", ".hero-slider"],
+            "footerDark": "#FnacFooter",
+            "focusRoots": ["body"],
+        }
+    }
+    out = page_adapter.sanitize_adaptation(
+        raw, offered=set(), offered_features=FEATURE_OFFERED
+    )
+    rules = out["siteRules"]
+    assert rules.get("carouselTracks") == [".hero-slider"]
+    assert rules.get("footerDark") == "#FnacFooter"
+    assert "focusRoots" not in rules
+
+
+def test_site_rules_empty_when_feature_map_empty():
+    raw = {
+        "siteRules": {
+            "carouselTracks": [".hero-slider"],
+            "faintSelectors": ["address.store-line"],
+        }
+    }
+    out = page_adapter.sanitize_adaptation(
+        raw, offered=set(), offered_features=set()
+    )
+    assert out["siteRules"] == {}
+
+
+def test_site_rules_accepts_fnac_like_carousel_and_address():
+    raw = {
+        "siteRules": {
+            "carouselTracks": [".hero-slider"],
+            "carouselSlides": [".hero-slide"],
+            "faintSelectors": ["address.store-line"],
+            "focusRoots": ["main"],
+            "readingColumns": ["main"],
+        }
+    }
+    out = page_adapter.sanitize_adaptation(
+        raw, offered=set(), offered_features=FEATURE_OFFERED
+    )
+    rules = out["siteRules"]
+    assert rules["carouselTracks"] == [".hero-slider"]
+    assert rules["carouselSlides"] == [".hero-slide"]
+    assert rules["faintSelectors"] == ["address.store-line"]
+    assert rules["focusRoots"] == ["main"]
+    assert rules["readingColumns"] == ["main"]

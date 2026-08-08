@@ -223,21 +223,44 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
   // Carousel recognition. The decisions are the tested module's; only the DOM
   // walking below is new code, the same split pageClutter uses.
   let carousel = { TRACK_SELECTORS: [], CONTROL_SELECTORS: [], TRACK_HINTS: [], SLIDE_HINTS: [] };
+  let CAROUSEL_FREEZE_JS = '';
   try {
     carousel = require('../../services/calculations/carouselFreeze');
+    CAROUSEL_FREEZE_JS = carousel.CAROUSEL_FREEZE_JS || '';
   } catch {
     /* leave the empty shape: no selectors means no freeze pass */
   }
+
+  let mergeCarouselTracks;
+  let slideHintsFromSelectors;
+  try {
+    ({ mergeCarouselTracks, slideHintsFromSelectors } = require('../../services/calculations/siteRulesMerge'));
+  } catch {
+    mergeCarouselTracks = (defaults, rules) => [
+      ...new Set([...(defaults || []), ...((rules && rules.carouselTracks) || [])]),
+    ];
+    slideHintsFromSelectors = (sels, base) => [...new Set([...(base || [])])];
+  }
+
+  const siteRules =
+    adaptation && adaptation.siteRules && typeof adaptation.siteRules === 'object'
+      ? adaptation.siteRules
+      : {};
+  const carouselTracks = mergeCarouselTracks(carousel.TRACK_SELECTORS || [], siteRules);
+  const carouselSlideHints = slideHintsFromSelectors(
+    siteRules.carouselSlides || [],
+    carousel.SLIDE_HINTS || []
+  );
 
   // Adapter: prefer an accessible stack when Compte asks for Grand / Très grand
   // (or the DB scale already says so), even if the native UI stays on system.
   let fontKey = ['dyslexia', 'atkinson'].includes(presentation.fontFamily)
     ? presentation.fontFamily
     : 'system';
-  if (fontKey === 'system' && reading.readingMode) {
+    if (fontKey === 'system' && reading.readingMode) {
     const ts = String(tokens.textSize || '').toLowerCase();
     const scale = Math.max(Number(tokens.fontScale) || 0, Number(presentation.fontScale) || 0);
-    if (ts === 'large' || ts === 'xlarge' || scale >= 1.25) {
+    if (ts === 'large' || ts === 'xlarge' || scale >= 1.15) {
       fontKey = 'atkinson';
     }
   }
@@ -283,12 +306,13 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     // puts it under a measured contrast ratio rather than under memory.
     colours: reading.contrast === 'high' ? READING.highContrast : READING,
     styleId: ADAPTATION_STYLE_ID,
+    siteRules: siteRules,
     // How to recognise a carousel, from the tested module — never restated here.
     carousel: {
-      tracks: carousel.TRACK_SELECTORS || [],
+      tracks: carouselTracks,
       controls: carousel.CONTROL_SELECTORS || [],
       trackHints: carousel.TRACK_HINTS || [],
-      slideHints: carousel.SLIDE_HINTS || [],
+      slideHints: carouselSlideHints,
     },
   });
 
@@ -464,7 +488,29 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       if (window.__naviFocusInstalled) return;
 
       try {
-        var textBlocks = document.querySelectorAll('p, li, h1, h2, h3, h4, blockquote, td');
+        var textBlocks = [];
+        var roots = [];
+        if (a.siteRules && a.siteRules.focusRoots && a.siteRules.focusRoots.length) {
+          for (var fr = 0; fr < a.siteRules.focusRoots.length; fr++) {
+            try {
+              var fsel = document.querySelectorAll(a.siteRules.focusRoots[fr]);
+              for (var fx = 0; fx < fsel.length; fx++) roots.push(fsel[fx]);
+            } catch (eFr) {}
+          }
+        }
+        if (!roots.length) roots = pickReadingRoots();
+        var combinedSelectors = (typeof FOCUS_BLOCK_SELECTORS !== 'undefined' ? FOCUS_BLOCK_SELECTORS.join(', ') : 'p, li, h1, h2, h3, h4, blockquote, td') + 
+                                ', ' + (typeof FOCUS_INTERACTIVE_SELECTORS !== 'undefined' ? FOCUS_INTERACTIVE_SELECTORS.join(', ') : 'button, a[href], input');
+        
+        if (roots && roots.length) {
+          for (var r = 0; r < roots.length; r++) {
+            var found = roots[r].querySelectorAll(combinedSelectors);
+            for (var f = 0; f < found.length; f++) textBlocks.push(found[f]);
+          }
+        } else {
+          textBlocks = Array.prototype.slice.call(document.querySelectorAll(combinedSelectors));
+        }
+
         if (!textBlocks.length) return;
         window.__naviFocusInstalled = true;
 
@@ -524,33 +570,25 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
             // A tint as well as opacity: opacity alone is invisible to someone
             // who already struggles to tell foreground from background.
             el.style.setProperty('background', a.colours.focusTint, 'important');
+            el.style.setProperty('pointer-events', 'auto', 'important');
           } catch (e3) {}
         }
 
         // Follows the finger. A reader who taps a paragraph has told us where
         // they are more reliably than any heuristic could guess.
         document.addEventListener('click', function(ev) {
-          var el = ev.target;
-          while (el && el !== document.body) {
-            if (/^(P|LI|H1|H2|H3|H4|BLOCKQUOTE|TD)$/.test(el.tagName)) {
-              // The same unit that was dimmed, or the tap lights something that
-              // is not what went dark and the card stays half dark.
-              if (granularity === 'card') {
-                var unitEl = naviFocusContainer(el);
-                if (unitEl && blocks.indexOf(unitEl) !== -1) el = unitEl;
-              }
+          if (typeof naviGetFocusUnit !== 'function') return;
+          var el = naviGetFocusUnit(ev.target, granularity);
+          if (el && el !== document.body && el !== document.documentElement) {
+            var isFocusable = false;
+            if (granularity === 'card' && typeof looksLikeCard === 'function' && looksLikeCard(el)) isFocusable = true;
+            else if (typeof matchesAny === 'function' && (matchesAny(el, FOCUS_BLOCK_SELECTORS) || matchesAny(el, FOCUS_INTERACTIVE_SELECTORS))) isFocusable = true;
+            
+            if (isFocusable) {
               lift(el);
 
-              // AND SAY IT. The same gesture that keeps the reader's place also
-              // reads the passage aloud, because they are one need: someone who
-              // loses their place in a paragraph is often someone who would
-              // rather hear it. A separate speaker control per paragraph would
-              // mean hundreds of new targets on the page.
-              //
-              // NOT ON A LINK. Tapping an anchor means "go there"; hijacking it
-              // to read the sentence would break navigation, so those fall
-              // through to the page.
-              if (a.speakOnFocus && (!el.closest || !el.closest('a'))) {
+              var isInteractive = typeof matchesAny === 'function' && matchesAny(el, FOCUS_INTERACTIVE_SELECTORS);
+              if (a.speakOnFocus && !isInteractive && (!el.closest || !el.closest('a, button'))) {
                 try {
                   var say = (el.innerText || '').replace(/\\s+/g, ' ').trim();
                   if (say) {
@@ -561,9 +599,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
                   }
                 } catch (e5) {}
               }
-              return;
             }
-            el = el.parentElement;
           }
         }, true);
 
@@ -740,8 +776,20 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
 
       ${READING_ROOTS_JS}
       ${TEXT_CONTRAST_JS}
+      ${CAROUSEL_FREEZE_JS}
+
 
       var columns = pickReadingRoots();
+      if (a.siteRules && a.siteRules.readingColumns && a.siteRules.readingColumns.length) {
+        columns = [];
+        for (var rc = 0; rc < a.siteRules.readingColumns.length; rc++) {
+          try {
+            var rfound = document.querySelectorAll(a.siteRules.readingColumns[rc]);
+            for (var rx = 0; rx < rfound.length; rx++) columns.push(rfound[rx]);
+          } catch (eRc) {}
+        }
+      }
+      if (!columns.length) columns = pickReadingRoots();
       var TEXT_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, span, small, td, th, dd, dt, label, figcaption, address, time';
       var MUTED_SEL = '[class*="muted"], [class*="secondary"], [class*="grey"], [class*="gray"], [class*="subtitle"], [class*="caption"], [class*="meta"]';
       for (var ci = 0; ci < columns.length; ci++) {
@@ -811,37 +859,102 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           ? document.body.querySelectorAll(TEXT_SEL + ', div, a, strong, em, b, i')
           : [];
         var repainted = 0;
-        for (var fi = 0; fi < faintCandidates.length && fi < 1500; fi++) {
-          var node = faintCandidates[fi];
-          if (!node || node.closest && node.closest('#' + a.styleId)) continue;
-          // Only elements holding their own words. A wrapper inherits its colour
-          // from a child we are about to fix anyway, and repainting it would
-          // override descendants that were fine.
+        function nodeVisibleText(node) {
           var own = '';
           for (var cn = 0; cn < node.childNodes.length; cn++) {
             if (node.childNodes[cn].nodeType === 3) own += node.childNodes[cn].nodeValue;
           }
-          if (!own || !own.trim()) continue;
-
+          own = (own || '').trim();
+          if (own) return own;
+          // Leaf wrappers (div around span) are skipped when a child already
+          // carries the words — the child is in faintCandidates too.
+          try {
+            var visible = (node.textContent || '').trim();
+            if (!visible) return '';
+            if (node.children && node.children.length) {
+              for (var ch = 0; ch < node.children.length; ch++) {
+                var child = node.children[ch];
+                if (child.nodeType === 1 && (child.textContent || '').trim()) return '';
+              }
+            }
+            return visible;
+          } catch (eVis) { return ''; }
+        }
+        function naviBgIsDark(bgCss) {
+          try {
+            var c = parseCssColor(bgCss);
+            if (!c) return false;
+            return relativeLuminance(c) < 0.2;
+          } catch (eDark) { return false; }
+        }
+        function repaintFaintNode(node) {
+          if (!node || node.closest && node.closest('#' + a.styleId)) return false;
+          if (!nodeVisibleText(node)) return false;
           var computed = null;
           try { computed = window.getComputedStyle(node); } catch (csErr) { computed = null; }
-          if (!computed) continue;
-          if (computed.visibility === 'hidden' || computed.display === 'none') continue;
-
+          if (!computed) return false;
+          if (computed.visibility === 'hidden' || computed.display === 'none') return false;
           var localBg = naviBackgroundFor(node, bg);
           var isLink = node.tagName === 'A';
           var wanted = isLink
             ? naviPickInk(localBg, a.colours.link, a.colours.linkOnDark)
             : naviPickInk(localBg, fg, a.colours.inkOnDark);
-
-          // A link is repainted whenever the surface disagrees with the default
-          // ink, not only when it fails the ratio: a teal link on black reads as
-          // "some dark thing", and the underline alone does not rescue it.
           if (isLink ? wanted !== a.colours.link : naviNeedsInk(computed.color, localBg)) {
             setImportant(node, 'color', wanted);
-            repainted += 1;
+            return true;
+          }
+          return false;
+        }
+        var faintPre = (a.siteRules && a.siteRules.faintSelectors) || [];
+        for (var fp = 0; fp < faintPre.length; fp++) {
+          var faintExtra;
+          try { faintExtra = document.querySelectorAll(faintPre[fp]); } catch (eFp) { continue; }
+          for (var fe = 0; fe < faintExtra.length && fe < 200; fe++) {
+            if (repaintFaintNode(faintExtra[fe])) repainted += 1;
           }
         }
+        for (var fi = 0; fi < faintCandidates.length && fi < 1500; fi++) {
+          var node = faintCandidates[fi];
+          if (repaintFaintNode(node)) repainted += 1;
+        }
+        // fnac.com footer: dark band — repaint to reading cream + ink (not only links).
+        try {
+          var footerQuery = (a.siteRules && a.siteRules.footerDark)
+            ? String(a.siteRules.footerDark)
+            : '#FnacFooter, footer[role="contentinfo"], footer';
+          var footerNodes = document.querySelectorAll(footerQuery);
+          for (var ft = 0; ft < footerNodes.length && ft < 8; ft++) {
+            var footer = footerNodes[ft];
+            if (!footer || !footer.querySelectorAll) continue;
+            var footerBg = naviBackgroundFor(footer, bg);
+            if (!naviBgIsDark(footerBg)) continue;
+            setImportant(footer, 'background', bg);
+            setImportant(footer, 'background-color', bg);
+            setImportant(footer, 'color', fg);
+            if (a.useDyslexiaFont) {
+              setImportant(footer, 'font-family', a.readingFontStack || a.dyslexiaFont);
+            }
+            var footerText = footer.querySelectorAll(
+              'a, p, li, span, small, dd, dt, address, div, h1, h2, h3, h4, h5, h6, label'
+            );
+            for (var fx = 0; fx < footerText.length && fx < 200; fx++) {
+              var fnode = footerText[fx];
+              if (!nodeVisibleText(fnode)) continue;
+              var fcomp = null;
+              try { fcomp = window.getComputedStyle(fnode); } catch (eFc) { fcomp = null; }
+              if (!fcomp || fcomp.display === 'none' || fcomp.visibility === 'hidden') continue;
+              var flink = fnode.tagName === 'A';
+              var fwanted = flink
+                ? a.colours.link
+                : fg;
+              setImportant(fnode, 'color', fwanted);
+              if (a.useDyslexiaFont) {
+                setImportant(fnode, 'font-family', a.readingFontStack || a.dyslexiaFont);
+              }
+              repainted += 1;
+            }
+          }
+        } catch (footerErr) {}
         if (repainted) applied += 1;
       } catch (faintErr) {}
 
@@ -906,75 +1019,104 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         }
       } catch (motionErr) {}
 
-      // CAROUSELS, WHICH ARE A TIMER AND NOT AN ANIMATION.
-      //
-      // Killing transition only removed the slide; the picture still swapped
-      // every few seconds, now as an abrupt jump — worse for someone trying to
-      // hold their place than the slide was. The timer belongs to the site and
-      // cannot be reached safely, so the TRACK is pinned instead: it keeps
-      // firing into an element that cannot move.
-      //
-      // The first slide is kept rather than the one marked active, because
-      // "active" is a class that same timer rewrites.
-      try {
-        var trackSel = (a.carousel && a.carousel.tracks) || [];
-        var slideHints = (a.carousel && a.carousel.slideHints) || [];
-        var trackHints = (a.carousel && a.carousel.trackHints) || [];
-        var frozen = 0;
+      function freezeCarousels() {
+        try {
+          var trackSel = (a.carousel && a.carousel.tracks) || [];
+          var frozen = 0;
 
-        function naviClassOf(node) {
-          if (!node) return '';
-          var raw = node.className;
-          if (typeof raw === 'string') return raw.toLowerCase();
-          if (raw && typeof raw.baseVal === 'string') return raw.baseVal.toLowerCase();
-          return '';
-        }
-        function naviHasHint(name, hints) {
-          for (var h = 0; h < hints.length; h++) {
-            if (name.indexOf(hints[h]) !== -1) return true;
-          }
-          return false;
-        }
+          for (var ts = 0; ts < trackSel.length; ts++) {
+            var found;
+            try { found = document.querySelectorAll(trackSel[ts]); } catch (selErr) { continue; }
+            for (var fx = 0; fx < found.length && fx < 30; fx++) {
+              var track = found[fx];
+              if (!track || track.__naviFrozen) continue;
+              
+              if (typeof isTrack === 'function' && !isTrack(track)) continue;
 
-        for (var ts = 0; ts < trackSel.length; ts++) {
-          var found;
-          try { found = document.querySelectorAll(trackSel[ts]); } catch (selErr) { continue; }
-          for (var fx = 0; fx < found.length && fx < 30; fx++) {
-            var track = found[fx];
-            if (!track || track.__naviFrozen) continue;
-            var trackName = naviClassOf(track);
-            // The outer container never moves; pinning it achieves nothing.
-            if (trackHints.length && !naviHasHint(trackName, trackHints)) continue;
+              var kids = track.children || [];
+              var part = typeof partitionSlides === 'function' ? partitionSlides(kids) : { keep: [kids[0]], hide: Array.prototype.slice.call(kids, 1) };
+              if (part.keep.length === 0 && part.hide.length === 0) continue;
 
-            var kids = track.children || [];
-            var slides = [];
-            for (var kd = 0; kd < kids.length; kd++) {
-              if (naviHasHint(naviClassOf(kids[kd]), slideHints)) slides.push(kids[kd]);
+              track.__naviFrozen = true;
+              setImportant(track, 'transform', 'none');
+              setImportant(track, 'transition', 'none');
+              setImportant(track, 'animation', 'none');
+              for (var sd = 0; sd < part.hide.length; sd++) {
+                if (part.hide[sd]) setImportant(part.hide[sd], 'display', 'none');
+              }
+              frozen += 1;
             }
-            // Nothing readable as a slide: leave it entirely alone. Hiding "all
-            // but the first" child here would empty real content, and the CSS
-            // has already stopped any animation it had.
-            if (slides.length < 2) continue;
+          }
 
-            track.__naviFrozen = true;
-            setImportant(track, 'transform', 'none');
-            setImportant(track, 'transition', 'none');
-            setImportant(track, 'animation', 'none');
-            for (var sd = 1; sd < slides.length; sd++) {
-              setImportant(slides[sd], 'display', 'none');
+          // Single-node rotators (hero banners changing img src)
+          var heroSel = '[class*="hero"], [class*="banner"], [class*="slideshow"]';
+          if (a.siteRules && a.siteRules.singleRotators && a.siteRules.singleRotators.length) {
+            heroSel = a.siteRules.singleRotators.join(', ');
+          }
+          var heroes = [];
+          try { heroes = document.querySelectorAll(heroSel); } catch (e) {}
+          var singleFrozen = 0;
+          for (var h = 0; h < heroes.length && singleFrozen < 5; h++) {
+            var hero = heroes[h];
+            if (hero.__naviFrozen) continue;
+            if (hero.tagName === 'IMG') {
+              hero.__naviFrozen = true;
+              hero.__naviOrigSrc = hero.src;
+              if (window.MutationObserver) {
+                var obsImg = new MutationObserver(function(muts) {
+                  for (var m = 0; m < muts.length; m++) {
+                    if (muts[m].type === 'attributes' && muts[m].attributeName === 'src') {
+                      var t = muts[m].target;
+                      if (t.src !== t.__naviOrigSrc) t.src = t.__naviOrigSrc;
+                    }
+                  }
+                });
+                obsImg.observe(hero, { attributes: true, attributeFilter: ['src'] });
+                hero.__naviObserver = obsImg;
+              }
+              singleFrozen += 1;
+              continue;
             }
-            frozen += 1;
+            var imgs = hero.querySelectorAll('img');
+            var visibleImgs = [];
+            for (var i = 0; i < imgs.length; i++) {
+              var rect = imgs[i].getBoundingClientRect();
+              if (rect.width > 0 && rect.height > 0) visibleImgs.push(imgs[i]);
+            }
+            if (visibleImgs.length === 1) {
+              var img = visibleImgs[0];
+              hero.__naviFrozen = true;
+              img.__naviOrigSrc = img.src;
+              if (window.MutationObserver) {
+                var obs = new MutationObserver(function(muts) {
+                  for (var m = 0; m < muts.length; m++) {
+                    if (muts[m].type === 'attributes' && muts[m].attributeName === 'src') {
+                      var t = muts[m].target;
+                      if (t.src !== t.__naviOrigSrc) {
+                        t.src = t.__naviOrigSrc;
+                      }
+                    }
+                  }
+                });
+                obs.observe(img, { attributes: true, attributeFilter: ['src'] });
+                img.__naviObserver = obs;
+              }
+              singleFrozen += 1;
+            }
           }
-        }
 
-        // Dots and arrows now point at nothing.
-        var controlSel = (a.carousel && a.carousel.controls) || [];
-        if (frozen) {
-          for (var cs = 0; cs < controlSel.length; cs++) {
-            try { hideSel(controlSel[cs]); } catch (ctlErr) {}
+          // Dots and arrows now point at nothing.
+          var controlSel = (a.carousel && a.carousel.controls) || [];
+          if (frozen || singleFrozen) {
+            for (var cs = 0; cs < controlSel.length; cs++) {
+              try { hideSel(controlSel[cs]); } catch (ctlErr) {}
+            }
           }
-        }
-      } catch (carouselErr) {}
+        } catch (carouselErr) {}
+      }
+
+      // Initial run
+      freezeCarousels();
     }
 
     // ONCE, HERE — not from the mutation observer.
@@ -1033,6 +1175,12 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           // "content lost" and have its adaptation rolled back for nothing.
           var nodes = blocks.length ? blocks : [roots[i]];
           for (var b = 0; b < nodes.length; b++) {
+            // Fixed/sticky overlays cover the page; they are not readable column
+            // content. Counting them made keptRatio drop when hiding Fnac promos.
+            try {
+              var pos = window.getComputedStyle(nodes[b]).position;
+              if (pos === 'fixed' || pos === 'sticky') continue;
+            } catch (ePos) {}
             var rects = nodes[b].getClientRects();
             for (var r = 0; r < rects.length; r++) {
               var w = rects[r].width || 0;
@@ -1067,7 +1215,8 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
 
     // No baseline, no verdict: a page with no reading root has nothing to lose,
     // and calling that "content lost" would undo good adaptations everywhere.
-    if (keptRatio !== null && keptRatio < 0.6 && modelApplied.length) {
+    // Dense e-commerce sites (Fnac, Mytek) routinely hide 50%+ of text (carousels, footers).
+    if (keptRatio !== null && keptRatio < 0.45 && modelApplied.length) {
       // ONE AT A TIME, STOPPING WHEN THE PAGE RECOVERS. Undoing all of them
       // would throw away the model's good choices along with the bad one, which
       // is how a safety net turns into "the feature does nothing".
@@ -1080,7 +1229,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           }
           autoUndone.push(sel);
         } catch (e) {}
-        if (readingArea() / areaBefore >= 0.6) break;
+        if (readingArea() / areaBefore >= 0.45) break;
       }
       keptRatio = readingArea() / areaBefore;
       window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
@@ -1238,6 +1387,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         window.__naviAdaptRehideTimer = setTimeout(function() {
           window.__naviAdaptRehideTimer = null;
           rehideClutter(reason);
+          if (typeof freezeCarousels === 'function') freezeCarousels();
         }, 800);
       };
       window.__naviAdaptObserver = new MutationObserver(function(mutations) {
@@ -1284,7 +1434,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       }
     } catch (eOv) {}
 
-    var suggestReader = (keptRatio !== null && keptRatio < 0.6) || overlapPairs >= 3;
+    var suggestReader = (keptRatio !== null && keptRatio < 0.45) || overlapPairs >= 3;
 
     window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
       channel: 'navi-adaptation',
@@ -1353,6 +1503,20 @@ export function clearAdaptationJs() {
       }
     }
   } catch (ePlayers) {}
+
+  try {
+    var frozenImgs = document.querySelectorAll('img');
+    for (var fim = 0; fim < frozenImgs.length; fim++) {
+      var fimg = frozenImgs[fim];
+      if (fimg && fimg.__naviObserver) {
+        try { fimg.__naviObserver.disconnect(); } catch (eObs) {}
+        try { delete fimg.__naviObserver; } catch (eDelObs) { fimg.__naviObserver = null; }
+      }
+      if (fimg && fimg.__naviOrigSrc) {
+        try { delete fimg.__naviOrigSrc; } catch (eDelSrc) { fimg.__naviOrigSrc = null; }
+      }
+    }
+  } catch (eFrozenImg) {}
 
   var el = document.getElementById(${JSON.stringify(ADAPTATION_STYLE_ID)});
   if (el && el.parentNode) el.parentNode.removeChild(el);

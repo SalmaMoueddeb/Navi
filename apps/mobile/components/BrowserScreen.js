@@ -39,6 +39,8 @@ import {
   READER_EXTRACT_CHANNEL,
   READER_EXTRACT_SCRIPT,
   CLUTTER_MAP_SCRIPT,
+  FEATURE_MAP_CHANNEL,
+  FEATURE_MAP_SCRIPT,
 } from '@/components/webview/naviInjectedScripts';
 import { FONT_LABELS } from '@/constants/accessibleFonts';
 import { BRAND_COLORS } from '@/constants/brandColors';
@@ -52,11 +54,14 @@ import {
   originOf,
   rememberAdaptationChoice,
 } from '@/services/NaviPageAdaptation';
+import { applySiteRules } from '@/services/calculations/siteRulesMerge';
 import {
   ADAPTATION_CHANNEL,
   buildAdaptationScript,
   clearAdaptationJs,
   fontFaceJs,
+  readingFloorFromProfile,
+  resolveReadingSettings,
 } from '@/components/webview/naviAdaptationScripts';
 import NaviReaderView from '@/components/NaviReaderView';
 import { useVoiceStatus } from '@/hooks/useVoiceStatus';
@@ -294,6 +299,7 @@ export default function BrowserScreen() {
   // than state because resolving it must not wait for a re-render.
   const pendingSnapshot = useRef(null);
   const pendingClutterMap = useRef(null);
+  const pendingFeatureMap = useRef(null);
   const pendingReader = useRef(null);
   const spokenBlockRef = useRef(null);
   // Bumped on every stop. A chained read checks it between blocks, which is
@@ -317,6 +323,8 @@ export default function BrowserScreen() {
   /** Adaptation payload for A+/Police re-inject without re-fetching the model. */
   const lastAdaptPayloadRef = useRef(null);
   const adaptationOnRef = useRef(false);
+  const isAdaptingRef = useRef(false);
+  const pendingOverlapPairsRef = useRef(null);
   useEffect(() => {
     adaptReadTextRef.current = adaptReadText;
   }, [adaptReadText]);
@@ -326,6 +334,9 @@ export default function BrowserScreen() {
   useEffect(() => {
     adaptationOnRef.current = adaptationOn;
   }, [adaptationOn]);
+  useEffect(() => {
+    isAdaptingRef.current = isAdapting;
+  }, [isAdapting]);
 
   // Filter suggestions based on input
   useEffect(() => {
@@ -595,6 +606,13 @@ export default function BrowserScreen() {
         return;
       }
 
+      if (payload.channel === FEATURE_MAP_CHANNEL) {
+        const resolve = pendingFeatureMap.current;
+        pendingFeatureMap.current = null;
+        resolve?.(Array.isArray(payload.blocks) ? payload.blocks : []);
+        return;
+      }
+
       if (payload.channel === READER_EXTRACT_CHANNEL) {
         const resolve = pendingReader.current;
         pendingReader.current = null;
@@ -667,7 +685,14 @@ export default function BrowserScreen() {
             })(),
           });
           if (typeof payload.overlapPairs === 'number') {
-            setAdaptOverlapPairs(payload.overlapPairs);
+            // Mid-pipeline acks (instant_reading → model_merged) used to bump
+            // overlapPairs and trigger reinjectAdaptation → clearAdaptationJs,
+            // which undid thousands of CSSOM writes between injects.
+            if (isAdaptingRef.current) {
+              pendingOverlapPairsRef.current = payload.overlapPairs;
+            } else {
+              setAdaptOverlapPairs(payload.overlapPairs);
+            }
           }
           if (payload.suggestReader) {
             setSuggestReader(true);
@@ -720,6 +745,20 @@ export default function BrowserScreen() {
       setTimeout(() => {
         if (pendingClutterMap.current === resolve) {
           pendingClutterMap.current = null;
+          resolve([]);
+        }
+      }, SNAPSHOT_TIMEOUT_MS);
+    });
+  }, []);
+
+  /** Carousel, footer, address, reading-root candidates for siteRules. */
+  const captureFeatureMap = useCallback(() => {
+    return new Promise((resolve) => {
+      pendingFeatureMap.current = resolve;
+      webViewRef.current?.injectJavaScript(FEATURE_MAP_SCRIPT);
+      setTimeout(() => {
+        if (pendingFeatureMap.current === resolve) {
+          pendingFeatureMap.current = null;
           resolve([]);
         }
       }, SNAPSHOT_TIMEOUT_MS);
@@ -894,7 +933,15 @@ export default function BrowserScreen() {
       fontFamily: font,
       textSize: tokens.textSize,
     });
-    const scale = Math.min(2, Math.max(1, (base.fontScale || 1) + adaptFontScaleOffset * 0.1));
+    const floor = readingFloorFromProfile({
+      textSize: tokens.textSize,
+      fontScale: tokens.fontScale,
+      adaptationFontScale: tokens.adaptationFontScale,
+    });
+    const scale = Math.min(
+      2,
+      Math.max(floor, base.fontScale || 1, 1) + adaptFontScaleOffset * 0.1
+    );
     return capDenseSitePresentation(
       {
         ...base,
@@ -1087,6 +1134,8 @@ export default function BrowserScreen() {
     }
 
     setIsAdapting(true);
+    isAdaptingRef.current = true;
+    pendingOverlapPairsRef.current = null;
     setPageSummary(null);
     let profileFont = adaptFontFamily;
     if (profileFont === 'system') {
@@ -1121,6 +1170,7 @@ export default function BrowserScreen() {
     };
     adaptLog('presentation', {
       fontScale: presentation.fontScale,
+      effectiveFontScale: resolveReadingSettings(adaptTokens, presentation).fontScale,
       simplify: presentation.simplify,
       speak: true,
       reduceMotion: true,
@@ -1173,7 +1223,10 @@ export default function BrowserScreen() {
 
     try {
       adaptLog('clutter_map_request');
-      const clutterMap = await captureClutterMap();
+      const [clutterMap, featureMap] = await Promise.all([
+        captureClutterMap(),
+        captureFeatureMap(),
+      ]);
       adaptLog('clutter_map', {
         blocks: clutterMap.length,
         sample: clutterMap.slice(0, 3).map((b) => ({
@@ -1182,13 +1235,24 @@ export default function BrowserScreen() {
           pos: b?.position,
         })),
       });
+      adaptLog('feature_map', {
+        blocks: featureMap.length,
+        sample: featureMap.slice(0, 3).map((b) => ({
+          sel: b?.selector,
+          role: b?.role,
+        })),
+      });
 
       if (!clutterMap.length) {
         // Empty map → reading + local only; server refuses model hides (fail closed).
         adaptLog('map_empty_local_only');
       }
 
-      const instant = localClutterAdaptation(clutterMap);
+      const instant = applySiteRules(
+        localClutterAdaptation(clutterMap),
+        currentUrlRef.current || '',
+        true
+      );
       injectAdaptation(instant, 'instant_local');
 
       adaptLog('snapshot_request');
@@ -1207,10 +1271,15 @@ export default function BrowserScreen() {
       const resolvedTitle = String(snapshot.title || '').trim();
 
       const caps = getSharedNaviUserStateAgent()?.getLastCapabilities?.() || [];
-      adaptLog('model_request', { caps: caps.length, clutter: clutterMap.length });
+      adaptLog('model_request', {
+        caps: caps.length,
+        clutter: clutterMap.length,
+        features: featureMap.length,
+      });
       // Always send clutter_map (even []) so the server fail-closes invents hides.
       const result = await adaptPage(snapshot, {
         clutterMap,
+        featureMap,
         tokens: adaptTokens,
         capabilities: caps,
       });
@@ -1232,6 +1301,9 @@ export default function BrowserScreen() {
         fromCache: !!result.fromCache,
         localOnly: !!result.localOnly,
         hides: result.adaptation?.elementsToHideSelectors?.length || 0,
+        siteRules: result.adaptation?.siteRules
+          ? Object.keys(result.adaptation.siteRules)
+          : [],
         outlineItems: result.adaptation?.pageOutline?.length || 0,
         summaryChars: String(result.adaptation?.simplifiedSummary || '').length,
         readingLevel: result.adaptation?.readingLevel,
@@ -1256,14 +1328,21 @@ export default function BrowserScreen() {
       adaptWarn('exception', err?.message || String(err));
       setAdaptationOn(true);
     } finally {
+      const pendingOverlap = pendingOverlapPairsRef.current;
+      pendingOverlapPairsRef.current = null;
+      isAdaptingRef.current = false;
       setIsAdapting(false);
-      adaptLog('done', { adaptationOn: true });
+      if (typeof pendingOverlap === 'number') {
+        setAdaptOverlapPairs(pendingOverlap);
+      }
+      adaptLog('done', { adaptationOn: true, overlapPairs: pendingOverlap });
     }
   }, [
     adaptationOn,
     agentBusy,
     cacheAdaptOutline,
     captureClutterMap,
+    captureFeatureMap,
     captureSnapshot,
     isAdapting,
     readingPresentation,
