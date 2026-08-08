@@ -205,6 +205,81 @@ async function main() {
     assert.deepStrictEqual(outcomes, [['page_unavailable', 'http_503']]);
   });
 
+  // --- waiting for CONTENT, not merely for an answer -----------------------
+  //
+  // A single-page app answers a snapshot the moment `injectedJavaScript` has
+  // run, which is before its DOM has anything in it. For the element loop that
+  // is fine — an empty element list is a real observation the planner acts on.
+  // For Agent 6 it is not: an empty page is refused server-side, and on the
+  // fnac.com run that refusal cost one of the four analyses the session is
+  // allowed — and was retried twice, because it arrived as a 502.
+  //
+  // So the analysis path passes `isUsable` and keeps waiting, inside the SAME
+  // budget, until the page has something in it.
+
+  /** A page whose script answers at 0ms but whose DOM fills in later. */
+  function hydratingPage({ hasContentAtMs }) {
+    let clock = 0;
+    return {
+      state: { attempts: 0 },
+      now: () => clock,
+      sleep: (ms) => {
+        clock += ms;
+        return Promise.resolve();
+      },
+      attempt: function attemptFn(timeoutMs) {
+        this.state.attempts += 1;
+        // The script is up from the start: it always answers, immediately.
+        return Promise.resolve(
+          clock >= hasContentAtMs
+            ? { url: 'https://www.fnac.com/', html: '<h1>PC gamer</h1>', elements: [{ ref: '7' }] }
+            : { url: 'https://www.fnac.com/', html: '<div id="root"></div>', elements: [] }
+        );
+      },
+    };
+  }
+
+  await check('the analysis path waits for a hydrating page to have content', async () => {
+    const page = hydratingPage({ hasContentAtMs: 1200 });
+    const snapshot = await waitForSnapshot({
+      attempt: page.attempt.bind(page),
+      now: page.now,
+      sleep: page.sleep,
+      isUsable: (snap) => /<h1|<p\b|<title/i.test(String(snap && snap.html)),
+    });
+
+    assert.ok(snapshot, 'must eventually get the hydrated page');
+    assert.ok(/PC gamer/.test(snapshot.html), 'must be the page WITH content');
+    assert.ok(page.state.attempts > 1, 'must have waited rather than taken the shell');
+  });
+
+  await check('a page that never fills in gives up bounded, not forever', async () => {
+    const page = hydratingPage({ hasContentAtMs: Infinity });
+    const snapshot = await waitForSnapshot({
+      attempt: page.attempt.bind(page),
+      now: page.now,
+      sleep: page.sleep,
+      isUsable: (snap) => /<h1|<p\b|<title/i.test(String(snap && snap.html)),
+    });
+
+    assert.strictEqual(snapshot, null, 'must not hang on a page that stays empty');
+    assert.ok(page.now() <= READY_BUDGET_MS + READY_RETRY_MS, 'must respect the budget');
+  });
+
+  await check('without isUsable, an empty answer is still accepted', async () => {
+    // The element loop must keep its existing behaviour exactly: an empty
+    // element list is a real observation, not a reason to wait 15 seconds.
+    const page = hydratingPage({ hasContentAtMs: Infinity });
+    const snapshot = await waitForSnapshot({
+      attempt: page.attempt.bind(page),
+      now: page.now,
+      sleep: page.sleep,
+    });
+
+    assert.ok(snapshot, 'the default path must not have become stricter');
+    assert.strictEqual(page.state.attempts, 1);
+  });
+
   console.log(`\n${checks} checks passed.`);
 }
 

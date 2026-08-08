@@ -63,6 +63,41 @@ def _agent6():
     return modules
 
 
+def _refuse_unanalysable(agent6: Any, url: str, extracted: Any) -> None:
+    """
+    422 for a page with nothing in it — never 502.
+
+    THE THREE 502s IN THE LOG CAME FROM HERE, or rather from the absence of it.
+    A single-page app answers a snapshot the moment its script is up, which is
+    before its DOM has anything in it, so the first analyses of fnac.com carried
+    a bare `<div id="root">`. `analyze_content` refused that payload — correctly,
+    with no model call — and the refusal landed in the same `except Exception`
+    as a genuine provider outage, which reported 502 Bad Gateway about an
+    upstream nobody had contacted.
+
+    THE COST WAS NOT THE STATUS, IT WAS WHAT THE STATUS MADE THE DEVICE DO.
+    `naviApi` treats 5xx as retryable and 4xx as permanent, so each refusal was
+    re-sent twice more before being given up on — the three identical lines in
+    the log are one analysis, tried three times, that could never have
+    succeeded. And it still cost one of the four analyses `analysisPolicy`
+    allows per session, which is why `has_analysis: False` runs through those
+    traces.
+
+    The `detail` is a dict, not a sentence: the device has to branch on this, and
+    matching French prose would break the first time it is reworded.
+    """
+    check = getattr(agent6, "admission_error", None)
+    if not callable(check):
+        # An Agent 6 that predates the predicate. Leave the old path alone rather
+        # than guessing — `analyze_content` still refuses, just less legibly.
+        return
+    refusal = check(url, extracted)
+    if refusal is None:
+        return
+    print("[agent6] refused", {"code": refusal.get("code"), "url": str(url)[:80]})
+    raise HTTPException(status_code=422, detail=refusal)
+
+
 @router.post("/web/analyze")
 async def analyze_site(
     payload: AnalyzeRequest,
@@ -81,6 +116,14 @@ async def analyze_site(
         # so it is not run through the SSRF guard — nothing is dereferenced.
         try:
             extracted = parse_html(payload.html)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=502, detail=f"Could not read the supplied page: {exc}"
+            )
+
+        _refuse_unanalysable(agent6, payload.url, extracted)
+
+        try:
             result = analyze_content(payload.url, extracted, payload.user_intent)
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(
@@ -113,6 +156,14 @@ async def analyze_site(
         # BeautifulSoup and failed with something unrelated to the real cause.
         html = await fetch_rendered_html(target)
         extracted = parse_html(html)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"Could not fetch {target}: {exc}")
+
+    _refuse_unanalysable(agent6, target, extracted)
+
+    try:
         result = analyze_content(target, extracted, payload.user_intent)
     except HTTPException:
         raise

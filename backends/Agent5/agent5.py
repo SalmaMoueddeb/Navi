@@ -598,7 +598,7 @@ def _derive_sub_goals(user_text: str) -> list[dict]:
             # A fragment with no verb is a continuation of the step before it
             # (« ouvre Wikipedia, la version anglaise »), not a step of its own.
             continue
-        goals.append({"order": len(goals) + 1, "action": action, "what": segment, "done": False})
+        goals.append({"order": len(goals) + 1, "action": action, "what": segment, "description": segment, "done": False, "done_by": None, "evidence": None})
 
     return goals if len(goals) >= 2 else []
 
@@ -618,7 +618,13 @@ def _dedupe_sub_goals(sub_goals: list) -> list:
         if key in seen:
             continue
         seen.add(key)
-        out.append({**raw, "order": len(out) + 1, "done": raw.get("done") is True})
+        out.append({
+            **raw,
+            "order": len(out) + 1,
+            "done": raw.get("done") is True,
+            "done_by": raw.get("done_by") if raw.get("done") is True else None,
+            "evidence": raw.get("evidence"),
+        })
     return out
 
 

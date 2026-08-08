@@ -12,6 +12,7 @@ const assert = require('assert');
 const {
   redactPageHtml,
   containsSensitiveMarkup,
+  hasAnalysableContent,
   MAX_HTML_CHARS,
   REDACTED,
 } = require('../calculations/pageRedaction');
@@ -196,6 +197,87 @@ check('a real checkout page loses every secret and keeps every affordance', () =
   assert.ok(/data-navi-ref="12"/.test(html));
   assert.ok(/Payer/.test(html), 'the button label must survive so guards can classify it');
   assert.ok(/Numero de carte/.test(html), 'the label survives; only the value goes');
+});
+
+// --- a page that has not loaded yet ----------------------------------------
+//
+// THE 502s IN THE fnac.com RUN came from sending these. A single-page app
+// answers a snapshot as soon as its script is up, which is before its DOM has
+// anything in it, so the first analysis carried a bare `<div id="root">`. The
+// server refused it, `naviApi` retried the refusal twice more because 5xx reads
+// as transient, and it still cost one of the four analyses `analysisPolicy`
+// allows per session.
+//
+// The rule mirrors Agent 6's `admission_error`, and it is deliberately LOOSER
+// than the server's: a client that refuses more than the server would silently
+// drop pages that are perfectly analysable, and that failure is invisible. Only
+// a page with nothing at all in it is kept back.
+
+check('a shell page with no content is not worth sending', () => {
+  assert.strictEqual(
+    hasAnalysableContent("<html><head></head><body><div id='root'></div></body></html>"),
+    false
+  );
+  assert.strictEqual(hasAnalysableContent('<html><body></body></html>'), false);
+  assert.strictEqual(hasAnalysableContent(''), false);
+  assert.strictEqual(hasAnalysableContent(null), false);
+});
+
+check('an empty title does not count as content', () => {
+  assert.strictEqual(
+    hasAnalysableContent('<html><head><title>   </title></head><body></body></html>'),
+    false
+  );
+});
+
+check('any one signal is enough — a title', () => {
+  assert.strictEqual(
+    hasAnalysableContent('<html><head><title>Fnac</title></head><body></body></html>'),
+    true
+  );
+});
+
+check('any one signal is enough — a heading', () => {
+  assert.strictEqual(hasAnalysableContent('<body><h1>PC gamer</h1></body>'), true);
+  assert.strictEqual(hasAnalysableContent('<body><h3>Nos rayons</h3></body>'), true);
+});
+
+check('any one signal is enough — a paragraph', () => {
+  assert.strictEqual(hasAnalysableContent('<body><p>Bonjour</p></body>'), true);
+});
+
+check('any one signal is enough — a form', () => {
+  assert.strictEqual(
+    hasAnalysableContent('<body><form><input name="q"></form></body>'), true
+  );
+});
+
+check('any one signal is enough — an interactive element', () => {
+  assert.strictEqual(
+    hasAnalysableContent('<body><button data-navi-ref="7">Rechercher</button></body>'),
+    true
+  );
+  assert.strictEqual(hasAnalysableContent('<body><a href="/aide">Aide</a></body>'), true);
+});
+
+check('a link too short for the scraper to keep is not a signal on its own', () => {
+  // `parse_html` drops anchors whose text is <= 2 characters, so a page whose
+  // only anchor is "OK" reaches the server with nothing and is refused there.
+  assert.strictEqual(hasAnalysableContent('<body><a href="/x">OK</a></body>'), false);
+});
+
+check('the redacted checkout page is still analysable', () => {
+  const { html } = redactPageHtml(
+    `<html><head><title>Paiement</title></head><body>
+      <h1>Finaliser votre commande</h1>
+      <form id="pay"><input id="cn" name="cardnumber" value="4111111111111111"></form>
+    </body></html>`
+  );
+  assert.strictEqual(
+    hasAnalysableContent(html),
+    true,
+    'redaction must not make a real page look empty'
+  );
 });
 
 console.log(`\n${checks} checks passed`);

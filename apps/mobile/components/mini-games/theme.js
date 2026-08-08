@@ -1,9 +1,23 @@
 /**
  * NAVI — the mini-games palette.
  *
- * The games look different from the rest of the app on purpose: a soft lavender
- * world that reads as "this is a short, low-stakes thing" rather than as another
- * form to fill in. That identity lives in the surfaces and gradients below.
+ * THE GAMES USED TO BE THEIR OWN WORLD: a separate lavender ground, a separate
+ * indigo gradient family, a separate glass vocabulary. The intent was "this is
+ * a short, low-stakes thing rather than another form to fill in" — but the
+ * games are the FIRST thing a new user meets, before the auth screen, and
+ * arriving into a different product and then being moved into the real one is
+ * not a softer landing. It is two first impressions.
+ *
+ * So this now reads from the app's own palette. Same ambient ground, same
+ * blue→violet→pink brand ramp, same glass tiers, same ink. What still differs
+ * is only what the games actually need and the app has no word for: the dark
+ * arena, the off-track and right/wrong states, the three shape colours.
+ *
+ * WHAT THAT COST, AND WHY IT IS CHECKED. Moving the ground from `#E7E1FB` to
+ * the app's `#F3E8FE` changes every contrast ratio in this file, and the dark
+ * scheme's `border` fell to 2.96:1 against the app's lighter dark ground — just
+ * under the 3:1 bar for a UI edge. Every value below was recomputed against
+ * `services/__manual__/naviPalette.check.js` before it was written, not after.
  *
  * WHAT IS *NOT* ALLOWED TO BE DIFFERENT is legibility. This file used to declare
  * its own `ink` and then mute it with `opacity: 0.5`, which composites to about
@@ -17,35 +31,43 @@
  * made twice.
  */
 
-const { LIGHT, DARK } = require('../../constants/naviPalette');
+const { LIGHT, DARK, SURFACES } = require('../../constants/naviPalette');
 
 const LIGHT_GAME = {
   scheme: 'light',
 
-  // The gradient family that gives the games their identity. c2/c3 also carry
-  // state (the timer pill, the primary button), so they are darkened to clear
-  // 3:1 against `bg` — the softer originals sat at about 2.4:1.
-  c1: '#C0C1FF',
-  c2: '#4648D4',
-  c3: '#494BD6',
-  c4: '#B993FF',
+  // THE APP'S BRAND RAMP, not a private indigo one. These are the same four
+  // stops the orb, the tab bar and every gradient button are built from:
+  // #1877F2 → #702DED → #CC94E7, with the pale blue that opens the orb's
+  // gradient as c1. c2/c3 also carry state (the timer pill, the primary
+  // button), and both clear 3:1 on `bg` — 3.59:1 and 5.41:1.
+  c1: '#73B2E9',
+  c2: '#1877F2',
+  c3: '#702DED',
+  c4: '#CC94E7',
 
-  // The glass redesign lightened the whole world: the panels are now
-  // translucent white, so the page behind them has to be pale or the frosting
-  // reads as grey. Every ink tier gained contrast in the move.
-  bg: '#E7E1FB',
-  bgAlt: '#F3F0FD',
+  // The app's ambient ground, exactly: `bg` is `LIGHT.background`, `bgAlt` the
+  // first stop of `SURFACES.light.ambient`. The games and every other screen
+  // now sit on the same lavender.
+  bg: '#F3E8FE',
+  bgAlt: '#E8F0FE',
+  // The ground's third stop, so `screenBg` below is the app's ambient ramp in
+  // full rather than two thirds of it. Checked like the others: the weakest ink
+  // tier reads 4.59:1 on it.
+  bgWarm: '#FCE8F5',
   // The tilt labyrinth's arena is deliberately dark in both schemes — it reads
   // as a night sky, and inverting it would lose the one visual joke the games have.
   space: '#241d3a',
   onSpace: '#F4F1FA',
 
-  ink: '#181445',      // 13.9:1 on bg
-  inkBody: '#464554',  // 7.5:1
-  inkMuted: '#55536A', // 5.6:1
+  // The app's own text tiers, so a label reads identically in a game and in
+  // Compte. 14.69:1 / 5.12:1 / 4.54:1 on `bg`.
+  ink: LIGHT.textPrimary,
+  inkBody: LIGHT.textSecondary,
+  inkMuted: LIGHT.textMuted,
 
-  surface: 'rgba(255,255,255,0.72)',
-  border: '#6F5F98',  // 3.6:1 on bg — a card edge you can actually see
+  surface: SURFACES.light.glass,
+  border: '#6F5F98',  // 4.72:1 on bg — a card edge you can actually see
 
   // Game state colours. Named rather than inlined at the call sites, because
   // "off the path" is a concept the games share and it was previously three
@@ -54,32 +76,64 @@ const LIGHT_GAME = {
   // Every one of these is the REDUNDANT channel: off-path is also announced in
   // the footer text, and a right/wrong answer also carries an icon. Colour
   // alone would tell a deuteranopic player nothing.
-  offTrack: '#C4365A',
+  // Taken from the app's semantics now rather than invented here: the fills are
+  // the same tints the voice-status chips use, and the borders are the app's
+  // own success/error. "Wrong" should be the colour "wrong" is everywhere else.
+  offTrack: LIGHT.error,
   offTrackSoft: '#E39FB0',
   trackShadow: '#5a46a0',
-  correctFill: '#CDEED9',
-  correctBorder: '#2E7D52',
-  wrongFill: '#F6CDD6',
-  wrongBorder: '#B03050',
+  correctFill: LIGHT.speakingBg,
+  correctBorder: LIGHT.success,
+  wrongFill: LIGHT.listeningBg,
+  wrongBorder: LIGHT.error,
 
   // The glass vocabulary. These are the only place a translucent white is
   // allowed to be spelled out: an inline `rgba(255,255,255,0.7)` is a surface
   // no check can find, and the whole point of the tiers below is that the ink
   // above was contrast-checked against the page colour these frost over.
-  glass: 'rgba(255,255,255,0.72)',
-  glassDense: 'rgba(255,255,255,0.86)',
-  glassSoft: 'rgba(255,255,255,0.55)',
-  glassBorder: 'rgba(255,255,255,0.55)',
+  glass: SURFACES.light.glass,
+  glassDense: SURFACES.light.glassStrong,
+  glassSoft: SURFACES.light.glassSoft,
+  glassBorder: SURFACES.light.glassBorder,
   // Tinted chips: the timer pill and the Skip button.
-  pillBg: 'rgba(70,72,212,0.10)',
-  skipBg: 'rgba(227,223,255,0.60)',
-  // The two blurred blobs drifting behind every screen.
-  orbA: 'rgba(96,99,238,0.22)',
-  orbB: 'rgba(109,254,156,0.18)',
+  pillBg: 'rgba(24, 119, 242, 0.10)',
+  skipBg: SURFACES.light.glassSoft,
+
+  // ── THE BALANCE GAME'S CUP, AS THE ORB'S MATERIAL ──────────────────────────
+  //
+  // The cup used to be the same neutral white glass as every card: a translucent
+  // white body inside a translucent white rim. Which was consistent with the
+  // panels around it and wrong for the one object on screen that is meant to be
+  // Navi — the water inside it is the orb's own gradient, and a colourless glass
+  // around it made the liquid look like it had been poured into someone else's
+  // cup.
+  //
+  // These are the orb's stops, in the orb's order. `cupRim` is the mid stop
+  // solid rather than washed out: a 3px edge at 0.42 alpha measures 1.95:1 on
+  // this ground, and the solid violet is 5.41:1. `cupBody` is the empty air
+  // above the waterline, so it stays a wash — pale violet at the top falling
+  // through the orb's violet into its blue, which is what makes the glass look
+  // lit from the same source as the liquid rather than painted over it.
+  cupRim: '#702DED',
+  cupBase: 'rgba(204, 148, 231, 0.14)',
+  cupBody: ['rgba(204, 148, 231, 0.32)', 'rgba(112, 45, 237, 0.16)', 'rgba(24, 119, 242, 0.10)'],
+  // The orb's specular, run down the glass instead of pooled in one ellipse:
+  // the highlight on a tall curved surface is a streak, not a dot. Its alpha is
+  // the orb's `rimLight`, which is the value that makes the sphere look wet.
+  sheen: 'rgba(255, 255, 255, 0.55)',
+  sheenFade: 'rgba(255, 255, 255, 0)',
+  // The orb's own `castShadow`, so the cup is grounded the way the orb is.
+  cupShadow: '#702DED',
+  // The two blurred blobs drifting behind every screen — the same glows
+  // `NaviScreenBackground` orbits around the rest of the app.
+  orbA: LIGHT.glowPurple,
+  orbB: LIGHT.glowBlue,
   // The "1 min" badge on the welcome screen. `onAccent` is the only text that
-  // ever sits on `accent`, and is checked against it like any other pair.
-  accent: '#6DFE9C',
-  onAccent: '#00532A',
+  // ever sits on `accent`, and is checked against it like any other pair. It
+  // was a mint chip from nowhere in the palette; it is the brand violet now,
+  // with white on it at 6.39:1.
+  accent: LIGHT.accent,
+  onAccent: '#FFFFFF',
 
   // The visual challenge's three shape colours, in two tiers.
   //
@@ -91,7 +145,9 @@ const LIGHT_GAME = {
   // is a darker sibling of each — same hue, same "that word means that shape"
   // link, enough luminance to actually read.
   shapes: {
-    blue: { fill: '#4648D4', text: '#4648D4' },
+    // Blue is the app's blue now — the fill is `secondary`, the text tier
+    // `primary`, which is that same blue already darkened for text elsewhere.
+    blue: { fill: '#1877F2', text: '#0B5FCC' },
     red: { fill: '#C6495E', text: '#A32F45' },
     green: { fill: '#2F9E5C', text: '#1F6B3C' },
   },
@@ -105,51 +161,67 @@ const LIGHT_GAME = {
 const DARK_GAME = {
   scheme: 'dark',
 
-  // Desaturated to match: these accents sit on a dark surface, where the light
-  // scheme's chroma vibrates.
-  c1: '#7FA8CC',
-  c2: '#8B9AD8',
-  c3: '#A98FD0',
-  c4: '#D49FBE',
+  // The app's dark brand family: `secondary` and `primary` carry the gradient,
+  // desaturated the same way the app desaturates them, because the light
+  // scheme's chroma vibrates on a dark surface. 5.46:1 and 5.28:1 on `bg`.
+  c1: '#93C5FD',
+  c2: '#5B8CFF',
+  c3: '#8B7CFF',
+  c4: '#C4B5FD',
 
-  bg: '#171326',
-  bgAlt: '#1F1930',
+  // The app's dark ambient ground, middle and first stop.
+  bg: '#181A27',
+  bgAlt: '#12131A',
+  bgWarm: '#1E1826', // 5.40:1 for the weakest ink tier
   space: '#100C1C',
   onSpace: '#EDEAF5',
 
-  ink: '#F2EFF8',      // light-on-dark: the tiers invert
-  inkBody: '#D3CDE2',
-  inkMuted: '#A79FBC',
+  ink: DARK.textPrimary,      // light-on-dark: the tiers invert
+  inkBody: DARK.textSecondary,
+  inkMuted: DARK.textMuted,
 
-  surface: 'rgba(255,255,255,0.07)',
-  border: '#6A5F86',
+  surface: SURFACES.dark.glass,
+  // WAS `#6A5F86`, which measured 2.96:1 against the app's dark ground — just
+  // under the 3:1 a UI edge needs. Lightened until it cleared: 4.24:1.
+  border: '#8078A6',
 
   // The fills invert: on a dark surface a pale wash reads as the highlight, so
   // the tinted panel becomes a dark tint and the border carries the meaning.
-  offTrack: '#FF8A9B',
+  offTrack: DARK.error,
   offTrackSoft: '#B4677A',
   trackShadow: '#000000',
-  correctFill: '#1E3A2C',
-  correctBorder: '#5EDCA0',
-  wrongFill: '#3D2028',
-  wrongBorder: '#FF8A9B',
+  correctFill: DARK.speakingBg,
+  correctBorder: DARK.success,
+  wrongFill: DARK.listeningBg,
+  wrongBorder: DARK.error,
 
   // Glass inverts rather than dims. A translucent WHITE panel on a dark page
   // is a grey smear that swallows the ink above it, so the frosting here is a
   // translucent light-on-dark wash and the border does the edge-finding that
   // the white rim does in the light scheme.
-  glass: 'rgba(255,255,255,0.09)',
-  glassDense: 'rgba(255,255,255,0.14)',
-  glassSoft: 'rgba(255,255,255,0.06)',
-  glassBorder: 'rgba(255,255,255,0.18)',
-  pillBg: 'rgba(139,154,216,0.18)',
-  skipBg: 'rgba(255,255,255,0.10)',
-  orbA: 'rgba(139,154,216,0.20)',
-  orbB: 'rgba(94,220,160,0.14)',
-  // Desaturated: the light scheme's mint glows on a dark page, and its dark
-  // green text would vanish, so the pair swaps to a deep chip with mint text.
-  accent: '#123D2A',
-  onAccent: '#7FE9AE',
+  glass: SURFACES.dark.glass,
+  glassDense: SURFACES.dark.glassStrong,
+  glassSoft: SURFACES.dark.glassSoft,
+  glassBorder: SURFACES.dark.glassBorder,
+  pillBg: 'rgba(91, 140, 255, 0.18)',
+  skipBg: 'rgba(255, 255, 255, 0.10)',
+
+  // The cup in the dark scheme's brand family — c4 → c3 → c2, exactly as above.
+  // The washes are weaker and the sheen much weaker: the same alphas that read
+  // as "glass" over a pale ground read as a grey film over a dark one.
+  cupRim: '#8B7CFF',
+  cupBase: 'rgba(139, 124, 255, 0.10)',
+  cupBody: ['rgba(196, 181, 253, 0.22)', 'rgba(139, 124, 255, 0.13)', 'rgba(91, 140, 255, 0.09)'],
+  sheen: 'rgba(255, 255, 255, 0.26)',
+  sheenFade: 'rgba(255, 255, 255, 0)',
+  cupShadow: '#000000',
+  orbA: DARK.glowPurple,
+  orbB: DARK.glowBlue,
+  // The badge keeps the app's dark `accent` (its teal) as the chip, with a deep
+  // ink on it — 9.50:1. The light scheme puts white on violet; both are the
+  // app's own accent for their scheme rather than a colour only the games know.
+  accent: DARK.accent,
+  onAccent: '#04322A',
 
   // The light scheme's shape colours are all mid-to-dark, which is right on a
   // white card and invisible on a dark one, so both tiers lighten. The hues
@@ -174,11 +246,29 @@ function gameTheme(scheme) {
 function gameGradients(scheme) {
   const c = gameTheme(scheme);
   return {
-    screenBg: [c.bgAlt, c.bg],
+    // The app's ambient ground, all three stops. `NaviScreenBackground` paints
+    // every other screen with exactly this ramp; the games no longer stop two
+    // thirds of the way through it.
+    screenBg: [c.bgAlt, c.bg, c.bgWarm],
     timerPill: [c.c2, c.c3],
     primaryButton: [c.c2, c.c3],
     // The water in the balance game's glass, top-of-surface to bottom.
-    water: [c.c3, c.c2],
+    //
+    // THIS IS THE ORB'S OWN RAMP. The sphere is
+    // `#fff 0% → #cc94e7 22% → #702ded 55% → #1877f2 100%`, and the liquid is
+    // that gradient with the white dropped and the remaining three stops
+    // renormalised onto 0…1 — (0.22, 0.55, 1) rescaled by (x-0.22)/0.78. So the
+    // water is lit by the same violet the orb is lit by and settles into the
+    // same blue at the bottom of the glass.
+    //
+    // The white core does NOT come with it. It is the orb's light origin, and
+    // at the top of a liquid it would read as the surface being empty rather
+    // than as a highlight — the one stop that means something different here.
+    water: [c.c4, c.c3, c.c2],
+    waterLocations: [0, 0.42, 1],
+    // The glass around it, from the same three stops — see `cupBody` above.
+    cupBody: c.cupBody,
+    cupSheen: [c.sheen, c.sheenFade],
   };
 }
 

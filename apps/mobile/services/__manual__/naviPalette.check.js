@@ -214,6 +214,24 @@ Object.entries(STATUS_TONES).forEach(([name, tone]) => {
   assert.strictEqual(t.fonts.regular, 'Manrope_400Regular');
 }
 
+// Compte Police "lisible" / "dyslexie" map onto Atkinson / OpenDyslexic.
+{
+  const lisible = deriveAdaptiveTokens({ preferences: { fontFamily: 'lisible' } });
+  assert.strictEqual(lisible.fontFamily, 'atkinson');
+  assert.strictEqual(lisible.readingFontPreference, 'lisible');
+  assert.strictEqual(lisible.fonts.regular, 'AtkinsonHyperlegible_Regular');
+  const dys = deriveAdaptiveTokens({ preferences: { fontFamily: 'dyslexie' } });
+  assert.strictEqual(dys.fontFamily, 'dyslexia');
+  assert.strictEqual(dys.textSize, 'normal');
+}
+
+// textSize is forwarded for Adapter reading floors.
+{
+  const t = deriveAdaptiveTokens({ preferences: { textSize: 'large' } });
+  assert.strictEqual(t.textSize, 'large');
+  assert.ok(t.fontScale >= 1.2);
+}
+
 // An explicit preference beats an accepted adaptation. This is the rule the
 // whole design hangs on: profiling must never overrule a deliberate choice.
 {
@@ -222,6 +240,44 @@ Object.entries(STATUS_TONES).forEach(([name, tone]) => {
     adaptation: { fontScale: 1.5 },
   });
   assert.strictEqual(t.fontScale, 0.9, 'the user asked for small text and must get small text');
+}
+
+// THE DEFAULT IS NOT A CHOICE.
+//
+// `DEFAULT_PREFERENCES.textSize` is 'normal', and every profile is merged over
+// those defaults — so `prefs.textSize` is ALWAYS set, and 'normal' scores 1.
+// Reading that as "the user asked for 1×" discarded the measured adaptation for
+// every account that had simply never opened the size setting. The adapted page
+// stayed at 1× while the profile said the reader needs 1.45, which is the
+// "il faut agrandir" this came from.
+//
+// 'normal' means "nothing said". A deliberate choice is 'small', 'large' or
+// 'xlarge', and those still behave exactly as before.
+{
+  const t = deriveAdaptiveTokens({
+    preferences: { textSize: 'normal' },
+    adaptation: { fontScale: 1.45 },
+  });
+  assert.ok(
+    Math.abs(t.fontScale - 1.45) < 1e-9,
+    'the default size must not suppress the measured profile'
+  );
+}
+
+// Both say "at least this big" about the same reader, so the larger applies —
+// they are not independent multipliers to be compounded.
+{
+  const t = deriveAdaptiveTokens({
+    preferences: { textSize: 'large' },
+    adaptation: { fontScale: 1.45 },
+  });
+  assert.ok(Math.abs(t.fontScale - 1.45) < 1e-9, 'profile 1.45 beats preference 1.2');
+
+  const other = deriveAdaptiveTokens({
+    preferences: { textSize: 'xlarge' },
+    adaptation: { fontScale: 1.2 },
+  });
+  assert.ok(Math.abs(other.fontScale - 1.45) < 1e-9, 'preference 1.45 beats profile 1.2');
 }
 
 // With no preference set, the adaptation applies.

@@ -479,7 +479,20 @@ function ThinkingAurora({ sphere, orb, scale, enabled, uid }) {
 
 // ── the orb ──────────────────────────────────────────────────────────────────
 
-export default function NaviOrb({ size = 160, mode = 'idle', style, accessibilityLabel }) {
+/**
+ * `float` exists for ONE situation: an orb whose position is the information.
+ *
+ * The idle bob is a 9px drift on a 9s cycle, and everywhere else in the app it
+ * is exactly right — the orb is anchored, and the drift is what stops it
+ * reading as a sticker. But "Suis le chemin" uses the orb as the dot the player
+ * drags along a line, and there the orb's own vertical drift is a few pixels of
+ * lag between the finger and the thing that is supposed to be under it, in a
+ * game that exists to measure precisely that relationship. Pass `float={false}`
+ * only when something else already owns the orb's position.
+ *
+ * Everything else — the breathe, the glow, the sculpting — is untouched.
+ */
+export default function NaviOrb({ size = 160, mode = 'idle', style, accessibilityLabel, float: floats = true }) {
   const { tokens } = useNaviTheme();
   const { surfaces, reduceMotion } = tokens;
   const orb = surfaces.orb;
@@ -493,7 +506,7 @@ export default function NaviOrb({ size = 160, mode = 'idle', style, accessibilit
 
   // The float runs on a constant 4.5s half-cycle, so this effect never
   // re-subscribes on a state change and the orb holds its vertical position.
-  const float = usePingPong(animate, 4500);
+  const float = usePingPong(animate && floats, 4500);
   const breath = usePingPong(animate, motion.half, true);
 
   // react-native-svg resolves `url(#id)` against a document-wide table, so two

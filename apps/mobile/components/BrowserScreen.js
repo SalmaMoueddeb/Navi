@@ -56,6 +56,7 @@ import {
   ADAPTATION_CHANNEL,
   buildAdaptationScript,
   clearAdaptationJs,
+  fontFaceJs,
 } from '@/components/webview/naviAdaptationScripts';
 import NaviReaderView from '@/components/NaviReaderView';
 import { agentIsBusy } from '@/services/calculations/agentBusy';
@@ -88,8 +89,16 @@ import NaviErrorRecovery from './NaviErrorRecovery';
 import GlassCard from './ui/GlassCard';
 import NaviOrb from './ui/NaviOrb';
 import NaviScreenBackground from './ui/NaviScreenBackground';
-import { NAVI_TAB_BAR_SPACE } from './ui/NaviTabBar';
+import { NAVI_TAB_BAR_SPACE, naviTabBarHeight } from './ui/NaviTabBar';
 import naviVoice from './NaviVoice';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import {
+  hostOf,
+  loadSiteUsage,
+  recordVisit,
+  subscribeSiteUsage,
+  topSites,
+} from '@/services/naviSiteUsage';
 
 // ── Constants ──────────────────────────────
 
@@ -157,6 +166,14 @@ export default function BrowserScreen() {
   // Exact footprint of NaviTabBar — no extra gap (that made a black band).
   const tabBarClearance = tabBarClearancePx(minTouchTarget, insets.bottom);
 
+  /**
+   * How far the browser's back/forward/home/refresh row is lifted so it lands
+   * just above the tab bar — the bar's own float distance, plus its height,
+   * plus a small breathing gap. Derived from the same two numbers the bar lays
+   * itself out with, so the two cannot drift apart.
+   */
+  const browserControlsLift = Math.max(insets.bottom, 14) + naviTabBarHeight(tokens) + 8;
+
   const webViewRef = useRef(null);
   // WHAT THE SCREENSHOT IS TAKEN OF, and why it is not `webViewRef`.
   //
@@ -183,6 +200,23 @@ export default function BrowserScreen() {
   const [hasError, setHasError] = useState(false);
   const [errorInfo, setErrorInfo] = useState(null);
   const [showSuggestions, setShowSuggestions] = useState(false);
+
+  // The home grid's contents. Loaded once from disk, then kept live by the
+  // usage store so opening a site re-ranks the grid you come back to.
+  const [usedSites, setUsedSites] = useState([]);
+  useEffect(() => {
+    let alive = true;
+    loadSiteUsage(AsyncStorage).then(() => {
+      if (alive) setUsedSites(topSites(8));
+    });
+    const unsubscribe = subscribeSiteUsage((sites) => {
+      if (alive) setUsedSites(sites);
+    });
+    return () => {
+      alive = false;
+      unsubscribe();
+    };
+  }, []);
   const [filteredSuggestions, setFilteredSuggestions] = useState(SEARCH_SUGGESTIONS);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   // Whether THIS page currently has an adaptation on it — so the one button can
@@ -286,6 +320,9 @@ export default function BrowserScreen() {
     setAdaptFontScaleOffset(0);
     setSourceUrl(url);
     setCurrentUrl(url);
+    // THE ONE FUNNEL. Search, a tile, a voice command and the agent all arrive
+    // here, so counting the visit here counts every way in exactly once.
+    recordVisit(url, AsyncStorage);
   }, []);
 
   const handleSearch = useCallback((query) => {
@@ -305,6 +342,31 @@ export default function BrowserScreen() {
     setInputValue('');
     setShowSuggestions(false);
   }, [openUrl]);
+
+  /**
+   * What the grid draws: their own most-used sites, or the starter list until
+   * they have been anywhere.
+   *
+   * A visited host borrows the brand mark from `POPULAR_SITES` when we know it,
+   * because a recoloured or generic YouTube tile is harder to find at a glance
+   * than the real one. Anything unrecognised gets a neutral globe in the app's
+   * own blue — never an invented brand colour.
+   */
+  const homeTiles = useMemo(() => {
+    if (!usedSites.length) {
+      return POPULAR_SITES.map((site) => ({ ...site, key: site.url }));
+    }
+    return usedSites.map((site) => {
+      const known = POPULAR_SITES.find((p) => hostOf(p.url) === site.host);
+      return {
+        key: site.host,
+        url: site.url,
+        name: known?.name || site.host,
+        icon: known?.icon || 'globe-outline',
+        color: known?.color || colors.primary,
+      };
+    });
+  }, [usedSites, colors.primary]);
 
   const handleGoBack = () => {
     if (canGoBack) webViewRef.current?.goBack();
@@ -792,7 +854,12 @@ export default function BrowserScreen() {
       fontFamilyOverride && fontFamilyOverride !== 'system'
         ? fontFamilyOverride
         : adaptFontFamily;
-    const base = presentationFor({ ...tokens, capabilities: caps, fontFamily: font });
+    const base = presentationFor({
+      ...tokens,
+      capabilities: caps,
+      fontFamily: font,
+      textSize: tokens.textSize,
+    });
     const scale = Math.min(2, Math.max(1, (base.fontScale || 1) + adaptFontScaleOffset * 0.1));
     return capDenseSitePresentation(
       {
@@ -800,11 +867,15 @@ export default function BrowserScreen() {
         fontFamily: font !== 'system' ? font : base.fontFamily,
         fontScale: scale,
       },
-      { overlapPairs: adaptOverlapPairs }
+      {
+        overlapPairs: adaptOverlapPairs,
+        textSize: tokens.textSize,
+        fontScale: tokens.fontScale,
+      }
     );
   }, [tokens, adaptFontFamily, adaptFontScaleOffset, adaptOverlapPairs]);
 
-  // Keep WebView font in sync with profile (mini-games / Compte lab).
+  // Keep WebView font in sync with profile (Compte Police / mini-games / lab).
   useEffect(() => {
     if (tokens.fontFamily && tokens.fontFamily !== 'system') {
       setAdaptFontFamily(tokens.fontFamily);
@@ -823,6 +894,10 @@ export default function BrowserScreen() {
     const script = buildAdaptationScript(payload.adaptation, payload.adaptTokens, presentation);
     lastAdaptationScriptRef.current = script;
     webViewRef.current.injectJavaScript(clearAdaptationJs());
+    // After the clear, which removes the font node too. Idempotent and keyed on
+    // the family, so the A+ / A− path pays for the payload only when the font
+    // itself changed.
+    webViewRef.current.injectJavaScript(fontFaceJs(presentation.fontFamily));
     webViewRef.current.injectJavaScript(script);
     webViewRef.current.injectJavaScript(NAVI_AGENT_SCRIPT);
     adaptLog('reinject_controls', {
@@ -1000,7 +1075,16 @@ export default function BrowserScreen() {
       speakOnFocus: false,
       reduceMotion: true,
     };
-    const adaptTokens = { ...tokens, reduceMotion: true };
+    // Full Compte / DB profile tokens — floor, muted ink, and font all read these.
+    const adaptTokens = {
+      ...tokens,
+      reduceMotion: true,
+      textSize: tokens.textSize || 'normal',
+      adaptationFontScale: tokens.adaptationFontScale,
+      fontScale: tokens.fontScale,
+      fontFamily: tokens.fontFamily,
+      highContrast: !!tokens.highContrast,
+    };
     adaptLog('presentation', {
       fontScale: presentation.fontScale,
       simplify: presentation.simplify,
@@ -1033,6 +1117,12 @@ export default function BrowserScreen() {
         hides: hides.length,
         hideSample: hides.slice(0, 5),
       });
+      // BEFORE the adaptation, so the family the rules name already resolves —
+      // otherwise the first paint uses the fallback and swaps a moment later,
+      // which is exactly the flicker a reader with low reading_comfort should
+      // not have to absorb. Idempotent, so the second injectAdaptation of this
+      // flow costs nothing.
+      webViewRef.current.injectJavaScript(fontFaceJs(presentation.fontFamily));
       webViewRef.current.injectJavaScript(script);
       webViewRef.current.injectJavaScript(NAVI_AGENT_SCRIPT);
       setAdaptationOn(true);
@@ -1513,13 +1603,20 @@ export default function BrowserScreen() {
             )}
           </View>
 
-          {/* Popular sites */}
+          {/* THE SITES THIS PERSON ACTUALLY USES, under the search bar.
+              This was a fixed "Sites populaires" grid — popular in general and
+              not necessarily to anybody in particular, so for someone whose
+              week is demarches.gouv.fr and ameli.fr it was eight tiles of
+              nothing. Until they have been anywhere, the old list stands in:
+              an empty screen would be worse than a generic one. */}
           <View style={s.popularContainer}>
-            <Text style={s.sectionTitle}>Sites populaires</Text>
+            <Text style={s.sectionTitle}>
+              {usedSites.length ? 'Vos sites' : 'Pour commencer'}
+            </Text>
             <View style={s.popularGrid}>
-              {POPULAR_SITES.map((site, index) => (
+              {homeTiles.map((site) => (
                 <TouchableOpacity
-                  key={index}
+                  key={site.key}
                   style={s.popularSite}
                   onPress={() => handlePopularSite(site.url)}
                   activeOpacity={0.7}
@@ -1532,7 +1629,9 @@ export default function BrowserScreen() {
                   <View style={s.popularIcon}>
                     <Ionicons name={site.icon} size={24} color={site.color} />
                   </View>
-                  <Text style={s.popularName}>{site.name}</Text>
+                  <Text style={s.popularName} numberOfLines={1}>
+                    {site.name}
+                  </Text>
                 </TouchableOpacity>
               ))}
             </View>
@@ -1628,40 +1727,6 @@ export default function BrowserScreen() {
             </Text>
           </TouchableOpacity>
 
-          {adaptationOn ? (
-            <View style={s.adaptControls}>
-              <TouchableOpacity
-                onPress={() => setAdaptFontScaleOffset((v) => Math.max(-3, v - 1))}
-                style={s.adaptControlBtn}
-                accessibilityLabel="Réduire le texte"
-              >
-                <Text style={s.adaptControlText}>A−</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                onPress={() => setAdaptFontScaleOffset((v) => Math.min(10, v + 1))}
-                style={s.adaptControlBtn}
-                accessibilityLabel="Agrandir le texte"
-              >
-                <Text style={s.adaptControlText}>A+</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                onPress={() => {
-                  const order = ['system', 'dyslexia', 'atkinson'];
-                  const idx = order.indexOf(adaptFontFamily);
-                  const next = order[(idx + 1) % order.length];
-                  setAdaptFontFamily(next);
-                  setContentFontFamily(next);
-                }}
-                style={s.adaptControlBtnWide}
-                accessibilityLabel="Changer la police"
-              >
-                <Text style={s.adaptControlText} numberOfLines={1}>
-                  {FONT_LABELS[adaptFontFamily] || 'Police'}
-                </Text>
-              </TouchableOpacity>
-            </View>
-          ) : null}
-
           {suggestReader && adaptationOn && !readerDoc ? (
             <TouchableOpacity
               onPress={() => {
@@ -1726,10 +1791,58 @@ export default function BrowserScreen() {
             </View>
           ) : null}
         </GlassCard>
+
+        {/* THE READING CONTROLS GET THEIR OWN ROW.
+            Sharing the address bar, they ran off the right edge: "Système" was
+            cut in half on a 412dp phone, and it is the control that tells the
+            reader which font they are on. A row of its own also lets the labels
+            stay words rather than shrink to icons — which would be a strange
+            trade on the one surface built for people who find small things hard
+            to read. */}
+        {adaptationOn ? (
+          <View style={s.adaptControls} accessibilityRole="toolbar">
+            <TouchableOpacity
+              onPress={() => setAdaptFontScaleOffset((v) => Math.max(-3, v - 1))}
+              style={s.adaptControlBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Réduire le texte"
+            >
+              <Text style={s.adaptControlText}>A−</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => setAdaptFontScaleOffset((v) => Math.min(10, v + 1))}
+              style={s.adaptControlBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Agrandir le texte"
+            >
+              <Text style={s.adaptControlText}>A+</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => {
+                const order = ['system', 'dyslexia', 'atkinson'];
+                const idx = order.indexOf(adaptFontFamily);
+                const next = order[(idx + 1) % order.length];
+                setAdaptFontFamily(next);
+                setContentFontFamily(next);
+              }}
+              style={s.adaptControlBtnWide}
+              accessibilityRole="button"
+              accessibilityLabel={`Police : ${FONT_LABELS[adaptFontFamily] || 'Système'}. Changer.`}
+            >
+              <Ionicons name="text" size={14} color={colors.textPrimary} />
+              <Text style={s.adaptControlText} numberOfLines={1}>
+                {FONT_LABELS[adaptFontFamily] || 'Police'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
       </View>
 
       {adaptToast ? (
-        <View style={s.adaptToast} pointerEvents="none">
+        <View
+          style={[s.adaptToast, adaptationOn ? s.adaptToastBelowControls : null]}
+          pointerEvents="none"
+        >
           <Text style={s.adaptToastText} numberOfLines={1}>
             {adaptToast}
           </Text>
@@ -1829,8 +1942,17 @@ export default function BrowserScreen() {
       ) : null}
       </View>
 
-      {/* Browser controls, floating clear of the tab bar. */}
-      <View style={s.navBarWrap} pointerEvents="box-none">
+      {/* Browser controls, sitting DIRECTLY above the tab bar.
+          Measured against the bar's real geometry rather than the padding
+          constant: `NAVI_TAB_BAR_SPACE` assumes a 14pt safe-area inset, and on
+          a phone with a 34pt one that is 20pt out — enough to leave the
+          controls floating in the middle of nothing. `naviTabBarHeight` and the
+          live inset are what the bar itself lays out with, so this tracks it
+          exactly at every touch-target size. */}
+      <View
+        style={[s.navBarWrap, { marginBottom: browserControlsLift }]}
+        pointerEvents="box-none"
+      >
         <GlassCard depth="base" radius={26} overContent contentStyle={s.navBar}>
           <TouchableOpacity
             onPress={handleGoBack}
@@ -1891,22 +2013,10 @@ export default function BrowserScreen() {
             </TouchableOpacity>
           )}
 
-          {/* Page analysis. Never automatic — see NaviPageAnalysis. */}
-          <TouchableOpacity
-            onPress={handleExplainPage}
-            disabled={isAnalyzing}
-            style={s.navBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Expliquer cette page"
-            accessibilityHint="Navi lit cette page et vous explique à quoi elle sert"
-            accessibilityState={{ disabled: isAnalyzing, busy: isAnalyzing }}
-          >
-            {isAnalyzing ? (
-              <ActivityIndicator size="small" color={colors.accent} />
-            ) : (
-              <Ionicons name="help-circle-outline" size={23} color={colors.accent} />
-            )}
-          </TouchableOpacity>
+          {/* FOUR CONTROLS, and only the four a browser needs: back, forward,
+              home, reload. "Expliquer cette page" used to sit here as a fifth —
+              it is a Navi action, not a navigation one, and asking for it is
+              what the mic and the chat dock are for. */}
         </GlassCard>
       </View>
 
@@ -1992,6 +2102,14 @@ function makeStyles(t) {
       flex: 1,
     },
     homeContent: {
+      // CENTRED, NOT TOP-ALIGNED. The orb, the question and the search bar are
+      // the whole of this screen's purpose, and they used to sit under the
+      // status bar with the rest of the page empty beneath them. `flexGrow: 1`
+      // lets the content container fill the scroll view so `justifyContent` has
+      // something to centre within — without it the rule is inert, because the
+      // container is only as tall as its children.
+      flexGrow: 1,
+      justifyContent: 'center',
       paddingTop: Platform.OS === 'ios' ? 62 : 46,
       paddingHorizontal: 18,
       paddingBottom: NAVI_TAB_BAR_SPACE + 24,
@@ -2160,7 +2278,8 @@ function makeStyles(t) {
     navBarWrap: {
       paddingHorizontal: 14,
       paddingBottom: 10,
-      marginBottom: NAVI_TAB_BAR_SPACE - 14,
+      // `marginBottom` is supplied at the call site from the live safe-area
+      // inset, which a stylesheet built from tokens alone cannot see.
     },
     navBar: {
       flexDirection: 'row',
@@ -2223,7 +2342,11 @@ function makeStyles(t) {
     },
     adaptToast: {
       position: 'absolute',
-      top: 72,
+      // CLEAR OF THE BAR, NOT ON TOP OF IT. At 72 this landed across the
+      // address bar and covered "Rétablir" and the size controls — a toast
+      // announcing the page was adapted, hiding the buttons that adapt it.
+      // The caller adds the controls row's height when adaptation is on.
+      top: 96,
       alignSelf: 'center',
       zIndex: 20,
       paddingHorizontal: 14,
@@ -2232,6 +2355,10 @@ function makeStyles(t) {
       backgroundColor: c.surfaceAlt,
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: c.border,
+    },
+    /** The controls row adds a line; the toast has to clear that too. */
+    adaptToastBelowControls: {
+      top: 148,
     },
     adaptToastText: {
       fontSize: font(13),
@@ -2255,29 +2382,40 @@ function makeStyles(t) {
       fontWeight: '700',
       color: c.textOnPrimary,
     },
+    // Its own row under the address bar. `flex-start` rather than stretching:
+    // three controls spread across a phone width become a target the thumb has
+    // to travel to, and they belong together as one group.
     adaptControls: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 4,
-      marginLeft: 4,
+      gap: 8,
+      marginTop: 6,
+      paddingHorizontal: 4,
     },
     adaptControlBtn: {
-      minWidth: 36,
-      minHeight: 32,
-      paddingHorizontal: 8,
-      borderRadius: 8,
+      minWidth: 48,
+      // Full tap height now that the row is not fighting the address bar for
+      // space. `tap` follows the profile's minTouchTarget.
+      minHeight: Math.max(tap - 6, 40),
+      paddingHorizontal: 10,
+      borderRadius: 10,
       backgroundColor: c.surfaceAlt,
       alignItems: 'center',
       justifyContent: 'center',
     },
     adaptControlBtnWide: {
-      minHeight: 32,
-      paddingHorizontal: 8,
-      borderRadius: 8,
-      backgroundColor: c.surfaceAlt,
+      flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
-      maxWidth: 110,
+      gap: 6,
+      minHeight: Math.max(tap - 6, 40),
+      paddingHorizontal: 12,
+      borderRadius: 10,
+      backgroundColor: c.surfaceAlt,
+      // Shrinks instead of overflowing when the label is long and the profile
+      // has scaled the font up. `numberOfLines={1}` then truncates inside it,
+      // which beats being clipped by the screen edge.
+      flexShrink: 1,
     },
     adaptControlText: {
       fontSize: font(12),

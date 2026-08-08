@@ -635,8 +635,19 @@ const NaviAuthScreen = forwardRef(function NaviAuthScreen({ onLogin }, ref) {
               <TouchableOpacity style={s.forgotBtn}><Text style={s.forgotText}>Mot de passe oublié ?</Text></TouchableOpacity>
             )}
 
+            {/* The same paint as a message you send in chat — `gradients.action`
+                on the 135° diagonal, not the pale `ethereal` ramp this used.
+                Both are "the button you press to say yes", and one of them was
+                washing out: ethereal runs #EDE7FF → #7C5CFF, so white text sat
+                on a near-white first stop. */}
             <TouchableOpacity onPress={onSubmit} activeOpacity={0.85} disabled={loading} style={{ marginTop: 8 }}>
-              <LinearGradient colors={gradients.ethereal} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={s.submitBtn}>
+              <LinearGradient
+                colors={gradients.action}
+                locations={gradients.actionLocations}
+                start={{ x: 0, y: 0 }}
+                end={{ x: 1, y: 1 }}
+                style={s.submitBtn}
+              >
                 {loading ? (
                   <ActivityIndicator color="#fff" />
                 ) : (

@@ -202,6 +202,22 @@ const READING = {
   /** The lift behind the paragraph the reader is on. Tint, not just opacity. */
   focusTint: '#FFF3C4',
 
+  // FOR THE PARTS OF A PAGE THAT STAY DARK.
+  //
+  // The adaptation paints `paper` onto html/body and the reading columns, but a
+  // section that sets its own background keeps it — fnac.com's footer is black
+  // through the whole adaptation. `ink` on that is unreadable, so `textContrast`
+  // picks between the two by measurement.
+  //
+  //   inkOnDark on #000  19.0:1      linkOnDark on #000  12.4:1
+  //   inkOnDark on #222  14.4:1      linkOnDark on #222   9.4:1
+  //
+  // `inkOnDark` is `paper` rather than pure white on purpose: the same warmth as
+  // the reading surface, so the two halves of a patchwork page look like one
+  // decision instead of two.
+  inkOnDark: '#F7F3E9',
+  linkOnDark: '#8FD0F0',
+
   /** When the profile asks for high contrast, paper gives way to plain black on white. */
   highContrast: {
     paper: '#FFFFFF',
@@ -210,6 +226,9 @@ const READING = {
     accent: '#000000',
     onAccent: '#FFFFFF',
     focusTint: '#FFFF00',
+    //   inkOnDark on #000  21.0:1      linkOnDark on #000  19.6:1
+    inkOnDark: '#FFFFFF',
+    linkOnDark: '#FFFF00',
   },
 };
 
@@ -477,6 +496,15 @@ const TEXT_SIZE_SCALE = {
   xlarge: 1.45,
 };
 
+/** Compte Police preference → presentation / WebView font key. */
+const PREFERENCE_FONT_MAP = {
+  system: 'system',
+  lisible: 'atkinson',
+  dyslexie: 'dyslexia',
+  atkinson: 'atkinson',
+  dyslexia: 'dyslexia',
+};
+
 // Bounded so an adaptation can never render the app unusable in the other
 // direction — a 3x font with fixed layouts is its own accessibility failure.
 const MIN_FONT_SCALE = 0.9;
@@ -523,11 +551,31 @@ function deriveAdaptiveTokens({
   const colors = scheme === 'dark' ? DARK : LIGHT;
 
   // The OS font scale is a statement of need in its own right and is always
-  // respected; preference and adaptation multiply on top of it.
+  // respected; preference and adaptation apply on top of it.
+  //
+  // THE DEFAULT IS NOT A CHOICE, and reading it as one is what kept adapted
+  // pages at 1×. Every profile is merged over `DEFAULT_PREFERENCES`, whose
+  // `textSize` is 'normal' — so `prefs.textSize` is never absent, and the old
+  // `preferredScale !== null` test was true for every account alive. The
+  // measured adaptation was therefore discarded for everyone who had never
+  // opened the size setting, however low their reading_comfort.
+  //
+  // 'small' STILL WINS OUTRIGHT. Someone who deliberately asked for smaller
+  // text must get it — profiling must never overrule a deliberate choice, which
+  // is the rule the whole design hangs on.
+  //
+  // Otherwise the two are lower bounds on the same reader's need, so the larger
+  // applies. They are NOT multiplied: 'large' and a 1.45 profile describe one
+  // person's eyesight twice, and compounding them to 1.74 would be reading the
+  // same fact as two.
   const preferredScale = TEXT_SIZE_SCALE[prefs.textSize] ?? null;
   const adaptiveScale = Number.isFinite(adapt.fontScale) ? adapt.fontScale : 1;
+  const requestedScale =
+    preferredScale !== null && preferredScale < 1
+      ? preferredScale
+      : Math.max(preferredScale === null ? 1 : preferredScale, adaptiveScale);
   const fontScale = clamp(
-    systemFontScale * (preferredScale !== null ? preferredScale : adaptiveScale),
+    systemFontScale * requestedScale,
     MIN_FONT_SCALE,
     MAX_FONT_SCALE
   );
@@ -548,8 +596,12 @@ function deriveAdaptiveTokens({
       : systemReduceMotion || adapt.reduceMotion === true;
 
   const caps = Array.isArray(capabilities) ? capabilities : [];
-  const presentationOpts = { capabilities: caps };
-  if (contentFontFamily != null && contentFontFamily !== '') {
+  const presentationOpts = { capabilities: caps, fontScale };
+  // Explicit Compte Police wins; Adapter session override next; then capabilities.
+  const prefFontKey = PREFERENCE_FONT_MAP[prefs.fontFamily];
+  if (prefFontKey && prefFontKey !== 'system') {
+    presentationOpts.fontFamily = prefFontKey;
+  } else if (contentFontFamily != null && contentFontFamily !== '') {
     presentationOpts.fontFamily = contentFontFamily;
   }
   const presentation = presentationFor(presentationOpts);
@@ -562,6 +614,10 @@ function deriveAdaptiveTokens({
     gradients: GRADIENTS[scheme],
     surfaces: SURFACES[scheme],
     fontScale,
+    textSize: prefs.textSize || 'normal',
+    // Raw Compte value (system | lisible | dyslexie) for Adapter / Compte UI.
+    readingFontPreference: prefs.fontFamily || 'system',
+    adaptationFontScale: Number.isFinite(adapt.fontScale) ? adapt.fontScale : null,
     minTouchTarget,
     spacing: Math.round(BASE_SPACING * clamp(fontScale, 1, 1.35)),
     highContrast,

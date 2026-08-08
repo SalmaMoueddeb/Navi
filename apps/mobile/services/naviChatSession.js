@@ -39,6 +39,8 @@ import { naviRequest } from '@/lib/naviApi';
 
 const STORAGE_KEY = '@navi_chat_messages';
 const SESSION_STORAGE_KEY = '@navi_chat_session_id';
+/** Cap persisted transcript (Phase 11) — unbounded AsyncStorage was a risk. */
+const MAX_PERSISTED_MESSAGES = 200;
 
 let service = null;
 let messages = [];
@@ -72,8 +74,14 @@ export async function resyncAgent5Session() {
   const sid = service.sessionId;
   if (!sid) return;
   try {
+    // GET, EXPLICITLY. `naviRequest` defaults to POST, and this route is
+    // `@router.get` — so every call answered 405 Method Not Allowed and this
+    // function has never once done its job. The `catch` below reads an offline
+    // device and a 405 identically, which is why it never showed up as an error:
+    // the only trace was a line in the server log.
     const data = await naviRequest(
-      `/api/v1/chat/session?session_id=${encodeURIComponent(sid)}`
+      `/api/v1/chat/session?session_id=${encodeURIComponent(sid)}`,
+      { method: 'GET' }
     );
     if (data?.has_pending) return;
     let changed = false;
@@ -237,10 +245,14 @@ export function subscribeMessages(listener) {
 }
 
 function setMessages(next) {
-  messages = next;
+  const capped =
+    Array.isArray(next) && next.length > MAX_PERSISTED_MESSAGES
+      ? next.slice(-MAX_PERSISTED_MESSAGES)
+      : next;
+  messages = capped;
   notify();
   // Persist asynchronously without blocking
-  AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => {});
+  AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(capped)).catch(() => {});
 }
 
 /** Append a message and return its index, so the caller can update it later. */

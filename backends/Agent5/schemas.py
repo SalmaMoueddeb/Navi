@@ -25,6 +25,11 @@ VALID_SUB_GOAL_ACTIONS = {
     "open_result",
     "fill",
     "read",
+    "fill_form",
+    "click_filter",
+    "select_option",
+    "scroll",
+    "confirm",
 }
 
 # A request longer than this is not a request, it is a session. The device
@@ -77,13 +82,24 @@ def normalize_sub_goals(raw) -> List[dict]:
                 "_sort": (stated_order, index),
                 "action": action,
                 "what": what,
+                "description": _clean_text(entry.get("description"), 200) or what,
                 "done": bool(entry.get("done", False)),
+                "done_by": entry.get("done_by") if entry.get("done") else None,
+                "evidence": _clean_text(entry.get("evidence"), 300),
             }
         )
 
     cleaned.sort(key=lambda item: item["_sort"])
     return [
-        {"order": position + 1, "action": item["action"], "what": item["what"], "done": item["done"]}
+        {
+            "order": position + 1,
+            "action": item["action"],
+            "what": item["what"],
+            "description": item.get("description") or item["what"],
+            "done": item["done"],
+            "done_by": item.get("done_by") if item["done"] else None,
+            "evidence": item.get("evidence"),
+        }
         for position, item in enumerate(cleaned[:MAX_SUB_GOALS])
     ]
 

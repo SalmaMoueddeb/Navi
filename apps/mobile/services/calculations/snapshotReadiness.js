@@ -71,6 +71,20 @@ async function waitForSnapshot({
   onAttempt = null,
   isStopped = () => false,
   isPageDead = () => false,
+  // ANSWERED IS NOT THE SAME AS READY, and only some callers care.
+  //
+  // The guard above resolves "has the injected script run yet". This resolves a
+  // second ambiguity underneath it: a single-page app answers the moment its
+  // script is up, with a DOM that is still a bare `<div id="root">`. For the
+  // element loop that shell IS the answer — an empty element list is a real
+  // observation the planner acts on, and waiting 15 seconds for it would stall
+  // every page. For Agent 6 it is not: the server refuses an empty page, and on
+  // the fnac.com run that refusal cost one of the four analyses the session
+  // gets — plus two pointless retries, since it arrived as a 502.
+  //
+  // So the caller says what "usable" means for it. Default accepts anything,
+  // which is exactly the behaviour every existing caller already had.
+  isUsable = null,
   sleep = defaultSleep,
   now = () => Date.now(),
   attemptTimeoutMs = READY_ATTEMPT_TIMEOUT_MS,
@@ -113,11 +127,19 @@ async function waitForSnapshot({
     // A snapshot carrying its own error is a page that DID answer and said it
     // could not read itself. Retrying is still right — that can be a transient
     // mid-navigation DOM — but it is not the silent case.
+    // A snapshot that answered but is not yet usable for THIS caller reads as
+    // `not_ready`, distinct from silence and from an error: the page is there
+    // and talking, it simply has nothing in it yet.
+    const answered = !!snapshot && !snapshot.error;
+    const usable =
+      answered && (typeof isUsable !== 'function' || isUsable(snapshot) === true);
     const outcome = !snapshot
       ? 'silence'
       : snapshot.error
         ? 'error'
-        : 'ok';
+        : usable
+          ? 'ok'
+          : 'not_ready';
     if (typeof onAttempt === 'function') {
       onAttempt({
         attempts,
@@ -127,7 +149,7 @@ async function waitForSnapshot({
       });
     }
 
-    if (snapshot && !snapshot.error) return snapshot;
+    if (usable) return snapshot;
 
     if (!announced && onWaiting) {
       announced = true;

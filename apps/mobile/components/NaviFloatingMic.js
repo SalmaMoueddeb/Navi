@@ -9,22 +9,19 @@ import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
-  Platform,
   StyleSheet,
   Text,
   View,
   PanResponder,
   Dimensions,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { useVoiceStatus } from '@/hooks/useVoiceStatus';
 import NaviListeningOverlay from './ui/NaviListeningOverlay';
 import NaviOrb from './ui/NaviOrb';
+import { naviMicSlot, naviTabBarHeight } from './ui/NaviTabBar';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
-import {
-  isComposerOpen,
-  subscribeComposerPresence,
-} from '@/services/naviComposerPresence';
 import { markVoicePreferred } from '@/services/naviVoiceSession';
 import { messageForDictationError } from '@/services/voice/voiceMicHandler';
 import naviVoice from './NaviVoice';
@@ -38,14 +35,65 @@ const ECHO_MS = 2200;
  * the render, the frame in `makeStyles` — so it is derived once here rather
  * than computed twice and left to drift.
  */
-const MIN_BUBBLE = 56;
-const bubbleSize = (tokens) => Math.max(MIN_BUBBLE, tokens.minTouchTarget);
+/**
+ * ONE NUMBER, DEFINED BY THE BAR. The bubble has to be exactly the size of the
+ * gap the tab bar reserves for it, or it either rattles around inside its
+ * parking space or overhangs the tabs beside it. `naviMicSlot` is that number,
+ * so growing the dock grows the bubble and there is nothing to keep in sync.
+ */
+const bubbleSize = (tokens) => naviMicSlot(tokens);
+
+/**
+ * Chat-head geometry, in points.
+ *
+ * `HOME_SNAP_RADIUS` is deliberately large: home is a target at the very bottom
+ * of the screen, which is where thumbs are least accurate, and the cost of
+ * over-snapping (the bubble docks when you nearly wanted it docked) is far
+ * lower than the cost of under-snapping (you cannot put it back).
+ */
+const HOME_SNAP_RADIUS = 110;
+const EDGE_MARGIN = 10;
+const TOP_LIMIT = 60;
+const BOTTOM_LIMIT = 24;
+
+/**
+ * How much of the bottom edge the mic keeps clear on a screen with no tab bar.
+ *
+ * Welcome, the mini-games and auth all stack their calls to action along the
+ * bottom — « Commencer l'aventure » over « Plus tard », which measures about
+ * 146pt with its padding. Parked at its docked height the mic sat squarely on
+ * top of them: the two buttons the whole onboarding depends on, covered by a
+ * draggable orb, on the first screen a new user ever sees.
+ */
+const CTA_CLEARANCE = 150;
+
+/**
+ * The glyph over the sphere, per state — matching the docked mic in
+ * `ui/NaviTabBar`. There is deliberately no red stop badge: it covered the orb
+ * at exactly the moment the orb has the most to say, and put a second, louder
+ * colour over the brand gradient. A tap still stops the session, and the
+ * button's accessibility label says so in words.
+ */
+const GLYPH = {
+  idle: 'mic',
+  listening: 'mic',
+  thinking: 'ellipsis-horizontal',
+  speaking: 'volume-high',
+};
 
 export default function NaviFloatingMic({
   onVoiceResult,
   style,
   /** When true (main app), keep listening across turns. */
   enableConversation = true,
+  /**
+   * Whether the tab bar exists on this screen.
+   *
+   * True in the app: the bubble parks in the gap the bar reserves for it.
+   * False on welcome, the mini-games and auth, which have no bar and stack
+   * their buttons along the bottom — there it parks above them instead.
+   */
+  dockToTabBar = false,
   /**
    * Run the engine, draw nothing.
    *
@@ -69,8 +117,8 @@ export default function NaviFloatingMic({
   const [heard, setHeard] = useState('');
   const [notice, setNotice] = useState(null);
   const [showHint, setShowHint] = useState(true);
-  const [composerOpen, setComposerOpen] = useState(isComposerOpen);
   const { tokens } = useNaviTheme();
+  const insets = useSafeAreaInsets();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
   const size = bubbleSize(tokens);
   const hintAnim = useRef(new Animated.Value(1)).current;
@@ -91,9 +139,80 @@ export default function NaviFloatingMic({
   const onVoiceResultRef = useRef(onVoiceResult);
   onVoiceResultRef.current = onVoiceResult;
 
-  const startY = Platform.OS === 'ios' ? SCREEN_HEIGHT - 100 : SCREEN_HEIGHT - 90;
-  const startX = SCREEN_WIDTH / 2 - 28;
-  const pan = useRef(new Animated.ValueXY({ x: startX, y: startY })).current;
+  /**
+   * HOME IS THE HOLE IN THE TAB BAR.
+   *
+   * The bar reserves a gap in its middle (`naviMicSlot`) and draws nothing in
+   * it; this is what fills it. Resting here rather than floating over the
+   * content means the mic has a place on every screen, and the tabs are laid
+   * out around it rather than under it.
+   *
+   * Centred on the bar's height rather than perched on its top edge — the
+   * dock used to sit half above the glass, which read as balancing on it.
+   */
+  const home = useMemo(() => {
+    const safeBottom = Math.max(insets.bottom, 14);
+    const x = SCREEN_WIDTH / 2 - size / 2;
+
+    if (!dockToTabBar) {
+      // No bar to sit in — sit ABOVE whatever the screen has put at its bottom
+      // edge instead of on top of it.
+      return { x, y: SCREEN_HEIGHT - safeBottom - CTA_CLEARANCE - size - 12 };
+    }
+
+    const barHeight = naviTabBarHeight(tokens);
+    return { x, y: SCREEN_HEIGHT - safeBottom - barHeight / 2 - size / 2 };
+  }, [insets.bottom, tokens, size, dockToTabBar]);
+
+  const pan = useRef(new Animated.ValueXY(home)).current;
+  // Whether the bubble has been dragged off home — the snap-back target only
+  // makes sense to offer, or to animate to, once it has actually left.
+  const displaced = useRef(false);
+
+  // The PanResponder is built once and closes over its first render's values,
+  // so anything it reads at gesture time lives in a ref. `home` and `size` both
+  // move when the profile changes its touch target or the keyboard changes the
+  // insets, and a stale home would snap the bubble to where the bar used to be.
+  const homeRef = useRef(home);
+  const sizeRef = useRef(size);
+  homeRef.current = home;
+  sizeRef.current = size;
+
+  /**
+   * Keeping the bubble where it belongs as the app moves around it.
+   *
+   * TWO DIFFERENT RULES, and the distinction is the point:
+   *
+   * A parked bubble follows its home when the home itself shifts — the safe
+   * area changes, the profile grows the touch target. It must NOT follow while
+   * displaced: that position is the user's choice and moving it would undo a
+   * deliberate action.
+   *
+   * CHANGING SHELL OVERRIDES BOTH. Crossing between the app and a screen with
+   * no tab bar (onboarding, the games, auth) moves the mic's home from the bar
+   * to above the calls to action, and a position dragged out on one of those
+   * screens means nothing on the other — left alone, a bubble parked over the
+   * mini-games' buttons would still be sitting there once you were in the app.
+   * So it springs back to its default place on every crossing.
+   */
+  const wasDocked = useRef(dockToTabBar);
+  useEffect(() => {
+    const shellChanged = wasDocked.current !== dockToTabBar;
+    wasDocked.current = dockToTabBar;
+
+    if (shellChanged) {
+      displaced.current = false;
+      Animated.spring(pan, {
+        toValue: home,
+        useNativeDriver: false,
+        friction: 6,
+        tension: 50,
+      }).start();
+      return;
+    }
+
+    if (!displaced.current) pan.setValue(home);
+  }, [home, dockToTabBar, pan]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -103,11 +222,6 @@ export default function NaviFloatingMic({
     }, 5000);
     return () => clearTimeout(timer);
   }, [hintAnim]);
-
-  useEffect(() => {
-    setComposerOpen(isComposerOpen());
-    return subscribeComposerPresence(setComposerOpen);
-  }, []);
 
   const flash = useCallback((message) => {
     setNotice(message);
@@ -328,20 +442,54 @@ export default function NaviFloatingMic({
       }),
       onPanResponderRelease: (e, gesture) => {
         pan.flattenOffset();
+
+        // Barely moved — that was a tap, not a drag.
         if (Math.abs(gesture.dx) < 5 && Math.abs(gesture.dy) < 5) {
           pressRef.current();
-        } else {
-          const isLeft = pan.x._value < SCREEN_WIDTH / 2 - 28;
-          Animated.spring(pan, {
-            toValue: {
-              x: isLeft ? 10 : SCREEN_WIDTH - 66,
-              y: Math.max(50, Math.min(pan.y._value, SCREEN_HEIGHT - 120)),
-            },
-            useNativeDriver: false,
-            friction: 5,
-            tension: 40,
-          }).start();
+          return;
         }
+
+        const h = homeRef.current;
+        const dropX = pan.x._value;
+        const dropY = pan.y._value;
+
+        // DROPPED NEAR HOME → GOES HOME, exactly.
+        //
+        // This is how the bubble comes back: drag it down onto the gap in the
+        // tab bar and let go. No second gesture to teach and nothing to
+        // discover — the place it returns to is the place it came from, and
+        // aiming roughly at it is enough. The radius is generous because the
+        // target is at the very bottom of the screen, where thumbs are least
+        // precise.
+        if (Math.hypot(dropX - h.x, dropY - h.y) < HOME_SNAP_RADIUS) {
+          displaced.current = false;
+          Animated.spring(pan, {
+            toValue: h,
+            useNativeDriver: false,
+            friction: 6,
+            tension: 50,
+          }).start();
+          return;
+        }
+
+        // Otherwise it clings to whichever side it was released nearest, the
+        // way a chat head does, and is clamped so it can never be stranded
+        // under the status bar or below the bottom edge.
+        displaced.current = true;
+        const bubble = sizeRef.current;
+        const isLeft = dropX + bubble / 2 < SCREEN_WIDTH / 2;
+        Animated.spring(pan, {
+          toValue: {
+            x: isLeft ? EDGE_MARGIN : SCREEN_WIDTH - bubble - EDGE_MARGIN,
+            y: Math.max(
+              TOP_LIMIT,
+              Math.min(dropY, SCREEN_HEIGHT - bubble - BOTTOM_LIMIT)
+            ),
+          },
+          useNativeDriver: false,
+          friction: 5,
+          tension: 40,
+        }).start();
       },
     })
   ).current;
@@ -367,7 +515,14 @@ export default function NaviFloatingMic({
     return isListening ? 'listening' : 'idle';
   }, [voiceStatus, isListening, micReady]);
 
-  if (composerOpen && !active) return null;
+  // THE MIC NO LONGER HIDES ITSELF.
+  //
+  // It used to disappear whenever a screen declared a composer open, because
+  // the chat dock over the Navigation tab had its own "Parler à Navi" button
+  // and two identical mics eight millimetres apart is worse than one. The dock
+  // has no mic now, so the rule had exactly one effect left: the mic vanished
+  // the moment you opened a page — on the one tab where you are most likely to
+  // want to ask for something.
 
   // Hooks above have already run — the engine, the wake listener and the
   // conversation loop are all live. Only the drawing is skipped.
@@ -449,13 +604,11 @@ export default function NaviFloatingMic({
               its own shape. Colour is never alone in saying it — the icon, the
               label above and the orb's motion all say it too. */}
           <View style={s.glyph} pointerEvents="none">
-            {active ? (
-              <View style={[s.stopBadge, { backgroundColor: tokens.colors.error }]}>
-                <Ionicons name="stop" size={16} color={tokens.colors.textOnPrimary} />
-              </View>
-            ) : (
-              <Ionicons name="mic" size={22} color={tokens.colors.textOnPrimary} />
-            )}
+            <Ionicons
+              name={GLYPH[orbMode] || GLYPH.idle}
+              size={22}
+              color={tokens.colors.textOnPrimary}
+            />
           </View>
         </View>
       </Animated.View>
@@ -528,13 +681,6 @@ function makeStyles(t) {
     // own children to a circle, and the listening rings need to leave the box.
     glyph: {
       ...StyleSheet.absoluteFillObject,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    stopBadge: {
-      width: 30,
-      height: 30,
-      borderRadius: 15,
       alignItems: 'center',
       justifyContent: 'center',
     },

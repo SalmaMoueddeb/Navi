@@ -22,9 +22,17 @@
 import { MaterialIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useEffect, useRef } from 'react';
-import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native';
+import {
+  Animated,
+  Easing,
+  Pressable,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import Svg, { Circle, Defs, RadialGradient, Stop } from 'react-native-svg';
+import NaviScreenBackground from '../ui/NaviScreenBackground';
 import { COLORS, GRADIENTS } from './theme';
 
 /**
@@ -36,50 +44,23 @@ import { COLORS, GRADIENTS } from './theme';
  * instead. Visually it is the same object; it just costs one static SVG rather
  * than a per-frame filter pass.
  */
-function Orb({ size, color, style, duration, reverse }) {
-  const drift = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(drift, { toValue: 1, duration, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
-        Animated.timing(drift, { toValue: 0, duration, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
-      ])
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [drift, duration]);
-
-  const shift = drift.interpolate({ inputRange: [0, 1], outputRange: reverse ? [40, 0] : [0, 40] });
-
-  return (
-    <Animated.View
-      pointerEvents="none"
-      style={[{ position: 'absolute', width: size, height: size }, style, { transform: [{ translateX: shift }, { translateY: shift }] }]}
-    >
-      <Svg width={size} height={size}>
-        <Defs>
-          <RadialGradient id={`orb${size}`} cx="50%" cy="50%" r="50%">
-            <Stop offset="0%" stopColor={color} stopOpacity={1} />
-            <Stop offset="55%" stopColor={color} stopOpacity={0.55} />
-            <Stop offset="100%" stopColor={color} stopOpacity={0} />
-          </RadialGradient>
-        </Defs>
-        <Circle cx={size / 2} cy={size / 2} r={size / 2} fill={`url(#orb${size})`} />
-      </Svg>
-    </Animated.View>
-  );
-}
-
+/**
+ * THE APP'S GROUND, not an imitation of it.
+ *
+ * This used to paint its own gradient and pin two blurred orbs to opposite
+ * corners, drifting on their own timers. `NaviScreenBackground` is what every
+ * other screen in the app sits on — the same lavender ramp, and three glows
+ * that orbit the perimeter rather than sitting in the corners — so the games
+ * now render the real thing instead of a second version of it that had already
+ * drifted out of step.
+ */
 export function ScreenBackground({ children }) {
+  const window = useWindowDimensions();
   return (
-    <LinearGradient colors={GRADIENTS.screenBg} style={s.fill}>
-      <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-        <Orb size={220} color={COLORS.orbA} duration={22000} style={{ top: -40, left: -40 }} />
-        <Orb size={190} color={COLORS.orbB} duration={26000} reverse style={{ bottom: -30, right: -30 }} />
-      </View>
+    <View style={s.fill}>
+      <NaviScreenBackground box={window} />
       <SafeAreaView style={s.fill}>{children}</SafeAreaView>
-    </LinearGradient>
+    </View>
   );
 }
 

@@ -87,6 +87,8 @@ class PageElement(BaseModel):
     # Closed-shadow search widget host (e.g. bl-search) — type via click-then-input.
     customHost: bool = False
     href: Optional[str] = None
+    # Stable identity across re-stamps (Phase 3). Optional for older clients.
+    fingerprint: Optional[str] = None
 
     @field_validator("ref", mode="before")
     @classmethod
@@ -105,7 +107,9 @@ class PageElement(BaseModel):
     def _label(cls, value: Any) -> str:
         return _clip(value, 300, "")
 
-    @field_validator("type", "role", "name", "href", "placeholder", mode="before")
+    @field_validator(
+        "type", "role", "name", "href", "placeholder", "fingerprint", mode="before"
+    )
     @classmethod
     def _optional_str(cls, value: Any) -> Optional[str]:
         if value is None or value == "":
@@ -302,6 +306,14 @@ class PlanRequest(BaseModel):
     # Refs that already failed with `covered` on this URL — planner must not
     # re-propose them.
     avoid_refs: list[str] = Field(default_factory=list, max_length=40)
+    # Compact browser world model (fingerprints, forms, nav history). Optional.
+    world_model: Optional[dict[str, Any]] = None
+    # Compact user profile for capability-aware planning. Optional.
+    user_profile: Optional[dict[str, Any]] = None
+    # True when page adaptation CSS is currently applied on the device.
+    adaptation_active: bool = False
+    # Selectors currently hidden by adaptation — planner should not rely on them.
+    hidden_selectors: list[str] = Field(default_factory=list, max_length=80)
 
     @field_validator("user_input", mode="before")
     @classmethod
@@ -399,6 +411,10 @@ async def plan_step(
             crawl_hints=crawl_hints,
             force_screenshot=bool(payload.force_screenshot),
             avoid_refs=list(payload.avoid_refs or []),
+            world_model=payload.world_model,
+            user_profile=payload.user_profile,
+            adaptation_active=bool(payload.adaptation_active),
+            hidden_selectors=list(payload.hidden_selectors or []),
         )
     except browser_planner.PlanRefused as refused:
         # 200, not 4xx. The client asked a reasonable question and got a real

@@ -150,6 +150,70 @@ check('directory search_general never bootstraps (no binding)', () => {
   assert.strictEqual(action, null);
 });
 
+// THE FNAC LOOP. `search_general` on a shop: the planner filled the box, then
+// proposed `type` into it three more times. The heuristic used to return null
+// for every directory task and leave that entirely to the planner.
+check('directory task submits a box that is filled right now', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      {
+        ref: '7',
+        tag: 'input',
+        type: 'search',
+        label: 'Rechercher un produit',
+        role: 'searchbox',
+        filled: true,
+      },
+      { ref: '8', tag: 'button', type: 'submit', label: 'Rechercher' },
+    ],
+    parameters: { query: 'PC gamer' },
+    history: [{ type: 'type', ref: '7', textLength: 8, ok: true }],
+    taskDescription: 'search_general',
+    steps: 2,
+    searchSubmitted: false,
+  });
+  assert.ok(action, 'a filled search box must be submitted, not retyped');
+  assert.strictEqual(action.type, 'click');
+  assert.strictEqual(String(action.ref), '8');
+});
+
+// The protection the directory guard was written for, unchanged: Wikipedia
+// keeps an EMPTY header box on an article, and the history still remembers the
+// search that got us there.
+check('directory task does not submit an empty header box', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      {
+        ref: '3',
+        tag: 'input',
+        type: 'search',
+        label: 'Search Wikipedia',
+        role: 'searchbox',
+      },
+      { ref: '4', tag: 'button', type: 'submit', label: 'Search' },
+    ],
+    parameters: { query: 'Rome wars' },
+    history: [{ type: 'type', ref: '3', textLength: 9, ok: true }],
+    taskDescription: 'search_general',
+    steps: 4,
+    searchSubmitted: false,
+  });
+  assert.strictEqual(action, null);
+});
+
+check('a shop still bootstraps by typing', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '7', tag: 'input', type: 'search', label: 'Rechercher', role: 'searchbox' },
+    ],
+    parameters: { produit: 'PC gamer' },
+    taskDescription: 'buy_product',
+    steps: 0,
+  });
+  assert.ok(action);
+  assert.strictEqual(action.type, 'type');
+});
+
 check('planner submit marks search submitted', () => {
   assert.strictEqual(
     marksSearchSubmitted({ type: 'submit', ref: '4', why: 'Soumettre' }, { ok: true }),
