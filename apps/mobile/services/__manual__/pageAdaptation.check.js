@@ -33,7 +33,17 @@ vm.runInContext(
     atkinson: '"Atkinson Hyperlegible", Arial, sans-serif',
   };
   ${source}
-;module.exports = { buildAdaptationScript, clearAdaptationJs, ADAPTATION_STYLE_ID, READING_FLOOR_SCALE, resolveReadingSettings, countAdaptationRules };`,
+;module.exports = {
+  buildAdaptationScript,
+  clearAdaptationJs,
+  ADAPTATION_STYLE_ID,
+  READING_FLOOR_SCALE,
+  READING_FLOOR_LARGE,
+  READING_FLOOR_XLARGE,
+  readingFloorFromProfile,
+  resolveReadingSettings,
+  countAdaptationRules,
+};`,
   box
 );
 const {
@@ -41,6 +51,9 @@ const {
   clearAdaptationJs,
   ADAPTATION_STYLE_ID,
   READING_FLOOR_SCALE,
+  READING_FLOOR_LARGE,
+  READING_FLOOR_XLARGE,
+  readingFloorFromProfile,
   resolveReadingSettings,
   countAdaptationRules,
 } = box.module.exports;
@@ -220,9 +233,12 @@ check('neutral profile still gets a visible reading floor', () => {
 check('reading inject scopes text to the main column', () => {
   const script = buildAdaptationScript({}, { fontScale: 1 });
   assert.ok(script.includes('pickReadingRoots'), 'outermost column picker');
-  assert.ok(script.includes("var TEXT_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote'"));
+  assert.ok(script.includes('var TEXT_SEL = '), 'TEXT_SEL declared');
+  assert.ok(script.includes('span, small, td, th, dd, dt, label, figcaption, address, time'), 'expanded text tags');
+  assert.ok(script.includes('MUTED_SEL'), 'muted class selector');
+  assert.ok(script.includes('[class*="muted"]'), 'muted class ink');
   assert.ok(script.includes('col.querySelectorAll(TEXT_SEL)'), 'text restyle is column-scoped');
-  assert.ok(!script.includes(", span, a'"), 'must not pad span/a');
+  assert.ok(!script.includes(", span, a'"), 'must not pad span/a together');
   assert.ok(script.includes("querySelectorAll('button, input, select, textarea, [role=\"button\"]')"));
   assert.ok(!script.includes("querySelectorAll('a, button"), 'must not min-height every anchor');
   assert.ok(script.includes("overflow', 'visible'"), 'unlock clipping on reading blocks');
@@ -238,6 +254,7 @@ check('THE IMPOSITION: a neutral profile keeps the page in its own typeface', ()
     buildAdaptationScript({}, { fontScale: 1 }, { fontFamily: 'system' })
   );
   assert.ok(!css.includes('OpenDyslexic'), 'the font stack must not be imposed');
+  assert.ok(!css.includes('Atkinson Hyperlegible'), 'Atkinson only when profile asks');
   // The rest of the reading floor is untouched — it is the FONT that is a
   // preference, not larger text or a calm background.
   assert.ok(css.includes('#F7F3E9') && css.includes('line-height'));
@@ -248,6 +265,49 @@ check('a profile that reads with difficulty does get the dyslexia stack', () => 
     buildAdaptationScript({}, { fontScale: 1 }, { fontFamily: 'dyslexia' })
   );
   assert.ok(css.includes('OpenDyslexic'), 'the dyslexia stack must still be available');
+});
+
+check('Compte Grand / large scale activates Atkinson in Adapter', () => {
+  const { css: bySize } = runInFakeDom(
+    buildAdaptationScript({}, { fontScale: 1, textSize: 'large' }, { fontFamily: 'system' })
+  );
+  assert.ok(bySize.includes('Atkinson Hyperlegible'), 'large textSize → Atkinson');
+  const { css: byScale } = runInFakeDom(
+    buildAdaptationScript({}, { fontScale: 1.25 }, { fontFamily: 'system' })
+  );
+  assert.ok(byScale.includes('Atkinson Hyperlegible'), 'fontScale ≥ 1.25 → Atkinson');
+});
+
+check('profile floors raise above the base 1.15', () => {
+  assert.strictEqual(readingFloorFromProfile({}), READING_FLOOR_SCALE);
+  assert.strictEqual(readingFloorFromProfile({ textSize: 'large' }), READING_FLOOR_LARGE);
+  assert.strictEqual(readingFloorFromProfile({ textSize: 'xlarge' }), READING_FLOOR_XLARGE);
+  assert.strictEqual(readingFloorFromProfile({ fontScale: 1.25 }), READING_FLOOR_LARGE);
+  assert.strictEqual(readingFloorFromProfile({ fontScale: 1.45 }), READING_FLOOR_XLARGE);
+  assert.strictEqual(
+    resolveReadingSettings({ fontScale: 1, textSize: 'large' }, {}).fontScale,
+    READING_FLOOR_LARGE
+  );
+  assert.strictEqual(
+    resolveReadingSettings({ fontScale: 1, textSize: 'xlarge' }, {}).fontScale,
+    READING_FLOOR_XLARGE
+  );
+  // Dense-site maxFontScale must not crush below the profile floor.
+  assert.strictEqual(
+    resolveReadingSettings(
+      { fontScale: 1.3, textSize: 'large' },
+      { maxFontScale: 1.15 }
+    ).fontScale,
+    READING_FLOOR_LARGE
+  );
+});
+
+check('muted selectors force ink colour in generated CSS', () => {
+  const { css } = runInFakeDom(buildAdaptationScript({}, { fontScale: 1 }));
+  assert.ok(css.includes('[class*="muted"]'), 'muted class in CSS');
+  assert.ok(css.includes('[class*="gray"]') || css.includes('[class*="grey"]'), 'gray class');
+  assert.ok(/main span/.test(css) || /main[^\{]*span/.test(css) || css.includes('main span'), 'span ink in column');
+  assert.ok(css.includes('#1A1A1A'), 'ink colour');
 });
 
 check('linearise is opt-in: an unmeasured profile keeps the page layout', () => {

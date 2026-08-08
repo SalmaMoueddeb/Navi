@@ -15,11 +15,25 @@
 export const ADAPTATION_STYLE_ID = 'navi-adaptation';
 
 /**
- * Minimum scale whenever the user asks to adapt a page.
+ * The @font-face node, kept apart from the adaptation node on purpose.
+ *
+ * The embedded font is ~150 KB of base64 and the adaptation script is rebuilt
+ * and re-injected on every A+ / A− press. Putting the two in one node would
+ * re-send that payload on each keystroke of the size control.
+ */
+export const FONT_FACE_STYLE_ID = 'navi-font-face';
+
+/**
+ * Base minimum scale whenever the user asks to adapt a page.
  * Kept modest (was 1.35): denser sites use fixed-height chrome, and a hard
  * 135% root font-size overflows navs/cards into overlapping text.
+ * Profile Compte / DB can raise this via {@link readingFloorFromProfile}.
  */
 export const READING_FLOOR_SCALE = 1.15;
+
+/** Raised floors when Compte asks for Grand / Très grand (or DB fontScale). */
+export const READING_FLOOR_LARGE = 1.25;
+export const READING_FLOOR_XLARGE = 1.35;
 
 import { FONT_STACKS } from '@/constants/accessibleFonts';
 
@@ -29,6 +43,21 @@ const LEGACY_DYSLEXIA_FONT_STACK = FONT_STACKS.dyslexia;
 export function contrastFromTokens(tokens = {}) {
   if (tokens.highContrast === true || tokens.contrast === 'high') return 'high';
   return 'standard';
+}
+
+/**
+ * Reading-mode floor from Compte `textSize` and accepted `adaptation.fontScale`.
+ * A dense-site cap must not win against an explicit Grand / Très grand ask.
+ */
+export function readingFloorFromProfile(tokens = {}) {
+  const textSize = String(tokens.textSize || '').toLowerCase();
+  const scale = Math.max(
+    Number(tokens.fontScale) || 0,
+    Number(tokens.adaptationFontScale) || 0
+  );
+  if (textSize === 'xlarge' || scale >= 1.45) return READING_FLOOR_XLARGE;
+  if (textSize === 'large' || scale >= 1.25) return READING_FLOOR_LARGE;
+  return READING_FLOOR_SCALE;
 }
 
 /**
@@ -49,12 +78,22 @@ export function resolveReadingSettings(tokens = {}, presentation = {}) {
   const readingMode = tokens.readingMode !== false;
   const tokenScale = Number(tokens.fontScale) || 1;
   const presScale = Number(presentation.fontScale) || 1;
+  const profileFloor = readingFloorFromProfile(tokens);
   const fontScale = readingMode
-    ? Math.max(tokenScale, presScale, READING_FLOOR_SCALE)
+    ? Math.max(tokenScale, presScale, profileFloor)
     : Math.max(tokenScale, presScale);
   const maxScale = Number(presentation.maxFontScale);
+  // Never let a dense-site cap crush below the profile floor the user asked for.
+  const effectiveMax =
+    Number.isFinite(maxScale) && maxScale > 0
+      ? readingMode
+        ? Math.max(maxScale, profileFloor)
+        : maxScale
+      : maxScale;
   const cappedScale =
-    Number.isFinite(maxScale) && maxScale > 0 ? Math.min(fontScale, maxScale) : fontScale;
+    Number.isFinite(effectiveMax) && effectiveMax > 0
+      ? Math.min(fontScale, effectiveMax)
+      : fontScale;
   const lineHeight =
     Number(presentation.lineHeight) ||
     (cappedScale >= 1.45 ? 1.85 : cappedScale >= 1.25 ? 1.7 : 1.6);
@@ -154,6 +193,24 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     READING = require('../../constants/naviPalette').READING;
   }
 
+  // The contrast test, as source, so the page runs the very functions
+  // `textContrast.check.js` exercises rather than a hand-copied twin.
+  let TEXT_CONTRAST_JS;
+  try {
+    TEXT_CONTRAST_JS = require('@/services/calculations/textContrast').TEXT_CONTRAST_JS;
+  } catch {
+    TEXT_CONTRAST_JS = require('../../services/calculations/textContrast').TEXT_CONTRAST_JS;
+  }
+
+  // Same arrangement for the focus unit: `focusTargets.check.js` exercises these
+  // functions, and these are the functions the page runs.
+  let FOCUS_TARGETS_JS;
+  try {
+    FOCUS_TARGETS_JS = require('@/services/calculations/focusTargets').FOCUS_TARGETS_JS;
+  } catch {
+    FOCUS_TARGETS_JS = require('../../services/calculations/focusTargets').FOCUS_TARGETS_JS;
+  }
+
   let known = [];
   try {
     // Lazy require so the __manual__ vm harness (no Metro aliases) still loads.
@@ -163,9 +220,27 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     known = [];
   }
 
-  const fontKey = ['dyslexia', 'atkinson'].includes(presentation.fontFamily)
+  // Carousel recognition. The decisions are the tested module's; only the DOM
+  // walking below is new code, the same split pageClutter uses.
+  let carousel = { TRACK_SELECTORS: [], CONTROL_SELECTORS: [], TRACK_HINTS: [], SLIDE_HINTS: [] };
+  try {
+    carousel = require('../../services/calculations/carouselFreeze');
+  } catch {
+    /* leave the empty shape: no selectors means no freeze pass */
+  }
+
+  // Adapter: prefer an accessible stack when Compte asks for Grand / Très grand
+  // (or the DB scale already says so), even if the native UI stays on system.
+  let fontKey = ['dyslexia', 'atkinson'].includes(presentation.fontFamily)
     ? presentation.fontFamily
     : 'system';
+  if (fontKey === 'system' && reading.readingMode) {
+    const ts = String(tokens.textSize || '').toLowerCase();
+    const scale = Math.max(Number(tokens.fontScale) || 0, Number(presentation.fontScale) || 0);
+    if (ts === 'large' || ts === 'xlarge' || scale >= 1.25) {
+      fontKey = 'atkinson';
+    }
+  }
   const readingFontStack = FONT_STACKS[fontKey] || FONT_STACKS.system;
 
   const payload = JSON.stringify({
@@ -208,12 +283,20 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     // puts it under a measured contrast ratio rather than under memory.
     colours: reading.contrast === 'high' ? READING.highContrast : READING,
     styleId: ADAPTATION_STYLE_ID,
+    // How to recognise a carousel, from the tested module — never restated here.
+    carousel: {
+      tracks: carousel.TRACK_SELECTORS || [],
+      controls: carousel.CONTROL_SELECTORS || [],
+      trackHints: carousel.TRACK_HINTS || [],
+      slideHints: carousel.SLIDE_HINTS || [],
+    },
   });
 
   return `
 (function() {
   try {
     var a = ${payload};
+    ${FOCUS_TARGETS_JS}
     var applied = 0;
     var hidden = 0;
     var cssom = 0;
@@ -381,8 +464,8 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       if (window.__naviFocusInstalled) return;
 
       try {
-        var blocks = document.querySelectorAll('p, li, h1, h2, h3, h4, blockquote, td');
-        if (!blocks.length) return;
+        var textBlocks = document.querySelectorAll('p, li, h1, h2, h3, h4, blockquote, td');
+        if (!textBlocks.length) return;
         window.__naviFocusInstalled = true;
 
         // 'sentence' is the strong signal (reading is hard, or the reader
@@ -390,9 +473,41 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         // Same mechanism, different strength — not two code paths.
         var dim = a.focusMode === 'sentence' ? '0.35' : '0.6';
 
+        // IS THIS PAGE A LIST OR A PIECE OF PROSE?
+        //
+        // On the Fnac store list one entry is a heading, an opening time and
+        // three address lines, so lifting a "block" lit one line of five and
+        // left the rest of the card dark. On an article the block IS the unit.
+        // The decision is the tested module's; the DOM reading is here.
+        var parents = [];
+        for (var pb = 0; pb < textBlocks.length && pb < 400; pb++) {
+          if (textBlocks[pb].parentElement) parents.push(textBlocks[pb].parentElement);
+        }
+        var granularity = naviFocusGranularity(parents);
+
+        // The units to dim: the cards themselves on a list, the text blocks on
+        // prose. Dimming both would double-dim a card's own paragraphs.
+        var blocks = textBlocks;
+        if (granularity === 'card') {
+          var seen = [];
+          var cards = [];
+          for (var cb = 0; cb < textBlocks.length && cb < 400; cb++) {
+            var unit = naviFocusContainer(textBlocks[cb]);
+            if (!unit || seen.indexOf(unit) !== -1) continue;
+            seen.push(unit);
+            cards.push(unit);
+          }
+          if (cards.length) blocks = cards;
+        }
+
         for (var i = 0; i < blocks.length; i++) {
           setImportant(blocks[i], 'opacity', dim);
-          setImportant(blocks[i], 'transition', 'opacity .15s');
+          // NO TRANSITION WHEN MOTION IS OFF. The ribbon over this page says
+          // "sans animation", and focus was quietly adding a fade of its own —
+          // on the one surface built for a reader who asked for stillness.
+          if (!a.reduceMotion) {
+            setImportant(blocks[i], 'transition', 'opacity .15s');
+          }
         }
 
         var current = null;
@@ -418,6 +533,12 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           var el = ev.target;
           while (el && el !== document.body) {
             if (/^(P|LI|H1|H2|H3|H4|BLOCKQUOTE|TD)$/.test(el.tagName)) {
+              // The same unit that was dimmed, or the tap lights something that
+              // is not what went dark and the card stays half dark.
+              if (granularity === 'card') {
+                var unitEl = naviFocusContainer(el);
+                if (unitEl && blocks.indexOf(unitEl) !== -1) el = unitEl;
+              }
               lift(el);
 
               // AND SAY IT. The same gesture that keeps the reader's place also
@@ -618,11 +739,16 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       }
 
       ${READING_ROOTS_JS}
+      ${TEXT_CONTRAST_JS}
 
       var columns = pickReadingRoots();
-      var TEXT_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote';
+      var TEXT_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, span, small, td, th, dd, dt, label, figcaption, address, time';
+      var MUTED_SEL = '[class*="muted"], [class*="secondary"], [class*="grey"], [class*="gray"], [class*="subtitle"], [class*="caption"], [class*="meta"]';
       for (var ci = 0; ci < columns.length; ci++) {
         var col = columns[ci];
+        // Marks where focus must stop climbing. Without it, a tapped paragraph
+        // inside an <article> would resolve to the article and light the page.
+        try { col.setAttribute('data-navi-reading-root', '1'); } catch (rootErr) {}
         setImportant(col, 'max-width', maxCol);
         setImportant(col, 'margin-left', 'auto');
         setImportant(col, 'margin-right', 'auto');
@@ -645,12 +771,79 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           setImportant(textNodes[ti], 'height', 'auto');
           if (space) setImportant(textNodes[ti], 'margin-bottom', '0.75em');
         }
+        // Muted / secondary copy often lives on span/div classes outside TEXT_SEL
+        // tags (Fnac addresses). Force ink only inside the reading column.
+        try {
+          var mutedNodes = col.querySelectorAll(MUTED_SEL);
+          for (var mi = 0; mi < mutedNodes.length && mi < 300; mi++) {
+            setImportant(mutedNodes[mi], 'color', fg);
+          }
+        } catch (mutedErr) {}
 
         var links = col.querySelectorAll('a');
         for (var li = 0; li < links.length && li < 200; li++) {
           /* link colours applied globally via stylesheet below */
         }
       }
+
+      // FAINT TEXT ANYWHERE ON THE PAGE, MEASURED RATHER THAN GUESSED.
+      //
+      // Everything above is scoped to the reading roots, and the class-name list
+      // only ever catches sites someone has already looked at. On the fnac store
+      // finder the addresses are in neither: not under main/article, and not
+      // called muted/grey/secondary. They stayed light grey on cream through the
+      // whole adaptation.
+      //
+      // So: read what each element's colour actually COMPUTES to, and repaint
+      // only what fails WCAG AA against the background it now sits on. Colour
+      // that carries meaning and is readable — the orange "Ouvre", the teal
+      // link — passes the ratio and is left alone, which a blanket recolour
+      // would have flattened.
+      //
+      // AGAINST THE REAL BACKGROUND, NOT THE INTENDED ONE. The reading surface
+      // is painted onto html, body and the reading columns only, so a section
+      // that sets its own — fnac.com's black footer — keeps it. Measuring those
+      // links against the cream said they were fine; on black they were at
+      // 1.5:1. naviBackgroundFor walks up to what is actually behind the text,
+      // and naviPickInk answers the rest: a dark background gets light ink.
+      try {
+        var faintCandidates = document.body
+          ? document.body.querySelectorAll(TEXT_SEL + ', div, a, strong, em, b, i')
+          : [];
+        var repainted = 0;
+        for (var fi = 0; fi < faintCandidates.length && fi < 1500; fi++) {
+          var node = faintCandidates[fi];
+          if (!node || node.closest && node.closest('#' + a.styleId)) continue;
+          // Only elements holding their own words. A wrapper inherits its colour
+          // from a child we are about to fix anyway, and repainting it would
+          // override descendants that were fine.
+          var own = '';
+          for (var cn = 0; cn < node.childNodes.length; cn++) {
+            if (node.childNodes[cn].nodeType === 3) own += node.childNodes[cn].nodeValue;
+          }
+          if (!own || !own.trim()) continue;
+
+          var computed = null;
+          try { computed = window.getComputedStyle(node); } catch (csErr) { computed = null; }
+          if (!computed) continue;
+          if (computed.visibility === 'hidden' || computed.display === 'none') continue;
+
+          var localBg = naviBackgroundFor(node, bg);
+          var isLink = node.tagName === 'A';
+          var wanted = isLink
+            ? naviPickInk(localBg, a.colours.link, a.colours.linkOnDark)
+            : naviPickInk(localBg, fg, a.colours.inkOnDark);
+
+          // A link is repainted whenever the surface disagrees with the default
+          // ink, not only when it fails the ratio: a teal link on black reads as
+          // "some dark thing", and the underline alone does not rescue it.
+          if (isLink ? wanted !== a.colours.link : naviNeedsInk(computed.color, localBg)) {
+            setImportant(node, 'color', wanted);
+            repainted += 1;
+          }
+        }
+        if (repainted) applied += 1;
+      } catch (faintErr) {}
 
       // Decorative images outside reading roots — hide, keep content images.
       try {
@@ -675,6 +868,113 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       } catch (imgErr) {}
     } else if (a.fontScale && a.fontScale !== 1) {
       setImportant(document.documentElement, 'font-size', Math.round(a.fontScale * 100) + '%');
+    }
+
+    // MOVING PICTURES, WHICH CSS CANNOT STOP.
+    //
+    // The stylesheet already kills animation and transition, and that is what
+    // turns a sliding carousel into a still one. It does nothing at all to a
+    // <video autoplay>: playback is not an animation, and animation-play-state
+    // on a video element is ignored by the compositor. So the calmest page on
+    // the site still had something moving on it.
+    //
+    // Paused rather than hidden: the video is often the content. And re-paused
+    // on the play event, because a site's own script restarts it — the listener
+    // is removed by the undo script, so Retablir gives the page back intact.
+    if (a.reduceMotion) {
+      try {
+        var players = document.querySelectorAll('video, audio');
+        for (var pi = 0; pi < players.length && pi < 40; pi++) {
+          var player = players[pi];
+          try {
+            player.autoplay = false;
+            player.removeAttribute('autoplay');
+            player.removeAttribute('loop');
+            if (!player.paused) player.pause();
+            if (!player.__naviHold) {
+              player.__naviHold = function () {
+                try { this.pause(); } catch (holdErr) {}
+              };
+              player.addEventListener('play', player.__naviHold);
+            }
+          } catch (playerErr) {}
+        }
+        // Marquee is not CSS animation either — it is an element behaviour.
+        var marquees = document.querySelectorAll('marquee');
+        for (var mq = 0; mq < marquees.length && mq < 20; mq++) {
+          try { marquees[mq].stop(); } catch (mqErr) {}
+        }
+      } catch (motionErr) {}
+
+      // CAROUSELS, WHICH ARE A TIMER AND NOT AN ANIMATION.
+      //
+      // Killing transition only removed the slide; the picture still swapped
+      // every few seconds, now as an abrupt jump — worse for someone trying to
+      // hold their place than the slide was. The timer belongs to the site and
+      // cannot be reached safely, so the TRACK is pinned instead: it keeps
+      // firing into an element that cannot move.
+      //
+      // The first slide is kept rather than the one marked active, because
+      // "active" is a class that same timer rewrites.
+      try {
+        var trackSel = (a.carousel && a.carousel.tracks) || [];
+        var slideHints = (a.carousel && a.carousel.slideHints) || [];
+        var trackHints = (a.carousel && a.carousel.trackHints) || [];
+        var frozen = 0;
+
+        function naviClassOf(node) {
+          if (!node) return '';
+          var raw = node.className;
+          if (typeof raw === 'string') return raw.toLowerCase();
+          if (raw && typeof raw.baseVal === 'string') return raw.baseVal.toLowerCase();
+          return '';
+        }
+        function naviHasHint(name, hints) {
+          for (var h = 0; h < hints.length; h++) {
+            if (name.indexOf(hints[h]) !== -1) return true;
+          }
+          return false;
+        }
+
+        for (var ts = 0; ts < trackSel.length; ts++) {
+          var found;
+          try { found = document.querySelectorAll(trackSel[ts]); } catch (selErr) { continue; }
+          for (var fx = 0; fx < found.length && fx < 30; fx++) {
+            var track = found[fx];
+            if (!track || track.__naviFrozen) continue;
+            var trackName = naviClassOf(track);
+            // The outer container never moves; pinning it achieves nothing.
+            if (trackHints.length && !naviHasHint(trackName, trackHints)) continue;
+
+            var kids = track.children || [];
+            var slides = [];
+            for (var kd = 0; kd < kids.length; kd++) {
+              if (naviHasHint(naviClassOf(kids[kd]), slideHints)) slides.push(kids[kd]);
+            }
+            // Nothing readable as a slide: leave it entirely alone. Hiding "all
+            // but the first" child here would empty real content, and the CSS
+            // has already stopped any animation it had.
+            if (slides.length < 2) continue;
+
+            track.__naviFrozen = true;
+            setImportant(track, 'transform', 'none');
+            setImportant(track, 'transition', 'none');
+            setImportant(track, 'animation', 'none');
+            for (var sd = 1; sd < slides.length; sd++) {
+              setImportant(slides[sd], 'display', 'none');
+            }
+            frozen += 1;
+          }
+        }
+
+        // Dots and arrows now point at nothing.
+        var controlSel = (a.carousel && a.carousel.controls) || [];
+        if (frozen) {
+          for (var cs = 0; cs < controlSel.length; cs++) {
+            try { hideSel(controlSel[cs]); } catch (ctlErr) {}
+          }
+        }
+      } catch (carouselErr) {}
     }
 
     // ONCE, HERE — not from the mutation observer.
@@ -807,6 +1107,45 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           (a.useDyslexiaFont ? 'font-family: ' + a.dyslexiaFont + ' !important; ' : '') +
           'padding-top: 2.75rem !important; }'
         );
+        // THE WHOLE PAGE, NOT ONLY body AND THE READING COLUMN.
+        //
+        // font-family inherits, so setting it on body ought to be enough — and
+        // it is not: every site declares its own family on headings, buttons,
+        // navigation and cards, and a declaration on a descendant beats an
+        // inherited value. The chosen reading font reached the article text and
+        // nothing else, which reads as "the font barely changed".
+        //
+        // Inputs and textareas are included deliberately: they do NOT inherit
+        // the page font by default, and a form the reader cannot read is the
+        // one place this matters most.
+        if (a.useDyslexiaFont) {
+          // NAMED ELEMENTS, NOT A UNIVERSAL SELECTOR. Repainting every element
+          // would also hit icon fonts, and those render a glyph from a private
+          // code point or a ligature — swap the family and "search" appears
+          // where the magnifier was. The exclusions below catch the naming
+          // conventions that cover almost all of them, but listing the text
+          // elements is what makes a miss harmless rather than disfiguring.
+          //
+          // Inputs and buttons are listed explicitly because form controls do
+          // NOT inherit the page font by default, and a form the reader cannot
+          // read is where this matters most.
+          var fontTargets = [
+            'p', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'span', 'a', 'div',
+            'td', 'th', 'dd', 'dt', 'label', 'blockquote', 'figcaption',
+            'small', 'strong', 'em', 'b', 'address', 'time', 'summary',
+            'button', 'input', 'textarea', 'select', 'option'
+          ];
+          var notIcon =
+            ':not([class*="icon"]):not([class*="Icon"]):not([class*="fa-"])' +
+            ':not([class*="glyph"]):not([class*="material-symbols"])';
+          var fontSel = [];
+          for (var ft = 0; ft < fontTargets.length; ft++) {
+            fontSel.push(fontTargets[ft] + notIcon);
+          }
+          cssChunks.push(
+            fontSel.join(', ') + ' { font-family: ' + a.dyslexiaFont + ' !important; }'
+          );
+        }
         // Scoped to reading landmarks — never global p/li (those live in navs).
         var colSel = 'main, [role="main"]';
         cssChunks.push(
@@ -825,18 +1164,29 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           'padding: ' + (space ? '1.1rem 1.25rem' : '0.85rem 1rem') + ' !important; ' +
           'background: ' + bg + ' !important; color: ' + fg + ' !important; overflow: visible !important; }'
         );
-        var inCol = 'main p, main li, main h1, main h2, main h3, main h4, main h5, main h6, main blockquote, ' +
-          '[role="main"] p, [role="main"] li, [role="main"] h1, [role="main"] h2, [role="main"] h3, ' +
-          '[role="main"] h4, [role="main"] h5, [role="main"] h6, [role="main"] blockquote, ' +
-          'article:not(main article):not([role="main"] article):not(article article) p, ' +
-          'article:not(main article):not([role="main"] article):not(article article) li, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h1, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h2, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h3, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h4, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h5, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h6, ' +
-          'article:not(main article):not([role="main"] article):not(article article) blockquote';
+        var textBits = [
+          'p', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote',
+          'span', 'small', 'td', 'th', 'dd', 'dt', 'label', 'figcaption', 'address', 'time'
+        ];
+        var mutedBits = [
+          '[class*="muted"]', '[class*="secondary"]', '[class*="grey"]', '[class*="gray"]',
+          '[class*="subtitle"]', '[class*="caption"]', '[class*="meta"]'
+        ];
+        var rootBits = [
+          'main',
+          '[role="main"]',
+          'article:not(main article):not([role="main"] article):not(article article)'
+        ];
+        var inColParts = [];
+        for (var ri = 0; ri < rootBits.length; ri++) {
+          for (var tb = 0; tb < textBits.length; tb++) {
+            inColParts.push(rootBits[ri] + ' ' + textBits[tb]);
+          }
+          for (var mb = 0; mb < mutedBits.length; mb++) {
+            inColParts.push(rootBits[ri] + ' ' + mutedBits[mb]);
+          }
+        }
+        var inCol = inColParts.join(', ');
         cssChunks.push(
           inCol + ' { line-height: ' + a.lineHeight + ' !important; color: ' + fg +
           ' !important; overflow: visible !important; max-height: none !important; height: auto !important; }'
@@ -989,8 +1339,38 @@ export function clearAdaptationJs() {
     window.__naviFocusInstalled = false;
   } catch (eObs) {}
 
+  // GIVE THE PAGE ITS VIDEOS BACK. The adaptation pauses them and holds them
+  // paused with a play listener; leaving that listener attached would mean
+  // Retablir returned a page whose player refuses to start, with nothing on
+  // screen to say why.
+  try {
+    var players = document.querySelectorAll('video, audio');
+    for (var pv = 0; pv < players.length; pv++) {
+      var player = players[pv];
+      if (player && player.__naviHold) {
+        try { player.removeEventListener('play', player.__naviHold); } catch (eRm) {}
+        try { delete player.__naviHold; } catch (eDel) { player.__naviHold = null; }
+      }
+    }
+  } catch (ePlayers) {}
+
   var el = document.getElementById(${JSON.stringify(ADAPTATION_STYLE_ID)});
   if (el && el.parentNode) el.parentNode.removeChild(el);
+
+  // The embedded reading font goes too. Nothing references it once the rules
+  // above are gone, so it changes nothing visually — but "Retablir gives the
+  // page back exactly as it was" has to mean the DOM as well as the pixels.
+  var fontNode = document.getElementById(${JSON.stringify(FONT_FACE_STYLE_ID)});
+  if (fontNode && fontNode.parentNode) fontNode.parentNode.removeChild(fontNode);
+
+  // The marker focus climbs to and stops at. Left behind it would be a stray
+  // attribute on the site's own markup after Retablir.
+  try {
+    var roots = document.querySelectorAll('[data-navi-reading-root]');
+    for (var rr = 0; rr < roots.length; rr++) {
+      roots[rr].removeAttribute('data-navi-reading-root');
+    }
+  } catch (eRoots) {}
 
   var ribbon = document.getElementById('navi-adapt-ribbon');
   if (ribbon && ribbon.parentNode) ribbon.parentNode.removeChild(ribbon);
@@ -1036,6 +1416,72 @@ export function clearAdaptationJs() {
  * Used once at the start of an autonomous run so cookies do not `cover` clicks,
  * without running full Adapter concurrently.
  */
+/**
+ * Put the chosen reading font INTO the page, so the family name resolves.
+ *
+ * WITHOUT THIS, CHANGING THE FONT DID NOTHING AT ALL. `expo-font` registers
+ * OpenDyslexic and Atkinson with React Native's text engine; a WebView renders
+ * with the platform's web engine and resolves `font-family` against fonts
+ * installed on the DEVICE. Neither is one, "Comic Sans MS" is not on Android
+ * either, so the stack fell through to Arial on every press of "Police" — the
+ * toolbar worked, the CSS changed, and the page looked identical.
+ *
+ * `data:` rather than a URL because the pages being adapted are third-party
+ * sites whose CSP blocks external resources. Same constraint that made the
+ * adapter write through CSSOM instead of a <link>.
+ *
+ * Idempotent: re-injecting the same font is a no-op, so the A+ / A− path can
+ * call it freely without re-sending the payload.
+ *
+ * @param {string} fontKey 'dyslexia' | 'atkinson' | 'system'
+ */
+export function fontFaceJs(fontKey) {
+  let rule = '';
+  try {
+    const data = require('@/constants/accessibleFontData');
+    rule = data.fontFaceRule(fontKey) || '';
+  } catch {
+    try {
+      rule = require('../../constants/accessibleFontData').fontFaceRule(fontKey) || '';
+    } catch {
+      rule = '';
+    }
+  }
+
+  const id = JSON.stringify(FONT_FACE_STYLE_ID);
+  // 'system' (and any unknown key) clears the node rather than leaving the last
+  // font embedded: the user asked for the site's own typeface back.
+  if (!rule) {
+    return `
+(function() {
+  try {
+    var node = document.getElementById(${id});
+    if (node && node.parentNode) node.parentNode.removeChild(node);
+  } catch (e) {}
+})();
+true;
+`;
+  }
+
+  return `
+(function() {
+  try {
+    var want = ${JSON.stringify(String(fontKey))};
+    var node = document.getElementById(${id});
+    if (node && node.getAttribute('data-navi-font') === want) return;
+    if (!node) {
+      node = document.createElement('style');
+      node.id = ${id};
+      (document.head || document.documentElement).appendChild(node);
+    }
+    node.setAttribute('data-navi-font', want);
+    node.textContent = ${JSON.stringify(rule)};
+  } catch (e) {}
+})();
+true;
+`;
+}
+
 export function buildClutterOnlyScript() {
   let known = [];
   try {

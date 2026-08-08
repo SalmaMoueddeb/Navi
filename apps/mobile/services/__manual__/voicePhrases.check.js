@@ -146,6 +146,22 @@ check('real wake forms still work', () => {
   }
 });
 
+check('French ASR mispronunciations of Navi wake', () => {
+  for (const said of ['mavi', 'ma vie', 'nahvi', 'narvi', 'nawi', 'hey mavi', 'ok mavi']) {
+    assert.strictEqual(matchesWakePhrase(said), true, said);
+  }
+});
+
+check('short la vie alone wakes; long la vie sentence does not', () => {
+  assert.strictEqual(matchesWakePhrase('la vie'), true);
+  assert.strictEqual(matchesWakePhrase("c'est la vie mon ami"), false);
+});
+
+check('bare ecoute does not wake', () => {
+  assert.strictEqual(matchesWakePhrase('ecoute'), false);
+  assert.strictEqual(matchesWakePhrase('écoute'), false);
+});
+
 // --- the deprecated shim ----------------------------------------------------
 
 check('isStopPhrase still answers only the first question', () => {

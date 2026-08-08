@@ -130,11 +130,20 @@ def feasible(**overrides):
     return base
 
 
-def test_the_models_own_extraction_is_never_overwritten():
+def test_the_models_own_extraction_is_never_overwritten(monkeypatch):
     """
     The model reads the sentence with context a regex does not have. This fills
     gaps; it does not compete.
     """
+    # Freeze "today" to the suite's TODAY — `_merge_stay_parameters` calls
+    # extract without an explicit today, so real calendar drift would turn
+    # 3–4 août into next year once those days have passed.
+    original = agent5._extract_stay_parameters
+    monkeypatch.setattr(
+        agent5,
+        "_extract_stay_parameters",
+        lambda text, today=None: original(text, today=TODAY),
+    )
     result = agent5._merge_stay_parameters(
         feasible(parameters={"date_debut": "2026-08-03"}),
         "du 3 au 4 août",

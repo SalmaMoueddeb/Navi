@@ -95,6 +95,12 @@ const STRINGS = {
     'opt.adaptation.auto': 'Automatique',
     'opt.adaptation.off': 'Jamais',
 
+    'compte.row.font': 'Police',
+    'compte.row.font.hint':
+      'Lisible = Atkinson. Dyslexie = OpenDyslexic. Utilisée dans l’app et Adapter.',
+    'opt.font.system': 'Système',
+    'opt.font.readable': 'Lisible',
+    'opt.font.dyslexia': 'Dyslexie',
     'compte.row.contrast': 'Contraste',
     'compte.row.adaptDisplay': 'Adapter l’affichage',
     'compte.row.autoDetect': 'Détection automatique',
@@ -168,6 +174,12 @@ const STRINGS = {
     'opt.adaptation.auto': 'Automatic',
     'opt.adaptation.off': 'Never',
 
+    'compte.row.font': 'Typeface',
+    'compte.row.font.hint':
+      'Readable = Atkinson. Dyslexia = OpenDyslexic. Used in the app and in Adapt.',
+    'opt.font.system': 'System',
+    'opt.font.readable': 'Readable',
+    'opt.font.dyslexia': 'Dyslexia',
     'compte.row.contrast': 'Contrast',
     'compte.row.adaptDisplay': 'Adapt the display',
     'compte.row.autoDetect': 'Automatic detection',

@@ -209,12 +209,29 @@ function evaluateActionResult(action, result, beforeSnapshot, afterSnapshot) {
     };
   }
 
+  // Use the executor's effect classification when available (ActionOutcome contract).
+  // effect: navigation | dom_change | value_change | visual_change | no_effect
+  const executorEffect = result?.effect || null;
+
+  if (executorEffect === 'no_effect' && !changes.url && !changes.title) {
+    // The executor says nothing happened AND the snapshot confirms it.
+    // This is the "click → ok but NO EFFECT" bug path, now explicitly caught.
+    return {
+      impact: 'none',
+      changes,
+      recovery: { needsStrategy: true, reason: 'silent_action' },
+    };
+  }
+
   let impact = 'none';
   if (changes.url) impact = 'major';
+  else if (executorEffect === 'navigation') impact = 'major';
   else if (changes.elementDelta > SIGNIFICANT_ELEMENT_DELTA) impact = 'significant';
+  else if (executorEffect === 'dom_change' || executorEffect === 'value_change') impact = 'minor';
   else if (changes.filledDelta > 0) impact = 'minor';
   else if (changes.scrolled > MEANINGFUL_SCROLL_PX) impact = 'minor';
   else if (changes.title) impact = 'minor';
+  else if (executorEffect === 'visual_change') impact = 'minor';
 
   if (impact === 'none') {
     return {

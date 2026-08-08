@@ -18,12 +18,12 @@ const LANG = 'fr-FR';
 /** Max length of one utterance after speech has started. */
 const DICTATION_TIMEOUT_MS = 18000;
 /** Trailing silence after the user has spoken (mid-sentence pauses). */
-const SILENCE_MS = 2800;
+const SILENCE_MS = 6000;
 /** Extra time granted once when the transcript ends mid-clause. */
 const GRACE_MS = 1500;
 /** If nothing is heard at all, settle empty (does not arm at t=0 as "speech ended"). */
 const NO_SPEECH_TIMEOUT_MS = 10000;
-const WAKE_RESTART_MS = 500;
+const WAKE_RESTART_MS = Platform.OS === 'android' ? 800 : 500;
 
 let Voice = null;
 try {
@@ -69,6 +69,17 @@ class RnVoiceEngine {
     this._dictation = null;
     this._restartTimer = null;
     this._isSpeakingGate = () => false;
+    this._wakeMissLog = { text: '', at: 0 };
+  }
+
+  _logWakeMiss(transcript) {
+    const t = String(transcript || '').trim();
+    if (!t) return;
+    if (t.split(/\s+/).length > 6) return;
+    const now = Date.now();
+    if (this._wakeMissLog.text === t && now - this._wakeMissLog.at < 2000) return;
+    this._wakeMissLog = { text: t, at: now };
+    console.log(`[voice] wake miss transcript=${t.slice(0, 80)}`);
   }
 
   get available() {
@@ -129,7 +140,11 @@ class RnVoiceEngine {
       if (this._isSpeakingGate()) return;
       if (this._mode !== 'wake' || !this._wakeWanted) return;
       const transcript = e?.value?.[0] || '';
-      if (!shouldTriggerWake(transcript, wakeOpts)) return;
+      if (!shouldTriggerWake(transcript, wakeOpts)) {
+        this._logWakeMiss(transcript);
+        return;
+      }
+      console.log(`[voice] wake hit engine=rn-voice transcript=${String(transcript).trim().slice(0, 80)}`);
       const cb = this._wakeCallback;
       this._mode = null;
       this._destroy().finally(() => {
@@ -144,7 +159,11 @@ class RnVoiceEngine {
       if (this._isSpeakingGate()) return;
       if (this._mode !== 'wake' || !this._wakeWanted) return;
       const transcript = e?.value?.[0] || '';
-      if (!shouldTriggerWake(transcript, wakeOpts)) return;
+      if (!shouldTriggerWake(transcript, wakeOpts)) {
+        this._logWakeMiss(transcript);
+        return;
+      }
+      console.log(`[voice] wake hit engine=rn-voice transcript=${String(transcript).trim().slice(0, 80)}`);
       const cb = this._wakeCallback;
       this._mode = null;
       this._destroy().finally(() => {
@@ -173,7 +192,7 @@ class RnVoiceEngine {
       await Voice.start(LANG);
       return true;
     } catch (err) {
-      console.warn('[rn-voice] wake start failed:', err?.message || err);
+      console.warn('[voice] rn-voice wake start failed:', err?.message || err);
       this._mode = null;
       return false;
     }
@@ -184,7 +203,10 @@ class RnVoiceEngine {
     this._restartTimer = setTimeout(async () => {
       if (!this._wakeWanted || this._mode === 'dictation') return;
       this._mode = null;
-      await this.startWake(this._wakeCallback);
+      const ok = await this.startWake(this._wakeCallback);
+      if (!ok) {
+        console.log('[voice] rn-voice wake restart failed');
+      }
     }, WAKE_RESTART_MS);
   }
 
@@ -259,23 +281,8 @@ class RnVoiceEngine {
       if (!session.heardSpeech) return;
       if (session.silence) clearTimeout(session.silence);
       session.silence = setTimeout(() => {
-        // ONE EXTENSION WHEN THE SENTENCE IS OBVIOUSLY UNFINISHED.
-        //
-        // A fixed trailing-silence timer cannot tell "done" from "thinking",
-        // and the person most likely to pause mid-clause is exactly the user
-        // this app is for. Settling on « cherche un aspirateur sur » sends half
-        // a request and they start over — which reads as the app being slow,
-        // not as it being hasty.
-        //
-        // Once only, and only on a dangling function word or a comma: an open
-        // microphone that never closes is its own failure.
-        if (!session.extended && looksUnfinished(session.transcript)) {
-          session.extended = true;
-          session.silence = setTimeout(() => {
-            Voice.stop().catch(() => settle(session.transcript));
-          }, GRACE_MS);
-          return;
-        }
+        // Six-second silence already covers mid-clause pauses; do not extend
+        // past the global endpoint budget.
         Voice.stop().catch(() => settle(session.transcript));
       }, silence);
     };

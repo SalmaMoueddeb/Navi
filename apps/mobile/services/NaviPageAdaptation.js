@@ -13,6 +13,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { naviRequest } from '@/lib/naviApi';
 import { prepareSnapshot } from '@/services/NaviPageAnalysis';
 import { deterministicClutter } from '@/services/calculations/pageClutter';
+import {
+  shouldBlockAdaptation,
+  setAdaptationHiddenSelectors,
+} from '@/services/adaptationAgentGate';
 
 const PREF_PREFIX = '@navi/adapt/';
 const CACHE_PREFIX = '@navi/adapt-cache/';
@@ -167,6 +171,12 @@ export function localClutterAdaptation(blocks) {
  * @param {Array} [opts.capabilities]
  */
 export async function adaptPage(snapshot, opts = {}) {
+  // Phase 8: never restyle the page while the browser agent owns the WebView.
+  const gate = shouldBlockAdaptation();
+  if (gate.blocked && !opts.forceWhileAgent) {
+    return { ok: false, reason: gate.reason, message: gate.message };
+  }
+
   const prepared = prepareSnapshot(snapshot);
   if (!prepared.ok) {
     return { ok: false, reason: prepared.reason };
@@ -183,9 +193,11 @@ export async function adaptPage(snapshot, opts = {}) {
       clutterMap.length === 0
         ? { ...cached, elementsToHideSelectors: [] }
         : cached;
+    const adaptation = mergePageHides(local.elementsToHideSelectors, modelForMerge);
+    setAdaptationHiddenSelectors(adaptation?.elementsToHideSelectors || []);
     return {
       ok: true,
-      adaptation: mergePageHides(local.elementsToHideSelectors, modelForMerge),
+      adaptation,
       fromCache: true,
       local,
       mapEmpty: clutterMap.length === 0,
@@ -213,6 +225,7 @@ export async function adaptPage(snapshot, opts = {}) {
         : adaptation;
     const merged = mergePageHides(local.elementsToHideSelectors, modelForMerge);
     await writeCache(origin, hash, adaptation);
+    setAdaptationHiddenSelectors(merged?.elementsToHideSelectors || []);
     return {
       ok: true,
       adaptation: merged,
@@ -223,6 +236,7 @@ export async function adaptPage(snapshot, opts = {}) {
   } catch (error) {
     // Model failed — still return the deterministic pass so banners disappear.
     if (local.elementsToHideSelectors.length) {
+      setAdaptationHiddenSelectors(local.elementsToHideSelectors);
       return {
         ok: true,
         adaptation: local,
@@ -250,6 +264,8 @@ export function adaptationFailureMessage(reason) {
       return 'Cette page contient des informations personnelles, Navi préfère ne pas l’envoyer.';
     case 'noop':
       return "Rien d'évident à masquer — la page est déjà claire.";
+    case 'agent_running':
+      return 'Navi travaille sur cette page. Arrêtez la tâche avant d’adapter l’affichage.';
     case 'local_only':
     case 'degraded':
       return 'Adaptation basique appliquée — le service avancé est temporairement indisponible.';

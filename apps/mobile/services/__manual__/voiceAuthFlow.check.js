@@ -25,6 +25,10 @@ const {
   isTypingRequest,
   isReadyAfterTyping,
   isAffirmative,
+  consentPromptFor,
+  consentRetryPrompt,
+  consentDeclinedMessage,
+  declinedVoiceConsent,
   fieldsFor,
 } = require('../calculations/voiceAuthFlow');
 
@@ -76,6 +80,21 @@ check('every step that asks also listens', () => {
     assert.strictEqual(step.listen, true, mode);
     assert.ok(step.say && step.say.length > 5, mode);
   }
+});
+
+check('voice consent is asked before field prompts', () => {
+  assert.ok(consentPromptFor('login').includes('connecter'));
+  assert.ok(consentPromptFor('register').includes('compte'));
+  assert.ok(consentRetryPrompt().includes('oui'));
+  assert.ok(consentDeclinedMessage().includes('clavier') || consentDeclinedMessage().includes('écran'));
+});
+
+check('declined voice consent recognises no and keyboard', () => {
+  assert.strictEqual(declinedVoiceConsent('non'), true);
+  assert.strictEqual(declinedVoiceConsent('clavier'), true);
+  assert.strictEqual(declinedVoiceConsent('taper'), true);
+  assert.strictEqual(declinedVoiceConsent('oui'), false);
+  assert.strictEqual(declinedVoiceConsent('ouais'), false);
 });
 
 // --- the password ----------------------------------------------------------

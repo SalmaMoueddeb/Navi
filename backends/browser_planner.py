@@ -69,7 +69,7 @@ PLANNABLE_ACTIONS = {
 # Two caps in two repositories, disagreeing, with only the lower one visible in
 # the prompt: the boulanger run asked "où est le champ de recherche ?" about a
 # page whose search field had been discarded on this line.
-MAX_ELEMENTS_IN_PROMPT = 80
+MAX_ELEMENTS_IN_PROMPT = 100
 
 SYSTEM_PROMPT = """Tu es Agent 8, le planificateur de navigation de Navi.
 
@@ -130,9 +130,14 @@ RÈGLES ABSOLUES :
    pas demandée.
 9. NE REMPLIS JAMAIS DEUX FOIS LE MÊME CHAMP. Un élément marqué "filled" contient
    déjà sa valeur, et « ACTIONS DÉJÀ EFFECTUÉES » te dit ce que tu as déjà tapé.
-   Une fois le champ de recherche rempli, l'étape suivante est de LANCER la
-   recherche : "click" sur le bouton de recherche, ou "submit". Retaper la même
-   valeur ne fait pas avancer la page.
+   Une ligne « type ref=N … -> ok (champ rempli) » signifie : ce champ CONTIENT
+   la bonne valeur, maintenant. Après un "type" réussi sur un champ de recherche,
+   l'action suivante DOIT être ce click/submit qui lance la recherche — jamais un
+   second "type" sur ce ref, que l'appareil refusera.
+   TU NE VOIS JAMAIS LE CONTENU D'UN CHAMP : il ne t'est pas transmis. Tu ne peux
+   donc pas conclure que la valeur saisie est incorrecte, et tu ne l'affirmes
+   jamais dans "why". Si l'historique dit « ok (champ rempli) », c'est rempli.
+   Retaper ne corrige rien et ne fait pas avancer la page.
 10. POUR OUVRIR UNE LISTE, UN MENU OU UN CALENDRIER : utilise "click", jamais
    "type" sans texte — un "type" vide est refusé par l'appareil. Si le champ est
    une liste déroulante personnalisée (un input suivi d'une liste de
@@ -491,7 +496,7 @@ def _resolve_unknown_ref(
 
 # How many past steps reach the prompt. The full history of a long flow crowds out
 # the page itself, and what matters is whether the last few worked.
-HISTORY_IN_PROMPT = 6
+HISTORY_IN_PROMPT = 12
 
 
 def _normalize_history_entry(entry: dict) -> Optional[dict]:
@@ -549,6 +554,8 @@ def _normalize_history_entry(entry: dict) -> Optional[dict]:
     if changed is None:
         changed = result.get("changed")
 
+    effect = entry.get("effect") or result.get("effect")
+
     covered_by = entry.get("coveredBy") or result.get("coveredBy")
     covered_by_selector = (
         entry.get("coveredBySelector") or result.get("coveredBySelector")
@@ -566,6 +573,10 @@ def _normalize_history_entry(entry: dict) -> Optional[dict]:
         # None (this action does not report). Coercing None to False would tell
         # the planner that a scroll achieved nothing.
         "changed": changed if isinstance(changed, bool) else None,
+        # ActionOutcome: the executor's explicit classification of what the
+        # action did. navigation | dom_change | value_change | visual_change |
+        # no_effect. Never undefined — the executor always classifies.
+        "effect": effect,
         "question": entry.get("question") or action.get("question"),
         "covered_by": covered_by,
         "covered_by_selector": covered_by_selector,
@@ -623,6 +634,15 @@ def render_history(history: Optional[list[dict]]) -> tuple[str, int, int]:
             # into one box fourteen times.
             if normalized["changed"] is False:
                 outcome = "ok mais SANS EFFET (la page n'a pas changé — essaie autrement)"
+            # The executor's explicit effect classification (ActionOutcome).
+            # More informative than changed alone: "no_effect" with effect set
+            # tells the planner WHY nothing happened.
+            elif normalized.get("effect") == "no_effect":
+                outcome = "ok mais SANS EFFET (action sans effet sur la page — essaie autrement)"
+            elif normalized.get("effect") == "navigation":
+                outcome = "ok (navigation)"
+            elif normalized.get("effect") == "value_change":
+                outcome = "ok (champ rempli)"
         elif normalized["blocked"]:
             outcome = f"refusé ({normalized['blocked']})"
         else:
@@ -652,6 +672,8 @@ def _build_prompt(
     conversation: Optional[list[dict]] = None,
     crawl_hints: Optional[dict] = None,
     avoid_refs: Optional[list[str]] = None,
+    world_model: Optional[dict] = None,
+    user_profile: Optional[dict] = None,
 ) -> str:
     parameters = "\n".join(f"  {key} = {value}" for key, value in admitted["parameters"].items())
 
@@ -767,6 +789,78 @@ def _build_prompt(
     sections.append(
         f"PAGE ACTUELLE : {page.get('url', '?')}\nTitre : {page.get('title', '?')}"
     )
+
+    # WORLD MODEL — the agent's memory of the browser, maintained across
+    # snapshots. Gives the planner what a flat element list cannot: element
+    # identity via fingerprints, form grouping, and navigation history.
+    if world_model and isinstance(world_model, dict):
+        wm_lines = []
+        wm_elements = world_model.get("elements") or []
+        wm_forms = world_model.get("forms") or []
+        wm_prev_urls = world_model.get("previous_urls") or []
+
+        if wm_prev_urls:
+            wm_lines.append(
+                "  pages précédentes : "
+                + " → ".join(str(u)[:60] for u in wm_prev_urls[:3])
+            )
+
+        if wm_forms:
+            form_lines = []
+            for i, form in enumerate(wm_forms[:3]):
+                if isinstance(form, dict):
+                    form_lines.append(
+                        f"  formulaire {i + 1}: {form.get('label', '?')}"
+                        f" ({form.get('field_count', 0)} champs)"
+                    )
+            if form_lines:
+                wm_lines.append("  structure formulaires :\n" + "\n".join(form_lines))
+
+        if wm_elements:
+            # Summarize: how many are filled, how many are new this snapshot
+            filled = sum(1 for e in wm_elements if isinstance(e, dict) and e.get("filled"))
+            new_count = sum(
+                1 for e in wm_elements
+                if isinstance(e, dict) and e.get("firstSeenSnapshot") == world_model.get("snapshot_id")
+            )
+            wm_lines.append(
+                f"  éléments : {len(wm_elements)} au total"
+                f", {filled} remplis"
+                f", {new_count} nouveaux"
+            )
+
+        if wm_lines:
+            sections.append("MODÈLE DU MONDE (mémoire navigateur) :\n" + "\n".join(wm_lines))
+
+    # USER PROFILE — how the user interacts, so the planner can prefer
+    # actions suited to their capabilities (e.g., larger touch targets).
+    if user_profile and isinstance(user_profile, dict):
+        profile_lines = []
+        caps = user_profile.get("capabilities") or {}
+        if isinstance(caps, dict):
+            motor = caps.get("motor_precision") or {}
+            if isinstance(motor, dict) and motor.get("value") is not None:
+                val = motor["value"]
+                if val < 0.4:
+                    profile_lines.append("  motricité : précision réduite — préférer les gros boutons")
+                elif val < 0.7:
+                    profile_lines.append("  motricité : précision moyenne")
+            vision = caps.get("vision") or {}
+            if isinstance(vision, dict) and vision.get("value") is not None:
+                val = vision["value"]
+                if val < 0.4:
+                    profile_lines.append("  vision : réduite — préférer les éléments contrastés")
+        adapt = user_profile.get("adaptation") or {}
+        if isinstance(adapt, dict):
+            font = adapt.get("fontScale")
+            if font and font > 1.2:
+                profile_lines.append(f"  police : ×{font}")
+        style = user_profile.get("interaction_style") or {}
+        if isinstance(style, dict) and style.get("prefers_voice"):
+            profile_lines.append("  préfère la voix — les actions rapides comptent")
+
+        if profile_lines:
+            sections.append("PROFIL UTILISATEUR :\n" + "\n".join(profile_lines))
 
     # Agent 6's reading of the page, when the client asked for one. Orientation
     # only: it says what kind of page this is, which is what stops the planner
@@ -994,24 +1088,117 @@ def _clamp_confidence(raw: Any) -> float:
 
 
 def _action_fingerprint(action: dict) -> tuple:
-    """Identity for repeat detection — type, ref, and typed text."""
+    """
+    Identity for repeat detection — type, ref, and how much was typed.
+
+    THE LENGTH, NOT THE TEXT, and that is not an approximation. The device's
+    history never carries the typed characters (see `_recordStep`), only
+    `textLength`, so a fingerprint built on `text` compared a proposal against a
+    remembered empty string and matched nothing. `type` — the action this guard
+    exists for — slipped through it on every call.
+    """
+    typed = action.get("text")
+    if isinstance(typed, str) and typed:
+        length = len(typed)
+    else:
+        length = action.get("text_length") or 0
     return (
         str(action.get("type") or ""),
         str(action.get("ref") or ""),
-        str(action.get("text") or ""),
+        int(length or 0),
     )
+
+
+def _took_effect(past: dict) -> bool:
+    """
+    Did this step actually change the page, or only run?
+
+    `ok` alone is the distinction that was missing from the loop in the first
+    place: re-typing into a field that reverts returns `ok` every time. A `type`
+    is only "already done" when the value stuck.
+    """
+    if past.get("changed") is False:
+        return False
+    effect = past.get("effect")
+    if effect == "no_effect":
+        return False
+    return True
+
+
+# What a button says when it is the one that runs the search. Matched as
+# substrings so « Rechercher » / « Recherche » / « Search Wikipedia » all hit —
+# which is why every entry has to be long enough not to appear inside an
+# unrelated word. "go" and "ok" are deliberately absent: they match "Gogol" and
+# "Okazi", and clicking the wrong button is worse than falling through to the
+# `submit` below.
+_SUBMIT_LABEL_CUES = (
+    "recherch",
+    "search",
+    "valider",
+    "envoyer",
+    "submit",
+    "trouver",
+)
+
+
+def _step_after_fill(ref: str, elements: list[dict]) -> Optional[dict]:
+    """
+    The action that was actually due once a field is filled: run the search.
+
+    Returning `wait` instead would trade a type-loop for a wait-loop — the same
+    number of round trips, the same drained budget, the same user watching a
+    page that does not move. The button is right there in the element list, so
+    name it.
+
+    Prefers an explicit submit/search control over `submit` on the field: plenty
+    of search bars are not inside a <form> at all, and `submit` on those fails
+    with `no_form`.
+    """
+    for element in elements or []:
+        candidate = str(element.get("ref") or "")
+        if not candidate or candidate == str(ref):
+            continue
+        if element.get("disabled") or element.get("sensitive"):
+            continue
+        tag = str(element.get("tag") or "").lower()
+        kind = str(element.get("type") or "").lower()
+        role = str(element.get("role") or "").lower()
+        if tag not in ("button", "input") and role != "button":
+            continue
+        if kind == "submit":
+            return {"type": "click", "ref": candidate}
+        hay = " ".join(
+            _norm_token(element.get(key)) for key in ("label", "name", "title")
+        )
+        if any(cue in hay for cue in _SUBMIT_LABEL_CUES):
+            return {"type": "click", "ref": candidate}
+
+    # No button. The field itself may still be in a form — and when it is not,
+    # the device answers `no_form`, which is a legible failure rather than a
+    # silent repeat.
+    if any(str(element.get("ref") or "") == str(ref) for element in elements or []):
+        return {"type": "submit", "ref": str(ref)}
+    return None
 
 
 def _refuse_repeat(
     action: dict,
     history: Optional[list[dict]],
     admitted: dict[str, Any],
+    elements: Optional[list[dict]] = None,
 ) -> Optional[dict]:
     """
     Block proposing an action identical to one that already succeeded.
 
     The device has repeatDetection too; this keeps the model from seeing the
     same suggestion in the first place.
+
+    `type` IS TREATED MORE STRICTLY THAN THE REST, on purpose. For every other
+    verb a repeat means "the same action, again". For `type` it means "this
+    field already holds what I put there", and the text is not part of that
+    judgement — the planner cannot see the field's value and, on the fnac run
+    that prompted this, invented that it was wrong four times in a row.
+    Retyping is not how a wrong value gets corrected; the device refuses it.
     """
     if not isinstance(action, dict):
         return None
@@ -1020,12 +1207,35 @@ def _refuse_repeat(
         return None
 
     fingerprint = _action_fingerprint(action)
+    ref = str(action.get("ref") or "")
+
     for raw in history or []:
         past = _normalize_history_entry(raw if isinstance(raw, dict) else {})
-        if not past or not past.get("ok"):
+        if not past or not past.get("ok") or not _took_effect(past):
             continue
         nested = raw.get("action") if isinstance(raw, dict) else {}
         past_action = {**past, **(nested if isinstance(nested, dict) else {})}
+
+        # A filled field, whatever the model now wants to put in it.
+        if (
+            kind == "type"
+            and past_action.get("type") == "type"
+            and ref
+            and str(past_action.get("ref") or "") == ref
+        ):
+            following = _step_after_fill(ref, elements or [])
+            if following is not None:
+                return {
+                    **following,
+                    "why": "Le champ est déjà rempli — je lance la recherche.",
+                    "detail": "repeat_of_successful_type",
+                }
+            return {
+                "type": "wait",
+                "why": "Le champ est déjà rempli — j'attends la mise à jour de la page.",
+                "detail": "repeat_of_successful_type",
+            }
+
         if _action_fingerprint(past_action) != fingerprint:
             continue
 
@@ -1161,7 +1371,7 @@ def _sanitize(
     """
     requested = action.get("type") if isinstance(action, dict) else None
 
-    refused = _refuse_repeat(action, history, admitted)
+    refused = _refuse_repeat(action, history, admitted, elements)
     if refused is not None:
         result = refused
     else:
@@ -1250,20 +1460,24 @@ def plan_next_action(
     crawl_hints: Optional[dict] = None,
     force_screenshot: bool = False,
     avoid_refs: Optional[list[str]] = None,
+    world_model: Optional[dict] = None,
+    user_profile: Optional[dict] = None,
+    adaptation_active: bool = False,
+    hidden_selectors: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     One next action for the device to perform, or an `ask`/`done`.
 
-    Cascade lives in `llm_chain` (Gemini → Groq → Ollama → NVIDIA → Mistral).
+    Cascade lives in `llm_gateway` (wraps llm_chain with circuit breakers).
     `force_screenshot` skips text-only tiers so a recovery retry keeps vision.
     """
     admitted = admit_task(task)
     elements = page.get("elements") or []
 
-    import llm_chain
+    import llm_gateway
     import vision_planner
 
-    if not llm_chain.any_provider_configured("agent8"):
+    if not llm_gateway.any_provider_configured("agent8"):
         return {
             "type": "error",
             "reason": "planner_unconfigured",
@@ -1272,6 +1486,15 @@ def plan_next_action(
             "why": "aucune clé LLM (GEMINI/OPENROUTER/OLLAMA/NVIDIA/MISTRAL)",
             "task": admitted,
         }
+
+    # Merge adaptation hidden selectors into avoid_refs so the planner does not
+    # click elements the adaptation layer removed from view.
+    merged_avoid = list(avoid_refs or [])
+    if adaptation_active and hidden_selectors:
+        for sel in hidden_selectors[:40]:
+            text = str(sel or "").strip()
+            if text and text not in merged_avoid:
+                merged_avoid.append(text)
 
     prompt = _build_prompt(
         admitted,
@@ -1282,7 +1505,9 @@ def plan_next_action(
         field_bindings,
         conversation=conversation,
         crawl_hints=crawl_hints,
-        avoid_refs=avoid_refs,
+        avoid_refs=merged_avoid,
+        world_model=world_model,
+        user_profile=user_profile,
     )
     rendered_history, usable, total = render_history(history)
 
@@ -1331,17 +1556,17 @@ def plan_next_action(
     # worth trying again in a moment; an outage is not, and the two must stay
     # distinguishable.
     tier_errors: list[BaseException] = []
-    parsed, provider = llm_chain.complete_json(
+    parsed, provider = llm_gateway.complete(
+        "agent8",
         SYSTEM_PROMPT,
         prompt,
-        agent="agent8",
         tag="[navi-agent]",
         max_tokens=400,
         images_b64=images or None,
         mistral=mistral_plan,
         skip_text_only=bool(force_screenshot),
         errors=tier_errors,
-        order=llm_chain.order_for("agent8"),
+        order=llm_gateway.order_for("agent8"),
     )
 
     if parsed is None:

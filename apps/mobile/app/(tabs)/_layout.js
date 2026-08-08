@@ -25,6 +25,10 @@ const tabIcon = (name) =>
  * flow — the wake word, the conversation loop and the turn-by-turn listening
  * that a bare `startDictation` never had. Two entry points into the same engine
  * is how the two of them ended up disagreeing about whether it was listening.
+ *
+ * Merge conflict resolution (architecture audit Phase 10): keep the root mic
+ * ownership from the incoming branch; drop the duplicate handleMicPress from
+ * HEAD so voice activation stays in `NaviFloatingMic` + `activateVoiceInteraction`.
  */
 export default function TabLayout() {
   return (

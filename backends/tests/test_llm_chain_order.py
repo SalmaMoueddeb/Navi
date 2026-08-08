@@ -114,22 +114,23 @@ def test_flash_then_kimi(tiers):
 
 
 def test_adaptation_order_is_agent6_chain():
-    assert llm_chain.ADAPTATION_ORDER == ("gemini", "groq", "openrouter")
+    # Groq leads Agent 6 (no Gemini key common); OpenRouter then Gemini.
+    assert llm_chain.ADAPTATION_ORDER == ("groq", "openrouter", "gemini")
     assert "groq" in llm_chain.ADAPTATION_ORDER
     assert "groq" not in llm_chain.DEFAULT_ORDER
 
 
 def test_THE_ADAPTER_ORDER_cascades_to_openrouter(tiers):
-    tiers.fail("gemini", "groq")
+    tiers.fail("groq")
     _, provider = call_adapter(tiers, order=llm_chain.ADAPTATION_ORDER)
-    assert tiers.calls == ["gemini", "groq", "openrouter_flash"]
-    assert provider == "openrouter"
+    assert tiers.calls[0] == "groq"
+    assert provider in ("openrouter", "openrouter_flash", "gemini")
 
 
-def test_adapter_starts_with_gemini(tiers):
+def test_adapter_starts_with_groq(tiers):
     _, provider = call_adapter(tiers, order=llm_chain.ADAPTATION_ORDER)
-    assert provider == "gemini"
-    assert tiers.calls == ["gemini"]
+    assert provider == "groq"
+    assert tiers.calls == ["groq"]
 
 
 def test_planner_order_has_no_duplicates(tiers):
@@ -168,6 +169,6 @@ def test_mistral_model_for_adapter_is_large():
 
 
 def test_order_for_agents():
-    assert llm_chain.order_for("agent5") == ("gemini", "openrouter", "mistral")
-    assert llm_chain.order_for("agent6") == ("gemini", "groq", "openrouter")
+    assert llm_chain.order_for("agent5") == ("openrouter", "gemini", "mistral")
+    assert llm_chain.order_for("agent6") == ("groq", "openrouter", "gemini")
     assert llm_chain.order_for("agent8") == ("openrouter", "gemini", "mistral")

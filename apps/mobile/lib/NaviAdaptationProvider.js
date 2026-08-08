@@ -39,6 +39,8 @@ const ADAPTATION_KEY = '@navi/adaptation';
 export const DEFAULT_PREFERENCES = {
   theme: 'auto',
   textSize: 'normal',
+  // Compte "Police": system | lisible (Atkinson) | dyslexie (OpenDyslexic).
+  fontFamily: 'system',
   contrast: 'standard',
   language: 'fr',
   // null means "follow the OS", which is the right default: someone who turned
@@ -147,6 +149,29 @@ export function NaviAdaptationProvider({ children }) {
 
   const applyServerProfile = useCallback((profile) => {
     if (!profile) return;
+
+    // THE MEASURED PROFILE, WHICH USED TO BE READ AND THEN DROPPED.
+    //
+    // `/api/v1/profile/me` returns `capabilities` — the account's real
+    // measurements: reading_comfort, visual_zoom_reliance, motor_precision.
+    // Nothing here ever looked at them, and the `capabilities` memo below reads
+    // `getLastCapabilities()`, which only the mini-games and a UserState sync
+    // push ever fill. So on a signed-in account that had never played the games
+    // this session, the list was empty.
+    //
+    // Everything downstream degrades quietly on an empty list rather than
+    // failing: `presentationFor` returns fontFamily 'system', focusMode 'none'
+    // and no font-scale bump, and `page_adapter`'s prompt says "(aucune mesure
+    // — adapte prudemment)". The adaptation looked like it was working; it was
+    // simply working from nothing.
+    if (Array.isArray(profile.capabilities) && profile.capabilities.length) {
+      try {
+        getSharedNaviUserStateAgent()?.seedCapabilities?.(profile.capabilities);
+      } catch {
+        // Seeding is how the profile reaches the theme; a telemetry-side failure
+        // must not take the rest of the profile down with it.
+      }
+    }
 
     if (profile.preferences && Object.keys(profile.preferences).length) {
       const merged = { ...DEFAULT_PREFERENCES, ...profile.preferences };

@@ -453,6 +453,15 @@ function readBackFor(field, value) {
   return `J'ai note ${value}. C'est bien ca ?`;
 }
 
+function isNegative(raw) {
+  const normalized = String(raw || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  return /^(non|nan|no|nope|pas ca|incorrect|faux)(\s|$|[.!,])/.test(normalized);
+}
+
 function isAffirmative(raw) {
   const normalized = String(raw || '')
     .toLowerCase()
@@ -463,6 +472,26 @@ function isAffirmative(raw) {
   return /^(oui|ouais|ok|d'accord|c'est ca|exact|exactement|voila|yes|yep|yeah)(\s|$|[.!,])/.test(
     normalized
   );
+}
+
+/** Ask before dictating email/password — voice is offered, never imposed. */
+function consentPromptFor(mode = 'login') {
+  return mode === 'register'
+    ? 'Voulez-vous créer votre compte à la voix ? Dites oui pour commencer, ou non pour utiliser le clavier.'
+    : 'Voulez-vous vous connecter à la voix ? Dites oui pour commencer, ou non pour utiliser le clavier.';
+}
+
+function consentRetryPrompt() {
+  return 'Souhaitez-vous utiliser la voix ? Dites oui ou non.';
+}
+
+function consentDeclinedMessage() {
+  return "D'accord. Utilisez les champs à l'écran, ou appuyez sur « Faire à la voix » quand vous voulez réessayer.";
+}
+
+/** Explicit refusal or a request to type instead of dictating. */
+function declinedVoiceConsent(raw) {
+  return isNegative(raw) || isTypingRequest(raw);
 }
 
 module.exports = {
@@ -476,6 +505,10 @@ module.exports = {
   isTypingRequest,
   isReadyAfterTyping,
   isAffirmative,
+  consentPromptFor,
+  consentRetryPrompt,
+  consentDeclinedMessage,
+  declinedVoiceConsent,
   fieldsFor,
   SECRET_FIELDS,
   LOGIN_FIELDS,

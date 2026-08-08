@@ -7,7 +7,7 @@ export const WAKE_PHRASES = [
   'he navi',
   'hé navi',
   'navi',
-  
+
   // Variations phonétiques (mal reconnues par STT)
   'navie',
   'navit',
@@ -15,7 +15,7 @@ export const WAKE_PHRASES = [
   'navy',
   'navier',
   'naby',
-  
+
   // Variations françaises
   'ok navi',
   'salut navi',
@@ -24,8 +24,7 @@ export const WAKE_PHRASES = [
   'alors navi',
   'ecoute navi',
   'écoute navi',
-  'écoute',
-  
+
   // Phrases d'aide
   'navi aide',
   'navi aidez moi',
@@ -35,6 +34,70 @@ export const WAKE_PHRASES = [
   'navi sil te plait',
   'navi s\'il te plaît',
 ];
+
+/**
+ * French STT mishearings of « Navi » that may appear anywhere a wake phrase does
+ * (alone, after a carrier, or before a command).
+ */
+export const WAKE_ASR_ALIASES = [
+  'mavi',
+  'nahvi',
+  'narvi',
+  'nawi',
+  'nawie',
+  'knavi',
+  'naviie',
+  'nanvi',
+  'navii',
+  'navye',
+  'navee',
+  'navi e',
+  'hey mavi',
+  'hey nahvi',
+  'ok mavi',
+  'salut mavi',
+  'navy',
+  'navie',
+];
+
+/**
+ * Aliases that only wake when they ARE the whole short utterance (1–2 tokens).
+ * Prevents « c'est la vie » / ordinary chat from waking Navi.
+ */
+export const WAKE_SHORT_ONLY_ALIASES = [
+  'ma vie',
+  'la vie',
+  'lavis',
+  'l avis',
+];
+
+/** Never treat these as a fuzzy « Navi », even if close by edit distance. */
+const WAKE_DENY_WORDS = new Set([
+  'ravi',
+  'nazi',
+  'navire',
+  'navigation',
+  'navette',
+  'naitre',
+  'naître',
+  'avis',
+]);
+
+const WAKE_CARRIERS = new Set([
+  'hey',
+  'he',
+  'eh',
+  'ok',
+  'salut',
+  'bonjour',
+  'dis',
+  'alors',
+  'ecoute',
+]);
+
+function allWakeExactPhrases() {
+  return [...WAKE_PHRASES, ...WAKE_ASR_ALIASES];
+}
 
 /**
  * TWO MEANINGS THAT WERE ONE LIST.
@@ -166,79 +229,124 @@ function levenshteinDistance(s1, s2) {
   return matrix[len1][len2];
 }
 
+function phraseMatchesNormalized(normalized, phrase) {
+  const p = normalize(phrase);
+  if (!p) return false;
+  return (
+    normalized === p ||
+    normalized.startsWith(`${p} `) ||
+    normalized.includes(` ${p} `)
+  );
+}
+
+function isDeniedWakeToken(word) {
+  const w = normalize(word).replace(/'/g, '');
+  if (!w) return true;
+  if (WAKE_DENY_WORDS.has(w)) return true;
+  // Long words that merely contain "nav" (navigation, naviguer…).
+  if (w.length >= 8 && w.startsWith('nav')) return true;
+  return false;
+}
+
+/** Token looks like a misheard « Navi » (not a deny-listed word). */
+function looksLikeNaviToken(word, { maxDistance = 2 } = {}) {
+  const w = normalize(word).replace(/'/g, '');
+  if (!w || w.length < 3 || w.length > 8) return false;
+  if (isDeniedWakeToken(w)) return false;
+  // Bare fuzzy: n… or m… (covers « mavi »); still require proximity to navi.
+  if (!(w.startsWith('n') || w.startsWith('m'))) return false;
+  return levenshteinDistance(w, 'navi') <= maxDistance;
+}
+
+function matchExactWake(normalized) {
+  return allWakeExactPhrases().some((phrase) => phraseMatchesNormalized(normalized, phrase));
+}
+
+function matchShortOnlyAlias(normalized) {
+  const words = normalized.split(/\s+/).filter(Boolean);
+  if (words.length === 0 || words.length > 2) return false;
+  return WAKE_SHORT_ONLY_ALIASES.some((alias) => normalize(alias) === normalized);
+}
+
+function matchCarrierPlusNavi(normalized) {
+  const words = normalized.split(/\s+/).filter(Boolean);
+  if (words.length < 2) return false;
+  for (let i = 0; i < words.length - 1; i += 1) {
+    const carrier = words[i].replace(/'/g, '');
+    if (!WAKE_CARRIERS.has(carrier)) continue;
+    if (looksLikeNaviToken(words[i + 1], { maxDistance: 2 })) return true;
+  }
+  return false;
+}
+
+function matchBareNaviShortUtterance(normalized) {
+  const words = normalized.split(/\s+/).filter(Boolean);
+  // Short transcripts only — avoid waking mid-conversation on a near-miss word.
+  if (words.length === 0 || words.length > 3) return false;
+  return words.some((word) => looksLikeNaviToken(word, { maxDistance: 2 }));
+}
+
 export function matchesWakePhrase(text) {
   const normalized = normalize(text);
   if (!normalized) return false;
-  
-  // 1. Match exact ou au début/fin
-  const exactMatch = WAKE_PHRASES.some((phrase) => {
-    const p = normalize(phrase);
-    return normalized === p || normalized.startsWith(`${p} `) || normalized.includes(` ${p} `);
-  });
-  
-  if (exactMatch) return true;
-  
-  // 2. Fuzzy matching pour variations phonétiques
-  const words = normalized.split(/\s+/);
 
-  for (const word of words) {
-    // A BARE WORD ONE EDIT FROM "navi" USED TO WAKE THE ASSISTANT.
-    //
-    // At distance <= 1 that includes `ravi`, `nani`, `navre`, `avis` and `nazi`
-    // — so « ravi de te voir », said to another person in the room, started a
-    // listening session. A wake word that fires on ordinary conversation is
-    // worse than one that occasionally misses.
-    //
-    // Two extra conditions, both cheap: the word must be at least as long as
-    // "navi" (dropping `avi`/`nvi`), and it must start with the same letter
-    // (dropping `ravi`, `avis`). A genuine mishearing of a stressed first
-    // syllable is rare; the carrier form below — « hey navi » — is the reliable
-    // path and keeps its full tolerance.
-    // Requires the `nav` stem, not merely an `n`: `nazi` is also one edit from
-    // `navi` and also starts with n. The known phonetic variants — navie,
-    // navit, navis, navy, naby — are in WAKE_PHRASES above and match exactly,
-    // so this branch only has to catch UNLISTED variants, and can afford to be
-    // strict about the part of the word that carries the name.
-    if (word.length >= 4 && word.startsWith('nav') && levenshteinDistance(word, 'navi') <= 1) {
-      return true;
-    }
-    
-    // Check "hey" + mot suivant proche de "navi"
-    if ((word === 'hey' || word === 'he' || word === 'eh') && words.length > 1) {
-      const idx = words.indexOf(word);
-      if (idx >= 0 && idx < words.length - 1) {
-        const nextWord = words[idx + 1];
-        if (nextWord.length >= 3 && levenshteinDistance(nextWord, 'navi') <= 1) {
-          return true;
-        }
-      }
-    }
-  }
-  
+  if (matchExactWake(normalized)) return true;
+  if (matchShortOnlyAlias(normalized)) return true;
+  if (matchCarrierPlusNavi(normalized)) return true;
+  if (matchBareNaviShortUtterance(normalized)) return true;
+
   return false;
 }
 
 /**
  * Strip the wake phrase off the front of a transcript.
  * "hey navi va sur med.tn" → "va sur med.tn"
+ * Also strips ASR aliases and carrier + fuzzy name.
  */
 export function stripWakePhrase(text) {
   let rest = String(text || '').trim();
-  const normalized = normalize(rest);
-  for (const phrase of [...WAKE_PHRASES].sort((a, b) => b.length - a.length)) {
+  let normalized = normalize(rest);
+  if (!normalized) return '';
+
+  const phrases = [
+    ...allWakeExactPhrases(),
+    ...WAKE_SHORT_ONLY_ALIASES,
+  ].sort((a, b) => normalize(b).length - normalize(a).length);
+
+  for (const phrase of phrases) {
     const p = normalize(phrase);
+    if (!p) continue;
     if (normalized === p) return '';
     if (normalized.startsWith(`${p} `)) {
-      // Approximate cut by phrase length on raw (Latin accents 1:1 after NFD strip).
-      rest = rest.slice(phrase.length);
-      break;
-    }
-    const idx = normalized.indexOf(p);
-    if (idx === 0) {
-      rest = rest.slice(p.length);
+      const rawParts = rest.split(/\s+/);
+      const phraseWords = p.split(/\s+/).length;
+      rest = rawParts.slice(phraseWords).join(' ');
+      normalized = normalize(rest);
       break;
     }
   }
+
+  // Carrier + fuzzy Navi at the front: « hey mavi ouvre … »
+  const words = normalized.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    const carrier = words[0].replace(/'/g, '');
+    if (
+      WAKE_CARRIERS.has(carrier) &&
+      looksLikeNaviToken(words[1], { maxDistance: 2 })
+    ) {
+      rest = rest.split(/\s+/).slice(2).join(' ');
+      normalized = normalize(rest);
+    }
+  } else if (words.length === 1 && looksLikeNaviToken(words[0], { maxDistance: 2 })) {
+    return '';
+  }
+
+  // Bare fuzzy first token on a short remaining wake.
+  const again = normalize(rest).split(/\s+/).filter(Boolean);
+  if (again.length >= 1 && again.length <= 3 && looksLikeNaviToken(again[0], { maxDistance: 2 })) {
+    rest = rest.split(/\s+/).slice(1).join(' ');
+  }
+
   return rest.replace(/^[\s,.!?:;]+/, '').trim();
 }
 
@@ -536,15 +644,18 @@ export const WAKE_CONTEXTUAL_STRINGS = [
   'Navi',
   'Navie',
   'Navy',
+  'Mavi',
+  'Nahvi',
   'Hey Navi',
+  'Hey Mavi',
   'Salut Navi',
   'Bonjour Navi',
   'Dis Navi',
   'Écoute Navi',
   'Ok Navi',
+  'Ma vie',
   'Navi aide',
   'Aide',
-  'Écoute',
   'Connecter',
   'Connexion',
   'Inscription',

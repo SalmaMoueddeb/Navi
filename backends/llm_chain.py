@@ -21,11 +21,13 @@ DEFAULT_MAX_TOKENS = 1200
 # Text-only tiers that never receive the screenshot.
 TEXT_ONLY_PROVIDERS = frozenset({"openrouter_kimi", "nvidia", "ollama"})
 
-# Per-agent provider order (plan §B). Ends at mistral — no nvidia/ollama after.
+# Per-agent provider order (plan §B / architecture audit).
+# OpenRouter leads when direct Gemini keys are absent (common in this deploy).
+# Ends at mistral — no nvidia/ollama after for agent slots.
 ORDER_FOR: dict[str, tuple[str, ...]] = {
     "agent8": ("openrouter", "gemini", "mistral"),
-    "agent5": ("gemini", "openrouter", "mistral"),
-    "agent6": ("gemini", "groq", "openrouter"),
+    "agent5": ("openrouter", "gemini", "mistral"),
+    "agent6": ("groq", "openrouter", "gemini"),
 }
 
 # Fallback when `order_for` has no entry.

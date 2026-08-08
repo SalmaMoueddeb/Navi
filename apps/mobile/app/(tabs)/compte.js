@@ -74,6 +74,15 @@ const TEXT_SIZE_OPTIONS = [
   { value: 'xlarge', key: 'opt.size.xlarge' },
 ];
 
+// Arrived in the merge with French labels. Converted to keys like its
+// neighbours — `ChoiceRow` honours `label` as a fallback, so it would have
+// worked untouched, but it would have stayed French in English mode.
+const FONT_OPTIONS = [
+  { value: 'system', key: 'opt.font.system' },
+  { value: 'lisible', key: 'opt.font.readable' },
+  { value: 'dyslexie', key: 'opt.font.dyslexia' },
+];
+
 const CONTRAST_OPTIONS = [
   { value: 'standard', key: 'opt.contrast.standard' },
   { value: 'high', key: 'opt.contrast.high' },
@@ -548,6 +557,17 @@ export default function CompteScreen() {
 
         {/* Appearance */}
         <GlassCard depth="base" radius={32} style={s.cardShell} contentStyle={s.listPad}>
+          {/* Both sides of the merge wanted something here: upstream added this
+              Police row, and this branch translated the Contraste label below
+              it. Neither replaces the other. */}
+          <ChoiceRow
+            label={t('compte.row.font')}
+            hint={t('compte.row.font.hint')}
+            options={FONT_OPTIONS}
+            selected={preferences.fontFamily || 'system'}
+            onSelect={(fontFamily) => setPreference({ fontFamily })}
+            tokens={tokens}
+          />
           <ChoiceRow
             label={t('compte.row.contrast')}
             options={CONTRAST_OPTIONS}

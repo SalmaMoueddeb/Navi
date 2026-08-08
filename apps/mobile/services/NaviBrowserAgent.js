@@ -48,6 +48,16 @@ import { naviRequest } from '@/lib/naviApi';
 import { naviConfig } from '@/lib/naviConfig';
 import { claimBusy } from '@/lib/naviBusy';
 import { analyzePage } from '@/services/NaviPageAnalysis';
+import { hasAnalysableContent } from '@/services/calculations/pageRedaction';
+import BrowserWorldModel from '@/services/BrowserWorldModel';
+import { TaskRunner } from '@/services/TaskRunner';
+import { RecoveryManager } from '@/services/RecoveryManager';
+import EventBus from '@/services/ExecutionEventBus';
+import { getPlannerProfileSummary } from '@/services/agentProfileContext';
+import {
+  setAgentRunning,
+  adaptationStateForPlan,
+} from '@/services/adaptationAgentGate';
 import { admitTask, admitUserValue, checkAction, isSameSite, normalizeText } from '@/services/calculations/agentGuards';
 import { normalizeSearchQuery } from '@/services/calculations/searchQuery';
 import { detectChallenge } from '@/services/calculations/challengeDetection';
@@ -59,7 +69,7 @@ import {
   evaluateActionQuality,
   evaluateActionResult,
 } from '@/services/calculations/actionEvaluation';
-import { suggestRecovery } from '@/services/calculations/recoveryStrategies';
+// Recovery decisions go through RecoveryManager (escalation by fingerprint).
 import { narrateAction } from '@/services/calculations/actionNarration';
 import {
   estimateStepBudgetFromInstruction,
@@ -73,8 +83,18 @@ import {
   RECOVERY_RESERVE,
 } from '@/services/calculations/stepAccounting';
 import { allComplete, updateSubGoals } from '@/services/calculations/subGoalProgress';
+import {
+  normalizeTask,
+  allSubGoalsComplete,
+  currentSubGoal,
+  markSubGoalDone,
+  DONE_BY,
+} from '@/services/schemas/task';
 import { rankResults, sampleLabels } from '@/services/calculations/resultSampling';
-import { shouldAnalyse } from '@/services/calculations/analysisPolicy';
+import {
+  MIN_INTERVAL_MS as ANALYSIS_MIN_INTERVAL_MS,
+  shouldAnalyse,
+} from '@/services/calculations/analysisPolicy';
 import { bindFields, boundRefForValue } from '@/services/calculations/fieldBinding';
 import {
   detectCheapestIntent,
@@ -278,6 +298,13 @@ export class NaviBrowserAgent {
     this._agent5Output = null;
     this._status = 'idle';
     this._lastMessage = null;
+    // The world model: element identity, form groups, page hierarchy, and
+    // navigation history across snapshots. Rebuilt on every snapshot.
+    this._worldModel = new BrowserWorldModel();
+    // Explicit phase machine + typed events (Phase 5). The while-loop still
+    // drives I/O; TaskRunner owns phase transitions the UI can trust.
+    this._runner = new TaskRunner({ eventBus: EventBus });
+    this._recoveryManager = new RecoveryManager();
 
     // TWO COUNTERS, ONE CEILING EACH — see `_chargeStep`.
     //
@@ -449,6 +476,15 @@ export class NaviBrowserAgent {
         beforeElementCount: (beforeSnapshot?.elements || []).length,
         afterElementCount: (afterSnapshot?.elements || []).length,
       });
+
+      // Mark any newly completed goals with the device-observation evidence trail.
+      for (const goal of subGoals) {
+        const wasDone = goals.find((g) => g.order === goal.order)?.done;
+        if (goal.done && !wasDone) {
+          goal.done_by = DONE_BY.DEVICE;
+          goal.evidence = goal.evidence || `page moved to ${(afterSnapshot?.url || '').slice(0, 80)}`;
+        }
+      }
 
       this._task.subGoals = subGoals;
       this._currentSubGoal = current || null;
@@ -701,6 +737,48 @@ export class NaviBrowserAgent {
     agentDebug(event, { sid: this._sessionId, seq: this._seq, ...fields });
   }
 
+  /**
+   * Emit a structured step-level JSON log entry.
+   *
+   * This is the instrumentation layer: every step of the agent loop produces a
+   * single JSON object that can be collected, indexed, and replayed for
+   * debugging without re-running the agent. The shape is stable so that a log
+   * parser written today can read logs from any future version.
+   *
+   * Shape: { ts, sid, step, phase, action_type, action_ref, ok, error, changed,
+   *          impact, recovery_reason, recovery_strategy, url, duration_ms,
+   *          budget_used, budget_total, element_count, filled_count }
+   *
+   * `phase` is one of: observe, plan, guard, act, verify, recover, done, error.
+   * Fields that don't apply are null (not omitted), so CSV/JSONL exports have
+   * fixed columns.
+   */
+  _logStep(phase, { action = null, result = null, postEval = null, url = null, durationMs = null } = {}) {
+    const entry = {
+      ts: Date.now(),
+      sid: this._sessionId,
+      step: this._steps,
+      phase,
+      action_type: action?.type ?? null,
+      action_ref: action?.ref ?? null,
+      ok: result?.ok ?? null,
+      error: result?.error ?? null,
+      changed: typeof result?.changed === 'boolean' ? result.changed : null,
+      effect: result?.effect ?? null,
+      impact: postEval?.impact ?? null,
+      recovery_reason: postEval?.recovery?.reason ?? null,
+      recovery_strategy: postEval?.recovery?.strategy ?? null,
+      url: url ? String(url).slice(0, 200) : null,
+      duration_ms: durationMs ?? null,
+      budget_used: this._goalSteps,
+      budget_total: this.stepBudget,
+      element_count: null,
+      filled_count: null,
+    };
+    agentDebug('step_log', entry);
+    return entry;
+  }
+
   _setStatus(status, message = null) {
     this._status = status;
     if (message != null) this._lastMessage = message;
@@ -839,9 +917,10 @@ export class NaviBrowserAgent {
    *
    * Returns the snapshot, or null when the page never became scriptable.
    */
-  _snapshotWhenReady(mode = 'elements', { quiet = false } = {}) {
+  _snapshotWhenReady(mode = 'elements', { quiet = false, isUsable = null } = {}) {
     return waitForSnapshot({
       attempt: (timeoutMs) => this._requestSnapshot(mode, timeoutMs),
+      isUsable,
       isStopped: () => this._stopped,
       // A page that already failed to load will not become scriptable, so the
       // retry budget buys nothing but a longer wait before the same answer.
@@ -882,11 +961,26 @@ export class NaviBrowserAgent {
    */
   async _fetchAnalysis() {
     try {
-      // Same readiness problem as the loop's: this fires right after navigation,
-      // when the page is least likely to be scriptable yet. Quiet, because the
-      // loop owns the status line.
-      const snapshot = await this._snapshotWhenReady('analysis', { quiet: true });
-      if (!snapshot || snapshot.error || !snapshot.html) return null;
+      // Same readiness problem as the loop's, and then one more on top of it.
+      //
+      // The loop only needs the page to ANSWER. Agent 6 needs it to have
+      // something in it: a single-page app replies as soon as its script is up,
+      // with a DOM that is still a bare `<div id="root">`, and the server refuses
+      // that — costing one of the four analyses a session is allowed, plus two
+      // retries, on the fnac.com run. So this one waits for content, inside the
+      // same budget, using the very rule the server admits on.
+      //
+      // Quiet, because the loop owns the status line.
+      const snapshot = await this._snapshotWhenReady('analysis', {
+        quiet: true,
+        isUsable: (snap) => hasAnalysableContent(snap?.html),
+      });
+      if (!snapshot || snapshot.error || !snapshot.html) {
+        // The page never filled in within the budget. Not an analysis that
+        // failed — one that never happened, so it must not be charged for.
+        this._refundAnalysisAttempt();
+        return null;
+      }
 
       // WHAT AGENT 6 IS ASKED ABOUT. This used to be `taskDescription` — the
       // enum, so Agent 6's prompt read "User context: search_general", which
@@ -905,6 +999,19 @@ export class NaviBrowserAgent {
         reason: result?.reason || null,
         status: result?.status ?? null,
       });
+      // A PAGE THAT HAD NOT LOADED MUST NOT COST A SESSION ANALYSIS.
+      //
+      // `analysisPolicy` allows four per session and the caller charges one
+      // before this runs, so every not-yet-rendered snapshot permanently reduced
+      // what was left for pages that had rendered. That is the real damage
+      // behind the 502s — the status code was only how it showed up in the log.
+      //
+      // Refunded, not retried here: `_refreshAnalysisIfUrlChanged` owns the
+      // pacing, and re-asking from inside the fetch would sidestep the interval
+      // that stops a page which never renders from being asked about forever.
+      if (result?.retryable === true) {
+        this._refundAnalysisAttempt();
+      }
       return null;
     } catch (error) {
       // Analysis is an enhancement. Losing it must never end the session.
@@ -913,6 +1020,24 @@ export class NaviBrowserAgent {
       });
       return null;
     }
+  }
+
+  /**
+   * Give back the analysis that never happened.
+   *
+   * The count is the scarce thing, so that is what comes back. `_analysisUrl` is
+   * cleared as well, because it is what makes `_refreshAnalysisIfUrlChanged`
+   * skip a page it has already seen — leaving it set would refund the budget and
+   * then never spend it on this page.
+   *
+   * `_analysisAt` is deliberately NOT cleared. It is the only thing standing
+   * between a page that never renders and an analysis attempt on every pass of
+   * the loop.
+   */
+  _refundAnalysisAttempt() {
+    this._analysisCount = Math.max(0, (this._analysisCount || 0) - 1);
+    this._analysisUrl = null;
+    this._debug('analysis_refunded', { count: this._analysisCount });
   }
 
   /**
@@ -929,6 +1054,16 @@ export class NaviBrowserAgent {
       // First URL sighting — do not cancel the landing analysis already in flight.
       this._analysisUrl = url;
       if (!this._analysisPromise && this._analysis == null) {
+        // A REFUNDED ATTEMPT COMES BACK THROUGH HERE, because the refund clears
+        // `_analysisUrl` and this branch is what an unseen URL takes. So it
+        // needs the interval that the `shouldAnalyse` path below already has —
+        // otherwise a page that never renders is asked about on every pass of
+        // the loop, which is the hammering the 502s would have become.
+        const since = Date.now() - (this._analysisAt || 0);
+        if (this._analysisAt && since < ANALYSIS_MIN_INTERVAL_MS) {
+          this._debug('analysis_skipped', { reason: 'too_soon_after_refund' });
+          return;
+        }
         this._analysisCount = (this._analysisCount || 0) + 1;
         this._analysisAt = Date.now();
         this._analysisPromise = this._fetchAnalysis();
@@ -1235,6 +1370,9 @@ export class NaviBrowserAgent {
       // the loop the planner could not see itself in. `false` and `undefined`
       // are different: undefined means the action does not report it.
       changed: typeof result?.changed === 'boolean' ? result.changed : null,
+      // ActionOutcome: the executor's explicit effect classification.
+      // navigation | dom_change | value_change | visual_change | no_effect
+      effect: result?.effect ?? null,
       // Covered clicks: tell the planner WHAT is on top so it does not re-pick
       // the same ref (history used to say only `covered`).
       coveredBy: result?.coveredBy || null,
@@ -1464,6 +1602,8 @@ export class NaviBrowserAgent {
 
     this._task = admission.task;
     this._agent5Output = agent5Output;
+    // Canonical Task schema (Phase 2) — carried for planner/UI consumers.
+    this._normalizedTask = normalizeTask(agent5Output);
     this._analysis = analysis;
     this._history = [];
     this._goalSteps = 0;
@@ -1471,6 +1611,16 @@ export class NaviBrowserAgent {
     this._recoveryPending = false;
     this._stopped = false;
     this._paused = false;
+    this._recoveryManager.reset();
+    this._worldModel = new BrowserWorldModel();
+    this._runner.start(
+      this._normalizedTask || {
+        user_goal: admission.task?.userGoal || '',
+        sub_goals: admission.task?.subGoals || [],
+      },
+      this.stepBudget
+    );
+    setAgentRunning(true);
     // A reused instance must not inherit the previous task's conversation: its
     // questions, its pending answer, or the values that answering them
     // authorised. `parameters` is rebuilt from `admitTask` above; these are the
@@ -1629,6 +1779,9 @@ export class NaviBrowserAgent {
 
         const snapshot = await this._snapshotWhenReady('elements');
         if (this._stopped) break;
+        const stepStartMs = Date.now();
+        this._runner.enterObserve(snapshot?.url || null);
+        this._logStep('observe', { url: snapshot?.url || null });
         // Kept so `getPageContext` can describe the page as it is NOW. It used
         // to describe only Agent 6's analysis, which is fetched once at session
         // start — so after a search, the "page context" sent to Agent 5 was the
@@ -1636,6 +1789,9 @@ export class NaviBrowserAgent {
         if (snapshot && !snapshot.error) {
           this._lastSnapshot = snapshot;
           this._refreshAnalysisIfUrlChanged(snapshot.url);
+          // Update the world model with the latest snapshot. This maintains
+          // element identity across re-stamps via fingerprints.
+          this._worldModel.update(snapshot, this._analysis);
         }
 
         if (!snapshot || snapshot.error) {
@@ -1963,6 +2119,24 @@ export class NaviBrowserAgent {
           }
 
           try {
+            this._runner.enterPlan();
+            this._logStep('plan', { url: snapshot?.url || null });
+            const userProfile = await getPlannerProfileSummary();
+            const worldModel = this._worldModel.serialize();
+            // Cap world-model elements for the wire; planner already has page.elements.
+            const wmForWire = {
+              ...worldModel,
+              elements: (worldModel.elements || []).slice(0, 40).map((el) => ({
+                ref: el.ref,
+                fingerprint: el.fingerprint,
+                tag: el.tag,
+                label: el.label,
+                filled: el.filled,
+                form_group: el.form_group,
+                inViewport: el.inViewport,
+              })),
+            };
+            const adaptState = adaptationStateForPlan();
             plan = await naviRequest('/api/v1/browser/plan', {
               method: 'POST',
               body: {
@@ -2002,6 +2176,10 @@ export class NaviBrowserAgent {
                 force_crawl_hints: !!this._forceCrawlHints,
                 force_screenshot: !!this._forceScreenshotPlan,
                 avoid_refs: [...(this._coveredRefs || [])].slice(0, 40),
+                world_model: wmForWire,
+                user_profile: userProfile,
+                adaptation_active: adaptState.adaptation_active,
+                hidden_selectors: adaptState.hidden_selectors,
               },
               maxRetries: 1,
               timeoutMs: naviConfig.planTimeoutMs || 45000,
@@ -2070,6 +2248,7 @@ export class NaviBrowserAgent {
           break;
         }
 
+        this._runner.actionPlanned(action);
         this._debug('plan', {
           steps: this._steps,
           streak: unchangedStreak,
@@ -2088,6 +2267,7 @@ export class NaviBrowserAgent {
         // a question the user had no way to answer. Handled before the guard,
         // which has no verdict for a non-action.
         if (action.type === 'error') {
+          this._logStep('error', { action, url: snapshot?.url || null });
           this._debug('plan_error_body', {
             reason: action.reason || null,
             retryable: !!action.retryable,
@@ -2219,6 +2399,11 @@ export class NaviBrowserAgent {
           elements: guardElements,
           task: this._task,
           bindings: binding.bound,
+        });
+        this._logStep('guard', {
+          action,
+          result: { ok: guard.verdict === 'allow', error: guard.reason || null },
+          url: snapshot?.url || null,
         });
 
         this._debug('guard', {
@@ -2540,7 +2725,26 @@ export class NaviBrowserAgent {
           // Narrator must never block the agent loop.
         }
 
+        this._runner.enterExecute(action);
         const result = await this._performAction(action);
+        if (result?.ok) {
+          this._runner.actionCompleted(action, {
+            effect: result.effect || null,
+            ok: true,
+          });
+        } else {
+          this._runner.actionFailed(action, {
+            effect: result?.effect || null,
+            ok: false,
+            error: result?.error || null,
+          });
+        }
+        this._logStep('act', {
+          action,
+          result,
+          url: snapshot?.url || null,
+          durationMs: Date.now() - stepStartMs,
+        });
         if (result?.ok && this._isSearchSubmitAction(action, snapshot)) {
           await sleep(SEARCH_SETTLE_MS);
         }
@@ -2589,6 +2793,24 @@ export class NaviBrowserAgent {
         // hand, so it is taken here.
         const afterSnapshot = await this._snapshotWhenReady('elements', { quiet: true });
         const postEval = evaluateActionResult(action, result, snapshot, afterSnapshot);
+        if (postEval.recovery?.needsStrategy) {
+          this._runner.verificationFailed(action, {
+            impact: postEval.impact,
+            effect: result?.effect || null,
+          });
+        } else {
+          this._runner.verificationPassed(action, {
+            impact: postEval.impact,
+            effect: result?.effect || null,
+          });
+        }
+        this._logStep('verify', {
+          action,
+          result,
+          postEval,
+          url: snapshot?.url || null,
+          durationMs: Date.now() - stepStartMs,
+        });
 
         // History is recorded before the after-snapshot exists. Patch `changed`
         // when the page clearly moved so the planner does not see "SANS EFFET"
@@ -2648,13 +2870,34 @@ export class NaviBrowserAgent {
           const targetEl = (snapshot.elements || []).find(
             (el) => String(el?.ref) === String(action?.ref)
           );
-          const recovery = suggestRecovery(action, result, afterSnapshot || snapshot, {
-            history: this._history,
-            attemptCount,
-            guardReason: guard.reason || null,
-            targetHref: targetEl?.href || null,
-            pageUrl: snapshot.url || pageUrl,
-            coveredNavigateTried: !!this._coveredNavigateTried,
+          const fingerprint =
+            targetEl?.fingerprint ||
+            this._worldModel.getElementByRef(action?.ref)?.fingerprint ||
+            null;
+          const recovery = this._recoveryManager.suggest(
+            action,
+            result,
+            afterSnapshot || snapshot,
+            {
+              history: this._history,
+              attemptCount,
+              guardReason: guard.reason || null,
+              targetHref: targetEl?.href || null,
+              pageUrl: snapshot.url || pageUrl,
+              fingerprint,
+              coveredNavigateTried: !!this._coveredNavigateTried,
+            }
+          );
+
+          if (recovery?.strategy) {
+            this._runner.recoveryStarted(recovery.strategy);
+          }
+          this._logStep('recover', {
+            action,
+            result,
+            postEval,
+            url: snapshot?.url || null,
+            durationMs: Date.now() - stepStartMs,
           });
 
           this._debug('recovery', {
@@ -2662,6 +2905,7 @@ export class NaviBrowserAgent {
             reason: postEval.recovery.reason,
             strategy: recovery?.strategy || null,
             attempt: attemptCount,
+            escalated: !!recovery?.escalated,
           });
 
           // EVERY BRANCH HERE `continue`s. `_runLoop` is a while loop, so a
@@ -2805,12 +3049,23 @@ export class NaviBrowserAgent {
       if (this._status === 'running') {
         this._setStatus(this._stopped ? 'stopped' : 'done', this._lastMessage);
       }
+      if (this._stopped) {
+        this._runner.cancel(this._lastMessage);
+      } else if (['done'].includes(this._status)) {
+        this._runner.complete(this._lastMessage);
+        this._logStep('done', { url: this._lastSnapshot?.url || null });
+      } else if (['error', 'stuck', 'blocked', 'budget', 'refused'].includes(this._status)) {
+        this._runner.fail(this._lastMessage);
+        this._logStep('error', { url: this._lastSnapshot?.url || null });
+      }
+      setAgentRunning(false);
       this._debug('loop_end', {
         status: this._status,
         steps: this._steps,
         goalSteps: this._goalSteps,
         recoverySteps: this._recoverySteps,
         budget: this.stepBudget,
+        runnerPhase: this._runner.phase,
       });
     }
 
