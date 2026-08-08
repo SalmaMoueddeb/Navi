@@ -95,6 +95,22 @@ const LIGHT_GAME = {
   glassDense: SURFACES.light.glassStrong,
   glassSoft: SURFACES.light.glassSoft,
   glassBorder: SURFACES.light.glassBorder,
+
+  // THE PLAY SURFACES — thinner than any tier the app has.
+  //
+  // The app's lightest glass is 0.58 white, which is right for a card holding a
+  // paragraph and wrong for the arenas: those are big rectangles covering most
+  // of the screen, and at 0.58 they read as solid white panels that hide the
+  // ambient ground and the drifting glows behind them entirely. The whole point
+  // of putting the games on the app's background was to see it.
+  //
+  // SAFE FOR CONTRAST, and not by luck. Every ink tier in this file was checked
+  // against `bg` — the ground's DARKEST stop — and glass only ever lightens
+  // what is behind it. Thinning the glass moves the surface toward `bg`, i.e.
+  // toward the value the checks already assert against, so it cannot take a
+  // pair below its measured ratio. Alpha 0 would be the checked baseline.
+  veil: 'rgba(255, 255, 255, 0.30)',
+  veilBorder: 'rgba(255, 255, 255, 0.55)',
   // Tinted chips: the timer pill and the Skip button.
   pillBg: 'rgba(24, 119, 242, 0.10)',
   skipBg: SURFACES.light.glassSoft,
@@ -203,6 +219,12 @@ const DARK_GAME = {
   glassDense: SURFACES.dark.glassStrong,
   glassSoft: SURFACES.dark.glassSoft,
   glassBorder: SURFACES.dark.glassBorder,
+
+  // The same thinning, on the dark scheme's much smaller numbers — a dark
+  // panel's glass is a 0.05–0.12 light wash, so the arena's is 0.04 and the
+  // border does the edge-finding, exactly as it does for the other tiers.
+  veil: 'rgba(255, 255, 255, 0.04)',
+  veilBorder: 'rgba(255, 255, 255, 0.11)',
   pillBg: 'rgba(91, 140, 255, 0.18)',
   skipBg: 'rgba(255, 255, 255, 0.10)',
 

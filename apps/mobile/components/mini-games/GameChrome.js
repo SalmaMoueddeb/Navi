@@ -21,7 +21,7 @@
 
 import { MaterialIcons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import {
   Animated,
   Easing,
@@ -32,8 +32,10 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { NaviRadii } from '@/constants/naviDesignSystem';
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import NaviScreenBackground from '../ui/NaviScreenBackground';
-import { COLORS, GRADIENTS } from './theme';
+import { COLORS, GRADIENTS, gameTheme } from './theme';
 
 /**
  * The two soft blobs drifting behind every screen.
@@ -73,15 +75,117 @@ export function ScreenBackground({ children }) {
  */
 export function Medallion({ icon, size = 120, iconSize = 52, radius, children }) {
   return (
-    <View style={[s.medallion, { width: size, height: size, borderRadius: radius ?? size / 2 }]}>
+    <GlassCard
+      radius={radius ?? size / 2}
+      style={[s.medallion, { width: size, height: size }]}
+    >
       <MaterialIcons name={icon} size={iconSize} color={COLORS.c2} />
       {children}
-    </View>
+    </GlassCard>
   );
 }
 
-export function GlassCard({ children, style, dense }) {
-  return <View style={[s.glassCard, dense && s.glassCardDense, style]}>{children}</View>;
+/**
+ * THE APP'S GLASS MATERIAL, on the games' own layout box.
+ *
+ * The fill and the border used to be the light scheme's `rgba` literals baked
+ * into a StyleSheet, which is wrong in two ways next to the real thing: the
+ * border was a hardcoded `1` where every panel in the app uses
+ * `hairlineWidth * 2` (a visibly finer line on a 3x screen), and the fill could
+ * not invert — in dark mode the games laid a translucent WHITE smear over a
+ * dark page. Both now come from `tokens.surfaces`, the same source
+ * `components/ui/GlassCard` reads.
+ *
+ * WHY THIS IS NOT JUST `<AppGlassCard>`. That component nests its children in
+ * its own content view. The games style the card AS the content container —
+ * `s.footer` carries `alignItems` and `gap`, `s.helpCard` too — and those props
+ * would land on the outer box, where `gap` has one child to space and
+ * `alignItems` un-stretches it. The layouts would quietly go wrong in a way no
+ * lint or bundle catches. So this takes the material and leaves the structure.
+ *
+ * What that costs: no blur on iOS. On Android nothing, because `GlassCard`
+ * deliberately does not blur over the ambient ground either — its own comment
+ * explains why (a smooth gradient blurred and tinted are near-identical, and
+ * the frame budget is better spent elsewhere).
+ */
+/**
+ * THE APP'S TYPEFACES, on the games' own sizes.
+ *
+ * There was not one `fontFamily` in this whole folder — every word in the games
+ * rendered in the system face while the rest of the app is Sora and Manrope.
+ * That is the single loudest reason the games read as a different product; a
+ * panel tint is subtle next to a different alphabet.
+ *
+ * SIZES ARE DELIBERATELY NOT TOUCHED. `buildNaviType` carries size and line
+ * height as well as family, and adopting it wholesale would move the hero from
+ * 30 to 27 and reflow every screen — a change I cannot check without seeing it
+ * render. Taking only the family gets the app's identity with no layout risk.
+ *
+ * It also picks up the accessibility profiles for free: a user on OpenDyslexic
+ * gets it in the games too, because `tokens.fonts` is what switches.
+ */
+function useGameFonts() {
+  const { tokens } = useNaviTheme();
+  return useMemo(
+    () => ({
+      // Sora — headings, numerals, anything that behaves like a label.
+      display: { fontFamily: tokens.fonts.displaySemibold },
+      displayBold: { fontFamily: tokens.fonts.displayBold },
+      // Manrope — prose the player actually reads.
+      body: { fontFamily: tokens.fonts.regular },
+      bodyBold: { fontFamily: tokens.fonts.bold },
+    }),
+    [tokens.fonts]
+  );
+}
+
+/**
+ * `depth` — how much of the ground shows through.
+ *
+ *   veil   the arenas. Thinner than anything the app has; see `theme.veil`.
+ *   soft   the DEFAULT here, and deliberately one tier below the app's.
+ *   base   the app's standard card, for a panel that has to hold its own.
+ *
+ * WHY THE DEFAULT IS `soft` AND NOT `base`. The games are the one place where
+ * the background is the point — they are the first thing a new user sees, and
+ * the app's ambient ground with its drifting glows is most of what says "this
+ * is Navi". At the app's 0.66 the panels covered it. A card in Compte sits
+ * alone on the ground and can afford to be opaque; a game screen is mostly
+ * panel, so the same alpha adds up to a white screen.
+ */
+const DEPTHS = {
+  veil: { fill: 'veil', border: 'veilBorder' },
+  soft: { fill: 'glassSoft', border: 'glassSoftBorder' },
+  base: { fill: 'glass', border: 'glassBorder' },
+};
+
+export function GlassCard({ children, style, depth = 'soft', radius = NaviRadii.lg }) {
+  const { tokens } = useNaviTheme();
+  const spec = DEPTHS[depth] || DEPTHS.soft;
+
+  // `veil` is the games' own tier and lives in their palette; the rest are the
+  // app's and come off `tokens.surfaces`, so a card here and a card in Compte
+  // cannot drift. Both are picked by the SAME scheme — `tokens.scheme` — which
+  // is what stops the two halves disagreeing in dark mode.
+  const game = gameTheme(tokens.scheme);
+  const fill = depth === 'veil' ? game.veil : tokens.surfaces[spec.fill];
+  const border = depth === 'veil' ? game.veilBorder : tokens.surfaces[spec.border];
+
+  return (
+    <View
+      style={[
+        {
+          backgroundColor: fill,
+          borderColor: border,
+          borderWidth: StyleSheet.hairlineWidth * 2,
+          borderRadius: radius,
+        },
+        style,
+      ]}
+    >
+      {children}
+    </View>
+  );
 }
 
 /**
@@ -92,18 +196,19 @@ export function GlassCard({ children, style, dense }) {
  * leave a measurement is being tested, not asked.
  */
 export function TopBar({ label, timerText, timerIcon = 'timer', onSkip }) {
+  const type = useGameFonts();
   return (
     <View style={s.topbar}>
       <View style={s.timerPill}>
         <MaterialIcons name={timerIcon} size={16} color={COLORS.c2} />
-        <Text style={s.timerText}>{timerText}</Text>
+        <Text style={[s.timerText, type.displayBold]}>{timerText}</Text>
       </View>
-      <Text style={s.topbarLabel} numberOfLines={1}>
+      <Text style={[s.topbarLabel, type.display]} numberOfLines={1}>
         {label}
       </Text>
       {onSkip ? (
         <Pressable onPress={onSkip} style={s.skipBtn} hitSlop={8} accessibilityRole="button" accessibilityLabel="Passer ce défi">
-          <Text style={s.skipBtnText}>Passer</Text>
+          <Text style={[s.skipBtnText, type.bodyBold]}>Passer</Text>
           <MaterialIcons name="chevron-right" size={16} color={COLORS.inkBody} />
         </Pressable>
       ) : (
@@ -128,6 +233,7 @@ export function TopBar({ label, timerText, timerIcon = 'timer', onSkip }) {
  * tells a deuteranopic player nothing.
  */
 export function Footer({ label, value, dotColor }) {
+  const type = useGameFonts();
   const pulse = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
@@ -143,17 +249,18 @@ export function Footer({ label, value, dotColor }) {
   }, [pulse, dotColor]);
 
   return (
-    <GlassCard style={s.footer}>
-      <Text style={s.footerLabel}>{label}</Text>
+    <GlassCard style={s.footer} radius={NaviRadii.md}>
+      <Text style={[s.footerLabel, type.bodyBold]}>{label}</Text>
       <View style={s.footerValueRow}>
         {dotColor ? <Animated.View style={[s.footerDot, { backgroundColor: dotColor, opacity: pulse }]} /> : null}
-        <Text style={s.footerValue}>{value}</Text>
+        <Text style={[s.footerValue, type.displayBold]}>{value}</Text>
       </View>
     </GlassCard>
   );
 }
 
 export function PrimaryButton({ children, onPress, disabled, icon, stretch }) {
+  const type = useGameFonts();
   return (
     <Pressable
       onPress={onPress}
@@ -162,7 +269,7 @@ export function PrimaryButton({ children, onPress, disabled, icon, stretch }) {
       style={({ pressed }) => [s.primaryBtnWrap, stretch && s.stretch, pressed && s.pressedScale]}
     >
       <LinearGradient colors={GRADIENTS.primaryButton} style={[s.primaryBtn, disabled && s.disabled]}>
-        <Text style={s.primaryBtnText}>{children}</Text>
+        <Text style={[s.primaryBtnText, type.bodyBold]}>{children}</Text>
         {icon ? <MaterialIcons name={icon} size={20} color="#fff" /> : null}
       </LinearGradient>
     </Pressable>
@@ -170,13 +277,14 @@ export function PrimaryButton({ children, onPress, disabled, icon, stretch }) {
 }
 
 export function SecondaryButton({ children, onPress, stretch }) {
+  const type = useGameFonts();
   return (
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
       style={({ pressed }) => [s.secondaryBtn, stretch && s.stretch, pressed && s.pressedScale]}
     >
-      <Text style={s.secondaryBtnText}>{children}</Text>
+      <Text style={[s.secondaryBtnText, type.bodyBold]}>{children}</Text>
     </Pressable>
   );
 }
@@ -184,21 +292,9 @@ export function SecondaryButton({ children, onPress, stretch }) {
 const s = StyleSheet.create({
   fill: { flex: 1 },
 
-  medallion: {
-    backgroundColor: COLORS.glass,
-    borderWidth: 1,
-    borderColor: COLORS.glassBorder,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  glassCard: {
-    backgroundColor: COLORS.glass,
-    borderWidth: 1,
-    borderColor: COLORS.glassBorder,
-    borderRadius: 24,
-  },
-  glassCardDense: { backgroundColor: COLORS.glassDense },
+  // Fill, border and radius now come from `GlassCard` — only the layout is
+  // left here, so a medallion cannot drift from every other panel again.
+  medallion: { alignItems: 'center', justifyContent: 'center' },
 
   topbar: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 16, paddingTop: 10, paddingBottom: 8, gap: 8 },
   topbarLabel: { flex: 1, textAlign: 'center', fontSize: 16, fontWeight: '700', color: COLORS.ink },
@@ -209,7 +305,7 @@ const s = StyleSheet.create({
   // Keeps the title optically centred on screens with no way out.
   skipSpacer: { width: 62 },
 
-  footer: { marginHorizontal: 20, marginBottom: 6, paddingVertical: 12, paddingHorizontal: 16, alignItems: 'center', gap: 2, borderRadius: 20 },
+  footer: { marginHorizontal: 20, marginBottom: 6, paddingVertical: 12, paddingHorizontal: 16, alignItems: 'center', gap: 2 },
   footerLabel: { fontSize: 10, fontWeight: '700', letterSpacing: 0.5, textTransform: 'uppercase', color: COLORS.inkMuted },
   footerValueRow: { flexDirection: 'row', alignItems: 'center', gap: 7 },
   footerDot: { width: 8, height: 8, borderRadius: 4 },

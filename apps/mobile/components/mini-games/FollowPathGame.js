@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, PanResponder, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, Path, Polyline } from 'react-native-svg';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import NaviOrb from '../ui/NaviOrb';
 import { computeFollowPathMetrics, sampleGuidePath } from './calculations/followPathCalculations';
 import { Footer, GlassCard, Medallion, PrimaryButton, ScreenBackground, TopBar } from './GameChrome';
@@ -263,7 +264,7 @@ export default function FollowPathGame({ onFinish }) {
           <Text style={s.hintText}>Fais glisser le point le long de la ligne sans t’arrêter.</Text>
         </GlassCard>
 
-        <GlassCard style={s.arena}>
+        <GlassCard style={s.arena} depth="veil">
           <View
             style={StyleSheet.absoluteFill}
             onLayout={(e) => setArenaSize({ width: e.nativeEvent.layout.width, height: e.nativeEvent.layout.height })}
@@ -337,7 +338,7 @@ const s = StyleSheet.create({
   playWrap: { flex: 1, paddingHorizontal: 20, paddingBottom: 14, gap: 12 },
   hintBar: { paddingVertical: 9, paddingHorizontal: 14, borderRadius: 999 },
   hintText: { textAlign: 'center', fontSize: 13, fontWeight: '500', color: COLORS.inkBody },
-  arena: { flex: 1, borderRadius: 36, overflow: 'hidden' },
+  arena: { flex: 1, borderRadius: NaviRadii.xl, overflow: 'hidden' },
   // A RUNNER_R*2 box centred on the touch point, exactly as before — the orb is
   // centred inside it and allowed to overflow, so `placeRunner`'s arithmetic and
   // every hit test stay in the units the metrics were calibrated in.

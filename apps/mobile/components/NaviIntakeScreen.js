@@ -30,6 +30,7 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useVoiceStatus } from '@/hooks/useVoiceStatus';
 import NaviMessageBubble from './NaviMessageBubble';
 import naviVoice from './NaviVoice';
 import GlassCard from './ui/GlassCard';
@@ -139,11 +140,29 @@ export default function NaviIntakeScreen() {
     return () => clearTimeout(timer);
   }, [keyboardHeight]);
 
-  // One orb, four states, driven by what the screen already knows. The design
-  // makes the orb the primary status channel — but it is never the only one:
-  // the word beside it says the same thing.
-  const orbMode = isTyping ? 'thinking' : mood === 'happy' ? 'speaking' : mood === 'thinking' ? 'thinking' : 'idle';
-  const orbStatus = isTyping ? 'écrit…' : 'Ici, tranquillement';
+  // One orb, four states. The design makes the orb the primary status channel —
+  // but it is never the only one: the word beside it says the same thing.
+  //
+  // THE MICROPHONE OUTRANKS THE TEXT STATE, and the order matters. This used to
+  // read only `isTyping`/`mood`, which are about the CHAT — so while you were
+  // actually speaking to Navi the orb on the screen you were speaking to sat
+  // idle, while the floating mic two centimetres away pinged away listening.
+  // Two orbs, same app, disagreeing about whether anyone was listening.
+  //
+  // Voice is live hardware state and wins whenever it is saying anything at
+  // all; `idle` on the bus means "the mic has nothing to report", which is
+  // where the chat's own reading takes over.
+  const voiceStatus = useVoiceStatus();
+  const chatMode = isTyping ? 'thinking' : mood === 'happy' ? 'speaking' : mood === 'thinking' ? 'thinking' : 'idle';
+  const orbMode = voiceStatus !== 'idle' ? voiceStatus : chatMode;
+  const orbStatus =
+    voiceStatus === 'listening'
+      ? 'Je t’écoute…'
+      : voiceStatus === 'speaking'
+        ? 'Je réponds…'
+        : isTyping
+          ? 'écrit…'
+          : 'Ici, tranquillement';
   const canSend = Boolean(inputText.trim() || attachedImage);
 
   /**

@@ -5,6 +5,7 @@ import { computePatternDetectiveMetrics } from './calculations/patternDetectiveC
 import { computeReadingChallengeMetrics } from './calculations/readingChallengeCalculations';
 import { ROUNDS, VB, shapeAt } from './calculations/visualChallengeRounds';
 import { Footer, GlassCard, Medallion, PrimaryButton, ScreenBackground, TopBar } from './GameChrome';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import { COLORS } from './theme';
 
 // Two tiers per colour — `fill` for the shapes, `text` for the words that name
@@ -244,7 +245,7 @@ export default function VisualChallengeGame({ onFinish }) {
       <TopBar label="Défi visuel" timerText={elapsedText} timerIcon="search" onSkip={() => report(false)} />
 
       <View style={s.searchWrap}>
-        <GlassCard style={s.arena}>
+        <GlassCard style={s.arena} depth="veil">
           <View style={s.arenaHeader} pointerEvents="none">
             <Text style={s.arenaMeta}>
               Manche {roundIndex + 1}/{ROUNDS.length}
@@ -295,7 +296,7 @@ const s = StyleSheet.create({
   introText: { textAlign: 'center', fontSize: 14, fontWeight: '500', color: COLORS.inkBody, lineHeight: 21 },
 
   readingWrap: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 22, paddingHorizontal: 24 },
-  sentenceCard: { padding: 22, borderRadius: 22 },
+  sentenceCard: { padding: 22, borderRadius: NaviRadii.lg },
   sentence: { fontSize: 17, lineHeight: 27, fontWeight: '600', color: COLORS.ink, textAlign: 'center' },
 
   searchWrap: { flex: 1, paddingHorizontal: 20, paddingBottom: 14 },
