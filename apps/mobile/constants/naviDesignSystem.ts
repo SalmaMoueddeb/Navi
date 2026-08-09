@@ -44,6 +44,20 @@ export const NaviGradients = {
   ],
 };
 
+/**
+ * The corner-radius scale every screen should draw from instead of inventing
+ * its own number. Named after the compte.js redesign, where these values were
+ * chosen first and everything else in the app has been drifting since.
+ */
+export const NaviRadii = {
+  pill: 999,  // chips, choice pills, avatars
+  badge: 11,  // small gradient icon badges (~32px box)
+  sm: 14,     // inputs, small controls
+  md: 18,     // buttons, secondary rows/cards
+  lg: 22,     // standard content cards
+  xl: 26,     // hero / profile / floating cards
+};
+
 export const NaviShadows = {
   etherealOrb: {
     shadowColor: LIGHT.primary,

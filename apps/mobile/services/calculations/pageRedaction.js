@@ -208,9 +208,62 @@ function containsSensitiveMarkup(html) {
   return false;
 }
 
+/**
+ * Is there anything on this page for Agent 6 to read?
+ *
+ * WHY THE DEVICE ASKS THIS AT ALL. A WebView answers a snapshot the moment its
+ * injected script is up, and on a single-page app that is before the DOM has
+ * anything in it. An analysis of fnac.com went out carrying a bare
+ * `<div id="root">`, was refused, and — because the refusal arrived as a 502,
+ * which `naviApi` retries — was re-sent twice more. It still cost one of the
+ * four analyses a session gets, so a page that had not loaded yet spent budget
+ * belonging to pages that had.
+ *
+ * MIRRORS Agent 6's `admission_error`, the same way `containsSensitiveMarkup`
+ * mirrors a server-side rule: the device must be able to refuse without asking,
+ * and the server must refuse without trusting.
+ *
+ * DELIBERATELY LOOSER THAN THE SERVER. Being stricter here would silently drop
+ * pages that are perfectly analysable, and nothing would report it. Being looser
+ * costs at worst one 422, which is cheap and visible. So this answers "is there
+ * literally nothing here", not "would the analysis be good".
+ */
+function hasAnalysableContent(html) {
+  if (typeof html !== 'string' || !html.trim()) return false;
+
+  // A title with actual characters in it. `<title></title>` is what a shell
+  // page has.
+  if (/<title\b[^>]*>\s*\S[\s\S]*?<\/title\s*>/i.test(html)) return true;
+
+  // Any heading or paragraph carrying text.
+  if (/<(h[1-3]|p)\b[^>]*>\s*\S/i.test(html)) return true;
+
+  // `parse_html` keeps a form only once it has a named field, but a form with
+  // any field at all is a page that has rendered something.
+  if (/<form\b/i.test(html) && /<(input|select|textarea)\b/i.test(html)) return true;
+
+  // Interactive elements, matching the scraper's own bar: it drops anchors and
+  // buttons whose text is 2 characters or shorter.
+  const interactive = /<(button|a)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi;
+  let match = interactive.exec(html);
+  while (match) {
+    const text = String(match[2] || '')
+      .replace(/<[^>]*>/g, '')
+      .trim();
+    if (text.length > 2) {
+      interactive.lastIndex = 0;
+      return true;
+    }
+    match = interactive.exec(html);
+  }
+
+  return false;
+}
+
 module.exports = {
   redactPageHtml,
   containsSensitiveMarkup,
+  hasAnalysableContent,
   MAX_HTML_CHARS,
   DROPPED_ELEMENTS,
   SENSITIVE_FIELD_PATTERNS,

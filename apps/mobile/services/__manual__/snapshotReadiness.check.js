@@ -143,6 +143,143 @@ async function main() {
     assert.ok(page.state.attempts > 1, 'should have retried before giving up');
   });
 
+  await check('a page that already returned 503 is not waited out', async () => {
+    // THE 16 WASTED SECONDS. In the run that prompted this, a product page came
+    // back HTTP 503, the script never loaded, and the agent made ten identical
+    // silent attempts before giving up and blaming its own script. The host knew
+    // the status the whole time; the agent had no way to hear about it.
+    //
+    // Silence is only ambiguous while the page might still be loading. Once the
+    // load has FAILED, the retry policy is buying nothing.
+    const page = fakePage({ becomesReadyAtMs: Infinity });
+    const snapshot = await waitForSnapshot({
+      ...page,
+      isPageDead: () => 'http_503',
+    });
+
+    assert.strictEqual(snapshot, null);
+    assert.strictEqual(page.state.attempts, 0, 'must not ask a page that already failed');
+    assert.strictEqual(page.now(), 0, 'must not spend any of the budget');
+  });
+
+  await check('a load that fails mid-wait stops the retries there', async () => {
+    // The navigation is still in flight when the first attempt goes out, so the
+    // failure can land after the loop has started. Checked at the top of every
+    // pass rather than once, for exactly this.
+    const page = fakePage({ becomesReadyAtMs: Infinity });
+    let failed = false;
+    const snapshot = await waitForSnapshot({
+      ...page,
+      isPageDead: () => failed,
+      attempt: async (timeoutMs) => {
+        const result = await page.attempt(timeoutMs);
+        if (page.state.attempts >= 2) failed = true;
+        return result;
+      },
+    });
+
+    assert.strictEqual(snapshot, null);
+    assert.strictEqual(page.state.attempts, 2, 'should stop as soon as the load fails');
+    assert.ok(page.now() < READY_BUDGET_MS, 'must not run the budget out');
+  });
+
+  await check('a healthy page is unaffected by the dead-page check', async () => {
+    // The regression that matters in the other direction: a working page must
+    // not be abandoned because the predicate is present.
+    const page = fakePage({ becomesReadyAtMs: 2000 });
+    const snapshot = await waitForSnapshot({ ...page, isPageDead: () => false });
+    assert.ok(snapshot, 'a page that comes up must still be read');
+  });
+
+  await check('the dead-page outcome is reported for the log', async () => {
+    // `snapshot_wait{outcome:"page_unavailable"}` is what replaces ten lines of
+    // `outcome:"silence"` in the trace.
+    const page = fakePage({ becomesReadyAtMs: Infinity });
+    const outcomes = [];
+    await waitForSnapshot({
+      ...page,
+      isPageDead: () => 'http_503',
+      onAttempt: ({ outcome, error }) => outcomes.push([outcome, error]),
+    });
+
+    assert.deepStrictEqual(outcomes, [['page_unavailable', 'http_503']]);
+  });
+
+  // --- waiting for CONTENT, not merely for an answer -----------------------
+  //
+  // A single-page app answers a snapshot the moment `injectedJavaScript` has
+  // run, which is before its DOM has anything in it. For the element loop that
+  // is fine — an empty element list is a real observation the planner acts on.
+  // For Agent 6 it is not: an empty page is refused server-side, and on the
+  // fnac.com run that refusal cost one of the four analyses the session is
+  // allowed — and was retried twice, because it arrived as a 502.
+  //
+  // So the analysis path passes `isUsable` and keeps waiting, inside the SAME
+  // budget, until the page has something in it.
+
+  /** A page whose script answers at 0ms but whose DOM fills in later. */
+  function hydratingPage({ hasContentAtMs }) {
+    let clock = 0;
+    return {
+      state: { attempts: 0 },
+      now: () => clock,
+      sleep: (ms) => {
+        clock += ms;
+        return Promise.resolve();
+      },
+      attempt: function attemptFn(timeoutMs) {
+        this.state.attempts += 1;
+        // The script is up from the start: it always answers, immediately.
+        return Promise.resolve(
+          clock >= hasContentAtMs
+            ? { url: 'https://www.fnac.com/', html: '<h1>PC gamer</h1>', elements: [{ ref: '7' }] }
+            : { url: 'https://www.fnac.com/', html: '<div id="root"></div>', elements: [] }
+        );
+      },
+    };
+  }
+
+  await check('the analysis path waits for a hydrating page to have content', async () => {
+    const page = hydratingPage({ hasContentAtMs: 1200 });
+    const snapshot = await waitForSnapshot({
+      attempt: page.attempt.bind(page),
+      now: page.now,
+      sleep: page.sleep,
+      isUsable: (snap) => /<h1|<p\b|<title/i.test(String(snap && snap.html)),
+    });
+
+    assert.ok(snapshot, 'must eventually get the hydrated page');
+    assert.ok(/PC gamer/.test(snapshot.html), 'must be the page WITH content');
+    assert.ok(page.state.attempts > 1, 'must have waited rather than taken the shell');
+  });
+
+  await check('a page that never fills in gives up bounded, not forever', async () => {
+    const page = hydratingPage({ hasContentAtMs: Infinity });
+    const snapshot = await waitForSnapshot({
+      attempt: page.attempt.bind(page),
+      now: page.now,
+      sleep: page.sleep,
+      isUsable: (snap) => /<h1|<p\b|<title/i.test(String(snap && snap.html)),
+    });
+
+    assert.strictEqual(snapshot, null, 'must not hang on a page that stays empty');
+    assert.ok(page.now() <= READY_BUDGET_MS + READY_RETRY_MS, 'must respect the budget');
+  });
+
+  await check('without isUsable, an empty answer is still accepted', async () => {
+    // The element loop must keep its existing behaviour exactly: an empty
+    // element list is a real observation, not a reason to wait 15 seconds.
+    const page = hydratingPage({ hasContentAtMs: Infinity });
+    const snapshot = await waitForSnapshot({
+      attempt: page.attempt.bind(page),
+      now: page.now,
+      sleep: page.sleep,
+    });
+
+    assert.ok(snapshot, 'the default path must not have become stricter');
+    assert.strictEqual(page.state.attempts, 1);
+  });
+
   console.log(`\n${checks} checks passed.`);
 }
 

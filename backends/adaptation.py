@@ -1,16 +1,9 @@
 """
 Deciding whether to ASK the user to change the interface.
 
-The rule this module exists to enforce: profiling proposes, the user disposes.
-Nothing here writes `user_profiles.adaptation`. It writes a proposal, and the
-proposal changes nothing until it is answered — unless the user has explicitly
-chosen `adaptationMode: "auto"`, which is them answering in advance.
-
-Mirrors `apps/mobile/services/calculations/localAdaptation.js`. The client
-derives the same adaptation on-device from the mini-games so it can adapt
-before it has an account; this is the same logic over the fuller evidence the
-server can see. They must agree, or the interface changes for no reason the
-user caused the moment the first sync lands.
+Profiling proposes (layer 1: metadata.proposed_adaptation with suggestions);
+the user disposes (layer 2: user_profiles.adaptation) — unless adaptationMode
+is "auto".
 """
 
 from datetime import datetime, timezone
@@ -26,7 +19,14 @@ MOTOR_PRECISION_LOW = 0.6
 MOTOR_PRECISION_VERY_LOW = 0.4
 TREMOR_HIGH = 0.35
 TREMOR_VERY_HIGH = 0.6
-DETAIL_AFFINITY_LOW = 0.4
+TOUCH_ACCURACY_LOW = 0.6
+TOUCH_ACCURACY_VERY_LOW = 0.4
+MISTAP_HIGH = 0.45
+MISTAP_VERY_HIGH = 0.7
+ZOOM_HIGH = 0.4
+HESITATION_HIGH = 0.45
+REACTION_SLOW_MS = 800
+REACTION_VERY_SLOW_MS = 1400
 
 BASE_TOUCH_TARGET = 44
 
@@ -38,40 +38,83 @@ def _value(capabilities: list[dict], name: str) -> Optional[float]:
     return None
 
 
-def derive_adaptation(capabilities: list[dict]) -> Optional[dict]:
-    """
-    Capability rows -> an adaptation, or None.
+def _string_value(capabilities: list[dict], name: str) -> Optional[str]:
+    for row in capabilities:
+        if row.get("name") == name and isinstance(row.get("value"), str):
+            return row["value"]
+    return None
 
-    Only ever makes things easier to operate: bigger targets, bigger text, more
-    contrast, less motion. Nothing here can shrink anything, so a misread of the
-    evidence can never leave the app harder to use than the accessible default.
-    """
+
+def derive_adaptation(capabilities: list[dict]) -> Optional[dict]:
+    """Capability rows -> an adaptation, or None. Conservative: only easier."""
     changes: dict = {}
     reasons: list[str] = []
 
     reading_comfort = _value(capabilities, "reading_comfort")
     motor_precision = _value(capabilities, "motor_precision")
     tremor_index = _value(capabilities, "tremor_index")
-    detail_affinity = _value(capabilities, "detail_processing_affinity")
+    touch_accuracy = _value(capabilities, "touch_accuracy")
+    reaction_ms = _value(capabilities, "reaction_time_ms")
+    mistap_rate = _value(capabilities, "mistap_rate")
+    zoom_rate = _value(capabilities, "zoom_rate")
+    zoom_reliance = _value(capabilities, "visual_zoom_reliance")
+    hesitation_rate = _value(capabilities, "hesitation_rate")
 
     if reading_comfort is not None and reading_comfort < READING_COMFORT_LOW:
-        changes["fontScale"] = 1.45 if reading_comfort < READING_COMFORT_VERY_LOW else 1.25
+        changes["fontScale"] = (
+            1.45 if reading_comfort < READING_COMFORT_VERY_LOW else 1.25
+        )
         reasons.append("lecture plus confortable en plus grand")
+
+    zoom_signal = max(zoom_rate or 0.0, zoom_reliance or 0.0)
+    if zoom_signal >= ZOOM_HIGH:
+        changes["fontScale"] = max(
+            changes.get("fontScale") or 1.0, 1.45 if zoom_signal >= 0.7 else 1.25
+        )
+        if not any("lecture" in r for r in reasons):
+            reasons.append("texte plus grand (zoom fréquent)")
 
     touch_target = BASE_TOUCH_TARGET
     if motor_precision is not None and motor_precision < MOTOR_PRECISION_LOW:
-        touch_target = max(touch_target, 60 if motor_precision < MOTOR_PRECISION_VERY_LOW else 52)
+        touch_target = max(
+            touch_target, 60 if motor_precision < MOTOR_PRECISION_VERY_LOW else 52
+        )
         reasons.append("cibles plus grandes")
     if tremor_index is not None and tremor_index > TREMOR_HIGH:
-        touch_target = max(touch_target, 60 if tremor_index > TREMOR_VERY_HIGH else 56)
+        touch_target = max(
+            touch_target, 60 if tremor_index > TREMOR_VERY_HIGH else 56
+        )
         changes["reduceMotion"] = True
         reasons.append("moins d’animations")
+    if touch_accuracy is not None and touch_accuracy < TOUCH_ACCURACY_LOW:
+        touch_target = max(
+            touch_target, 60 if touch_accuracy < TOUCH_ACCURACY_VERY_LOW else 52
+        )
+        if "cibles plus grandes" not in reasons:
+            reasons.append("cibles plus grandes")
+    if mistap_rate is not None and mistap_rate >= MISTAP_HIGH:
+        touch_target = max(
+            touch_target, 60 if mistap_rate >= MISTAP_VERY_HIGH else 56
+        )
+        if "cibles plus grandes" not in reasons:
+            reasons.append("cibles plus grandes")
     if touch_target > BASE_TOUCH_TARGET:
         changes["minTouchTarget"] = touch_target
 
-    if detail_affinity is not None and detail_affinity < DETAIL_AFFINITY_LOW:
-        changes["contrast"] = "high"
-        reasons.append("contraste renforcé")
+    if (hesitation_rate is not None and hesitation_rate >= HESITATION_HIGH) or (
+        reaction_ms is not None and reaction_ms >= REACTION_SLOW_MS
+    ):
+        changes["pacing"] = "slow"
+        changes["reduceMotion"] = True
+        reasons.append("rythme plus lent")
+    if reaction_ms is not None and reaction_ms >= REACTION_VERY_SLOW_MS:
+        changes["fontScale"] = max(changes.get("fontScale") or 1.0, 1.25)
+
+    font_family = _string_value(capabilities, "font_family")
+    if font_family and font_family != "system":
+        changes["fontFamily"] = font_family
+        if not any("lecture" in r for r in reasons):
+            reasons.append("police de lecture")
 
     if not changes:
         return None
@@ -83,115 +126,84 @@ def derive_adaptation(capabilities: list[dict]) -> Optional[dict]:
     }
 
 
-# --- Agent 4's profile -> the same proposal shape ---------------------------
-
-# The rungs. `derive_adaptation` above, `localAdaptation.js` on the device and
-# this bridge all choose from these and nothing else. Agent 4's merge produces
-# continuous values; snapping them here is what stops the server proposing 1.31
-# when the phone already applied 1.25 and the text visibly reflowing on first
-# sync for no reason the user caused.
 FONT_SCALE_LADDER = (1.25, 1.45)
-READING_EFFORT_HIGH = 1.0 - READING_COMFORT_LOW          # 0.5
-READING_EFFORT_VERY_HIGH = 1.0 - READING_COMFORT_VERY_LOW  # 0.7
-
-# Tremor reaches this bridge already bucketed by `Agent4/parsers/user_state.py`,
-# so the buckets map back onto the sizes the rule-based path picks for the same
-# tremor readings.
+READING_EFFORT_HIGH = 1.0 - READING_COMFORT_LOW
+READING_EFFORT_VERY_HIGH = 1.0 - READING_COMFORT_VERY_LOW
 TOUCH_TARGET_FOR_BUCKET = {"large": 60, "medium": 56}
+GESTURE_PRECISION_LOW = MOTOR_PRECISION_LOW
+GESTURE_PRECISION_VERY_LOW = MOTOR_PRECISION_VERY_LOW
 
 
-def _field(handoff: Any, name: str) -> Optional[Any]:
-    """
-    One field's value from a ProfileHandoff, if it is safe to act on.
-
-    Locked fields are skipped: a lock means the user chose that value
-    explicitly, and proposing a change to it would be asking them to reconsider
-    a decision they already made.
-    """
+def _field_value(handoff: Any, name: str):
+    """Read an unlocked ProfileField value from a ProfileHandoff."""
+    if handoff is None:
+        return None
+    locks = getattr(handoff, "locks", None) or {}
+    if locks.get(name):
+        return None
     profile = getattr(handoff, "profile", None) or {}
-    entry = profile.get(name)
-    if entry is None:
+    field = profile.get(name)
+    if field is None:
         return None
-    if (getattr(handoff, "locks", None) or {}).get(name):
-        return None
-    return getattr(entry, "value", None)
-
-
-def _snap_font_scale(raw: Any) -> Optional[float]:
-    """Continuous font scale -> the nearest rung at or below it, or None."""
-    if not isinstance(raw, (int, float)):
-        return None
-    value = float(raw)
-    chosen = None
-    for rung in FONT_SCALE_LADDER:
-        if value >= rung - 0.05:
-            chosen = rung
-    return chosen
+    return getattr(field, "value", field if not hasattr(field, "value") else field.value)
 
 
 def handoff_to_proposal(handoff: Any) -> Optional[dict]:
-    """
-    Agent 4's merged profile -> the proposal shape the mobile app already reads.
-
-    Translates only the fields that map onto an adaptive token, and only ever in
-    the direction that makes the interface easier to operate. There is no path
-    through this function that can shrink a target, shrink text, lower contrast
-    or re-enable motion — a merge that went wrong can leave the interface
-    unchanged, never worse than the accessible default.
-
-    Returns None when nothing is worth proposing, matching `derive_adaptation`.
-    """
+    """Agent 4's merged profile -> the proposal shape the mobile app already reads."""
     if handoff is None:
         return None
 
     changes: dict = {}
     reasons: list[str] = []
 
-    # reading_effort is 1 - reading_comfort by construction in both parsers, so
-    # the same measurement lands on the same rung here as in the rule-based path.
-    font_scale = _snap_font_scale(_field(handoff, "font_scale"))
-    if font_scale is None:
-        effort = _field(handoff, "reading_effort")
-        if isinstance(effort, (int, float)) and float(effort) > READING_EFFORT_HIGH:
-            font_scale = 1.45 if float(effort) > READING_EFFORT_VERY_HIGH else 1.25
-    if font_scale:
-        changes["fontScale"] = font_scale
-        reasons.append("lecture plus confortable en plus grand")
+    reading_effort = _field_value(handoff, "reading_effort")
+    if isinstance(reading_effort, (int, float)):
+        if reading_effort >= READING_EFFORT_VERY_HIGH:
+            changes["fontScale"] = FONT_SCALE_LADDER[1]
+            reasons.append("lecture plus confortable en plus grand")
+        elif reading_effort >= READING_EFFORT_HIGH:
+            changes["fontScale"] = FONT_SCALE_LADDER[0]
+            reasons.append("lecture plus confortable en plus grand")
 
-    # Whichever motor signal asks for more wins, exactly as in derive_adaptation:
-    # an imprecise drag and an unsteady hand both mean "this target is too small",
-    # and taking the max stops one measurement quietly undoing the other.
+    gesture = _field_value(handoff, "gesture_precision")
     touch_target = BASE_TOUCH_TARGET
-
-    precision = _field(handoff, "gesture_precision")
-    if isinstance(precision, (int, float)) and float(precision) < MOTOR_PRECISION_LOW:
+    if isinstance(gesture, (int, float)) and gesture < GESTURE_PRECISION_LOW:
         touch_target = max(
-            touch_target, 60 if float(precision) < MOTOR_PRECISION_VERY_LOW else 52
+            touch_target, 60 if gesture < GESTURE_PRECISION_VERY_LOW else 52
         )
         reasons.append("cibles plus grandes")
 
-    bucket = _field(handoff, "touch_target")
-    if isinstance(bucket, str) and bucket in TOUCH_TARGET_FOR_BUCKET:
-        touch_target = max(touch_target, TOUCH_TARGET_FOR_BUCKET[bucket])
-        changes["reduceMotion"] = True
-        reasons.append("moins d’animations")
-
+    touch_bucket = _field_value(handoff, "touch_target")
+    if touch_bucket in TOUCH_TARGET_FOR_BUCKET:
+        touch_target = max(touch_target, TOUCH_TARGET_FOR_BUCKET[touch_bucket])
+        if "cibles plus grandes" not in reasons:
+            reasons.append("cibles plus grandes")
     if touch_target > BASE_TOUCH_TARGET:
         changes["minTouchTarget"] = touch_target
 
-    # visual_load is 1 - detail_processing_affinity, again by construction.
-    visual_load = _field(handoff, "visual_load")
-    if isinstance(visual_load, (int, float)) and float(visual_load) > (1.0 - DETAIL_AFFINITY_LOW):
-        changes["contrast"] = "high"
-        reasons.append("contraste renforcé")
-    elif _field(handoff, "contrast") == "high":
+    font = _field_value(handoff, "font_scale")
+    if isinstance(font, (int, float)) and font > 1.05:
+        snapped = FONT_SCALE_LADDER[1] if font >= 1.35 else FONT_SCALE_LADDER[0]
+        changes["fontScale"] = max(changes.get("fontScale") or 1.0, snapped)
+        if not any("lecture" in r or "texte" in r for r in reasons):
+            reasons.append("texte plus grand")
+
+    visual_load = _field_value(handoff, "visual_load")
+    if isinstance(visual_load, (int, float)) and visual_load >= 0.6:
         changes["contrast"] = "high"
         reasons.append("contraste renforcé")
 
-    if _field(handoff, "pacing") == "slow":
+    pacing = _field_value(handoff, "pacing")
+    if pacing == "slow":
+        changes["pacing"] = "slow"
         changes["reduceMotion"] = True
-        if "moins d’animations" not in reasons:
-            reasons.append("moins d’animations")
+        reasons.append("rythme plus lent")
+
+    font_family = _field_value(handoff, "font_family")
+    if isinstance(font_family, str) and font_family != "system":
+        changes["fontFamily"] = font_family
+        if not any("lecture" in r for r in reasons):
+            reasons.append("police de lecture")
 
     if not changes:
         return None
@@ -199,25 +211,17 @@ def handoff_to_proposal(handoff: Any) -> Optional[dict]:
     return {
         **changes,
         "profile_id": _profile_id(changes),
-        "reason": ", ".join(reasons),
+        "reason": ", ".join(reasons) or "adaptation proposée",
     }
 
 
 def _profile_id(changes: dict) -> str:
-    """
-    Content-derived and stable, so the same evidence always names the same
-    profile. The on-device agent scopes its trend comparisons by this id — a
-    fresh id each time would shatter one profile's history into fragments too
-    short to compute a trend from.
-    """
     parts = [f"{key}-{changes[key]}" for key in sorted(changes)]
     return "server:" + "_".join(parts)
 
 
 def _describe_changes(proposed: dict, active: dict) -> list[dict]:
-    """What the prompt shows the user. A change they cannot see is not a change
-    they can meaningfully consent to."""
-    tokens = ("fontScale", "minTouchTarget", "contrast", "reduceMotion")
+    tokens = ("fontScale", "minTouchTarget", "contrast", "reduceMotion", "pacing", "fontFamily")
     return [
         {"token": token, "from": active.get(token), "to": proposed[token]}
         for token in tokens
@@ -225,18 +229,88 @@ def _describe_changes(proposed: dict, active: dict) -> list[dict]:
     ]
 
 
+def build_suggestions(proposed: dict, active: Optional[dict] = None) -> list[dict]:
+    """French human-readable layer-1 suggestion rows."""
+    active = active or {}
+    suggestions: list[dict] = []
+    font = proposed.get("fontScale")
+    if font is not None and font != active.get("fontScale"):
+        approx_px = int(round(16 * float(font)))
+        suggestions.append(
+            {
+                "id": "fontScale",
+                "label": f"Texte plus grand (~{approx_px}px)",
+                "token": "fontScale",
+                "from": active.get("fontScale", 1),
+                "to": font,
+            }
+        )
+    touch = proposed.get("minTouchTarget")
+    if touch is not None and touch != active.get("minTouchTarget"):
+        suggestions.append(
+            {
+                "id": "minTouchTarget",
+                "label": f"Boutons plus larges ({int(touch)}px)",
+                "token": "minTouchTarget",
+                "from": active.get("minTouchTarget", BASE_TOUCH_TARGET),
+                "to": touch,
+            }
+        )
+    if proposed.get("contrast") == "high" and active.get("contrast") != "high":
+        suggestions.append(
+            {
+                "id": "contrast",
+                "label": "Contraste renforcé",
+                "token": "contrast",
+                "from": active.get("contrast") or "normal",
+                "to": "high",
+            }
+        )
+    font_fam = proposed.get("fontFamily")
+    if font_fam and font_fam != active.get("fontFamily"):
+        font_names = {"atkinson": "Atkinson Hyperlegible", "dyslexia": "Dyslexia", "opendyslexic": "OpenDyslexic"}
+        display_name = font_names.get(font_fam, font_fam.capitalize())
+        suggestions.append(
+            {
+                "id": "fontFamily",
+                "label": f"Police {display_name}",
+                "token": "fontFamily",
+                "from": active.get("fontFamily", "system"),
+                "to": font_fam,
+            }
+        )
+    if proposed.get("reduceMotion") and not active.get("reduceMotion"):
+        suggestions.append(
+            {
+                "id": "reduceMotion",
+                "label": "Moins d’animations",
+                "token": "reduceMotion",
+                "from": bool(active.get("reduceMotion")),
+                "to": True,
+            }
+        )
+    if proposed.get("pacing") == "slow" and active.get("pacing") != "slow":
+        suggestions.append(
+            {
+                "id": "pacing",
+                "label": "Rythme plus lent",
+                "token": "pacing",
+                "from": active.get("pacing") or "normal",
+                "to": "slow",
+            }
+        )
+    return suggestions
+
+
 def maybe_propose_adaptation(user_id: str) -> Optional[dict]:
     """
-    Called after capabilities change. Returns the proposal it raised, if any.
+    Called after capabilities change. Returns the proposal raised, if any.
 
-    Four reasons to stay silent, in order of how much they matter:
-      - the user turned adaptation off;
-      - the evidence points at the adaptation already in force;
-      - they already refused this exact profile;
-      - a proposal is already waiting to be answered.
-    The last one matters more than it looks: replacing an unanswered proposal
-    with a new one means the thing the user was reading about changes while they
-    are deciding.
+    CHROME ONLY — font scale, touch targets, contrast, motion. Rewriting the
+    PAGE is `page_adapter.adapt_page()`, reached explicitly through
+    `POST /web/adapt` when the user presses Adapter. This function used to do
+    both, and the page half had weaker guards than the endpoint; see the note
+    where it was removed below.
     """
     profile = database.fetch_profile(user_id) or {}
     preferences = profile.get("preferences") or {}
@@ -245,9 +319,6 @@ def maybe_propose_adaptation(user_id: str) -> Optional[dict]:
     if mode == "off":
         return None
 
-    # Agent 4 first, because it has seen every source and knows how confident it
-    # is; the rule-based derivation as the fallback, because it is what the
-    # device itself runs and it must keep working when Agent 4 cannot load.
     proposed = handoff_to_proposal(profiling.current_handoff(user_id))
     if not proposed:
         capabilities = database.get_capabilities(user_id)
@@ -267,20 +338,35 @@ def maybe_propose_adaptation(user_id: str) -> Optional[dict]:
     if pending and pending.get("status") == "pending":
         if pending.get("profile_id") == proposed["profile_id"]:
             return pending
-        # A materially different proposal supersedes the old one; a marginal
-        # one does not get to interrupt a decision in progress.
         if not _materially_different(pending, proposed):
             return pending
+
+    # THE SECOND ADAPTATION PIPELINE USED TO LIVE HERE, and it was the weaker of
+    # the two. `adaptation_agent.enrich_page_adaptation` had no clutter map, so
+    # nothing checked that a hide selector corresponded to anything on the page;
+    # its forbidden list held 11 tags against `page_adapter`'s 36 (no `div`,
+    # `span`, `section`, `img`, `table`, `*`, `:root`); and its CSS filter caught
+    # `expression(` but neither `@import` nor `javascript:`.
+    #
+    # It was only ever reachable from the Chrome extension — `page_extract` is
+    # sent by `apps/extension/contents/auto-detect.ts` and by nothing in
+    # `apps/mobile`, so on mobile the function returned `{}` on its first line.
+    # Two pipelines with two different safety guarantees, one of them unused by
+    # the product this repo is now about.
+    #
+    # `POST /web/adapt` → `page_adapter.adapt_page()` is the single path.
 
     proposal = {
         **proposed,
         "proposed_at": int(datetime.now(timezone.utc).timestamp() * 1000),
         "changes": _describe_changes(proposed, active),
+        "suggestions": build_suggestions(proposed, active),
+        "status": "pending",
     }
 
-    # The user asked not to be consulted. That is consent, given in advance.
     if mode == "auto":
-        database.save_accepted_adaptation(user_id, proposed)
+        executed = {k: v for k, v in proposed.items()}
+        database.save_accepted_adaptation(user_id, executed)
         return None
 
     database.propose_adaptation(user_id, proposal)

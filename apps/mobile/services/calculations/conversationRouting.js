@@ -3,7 +3,7 @@
  *
  * WHY THIS IS ITS OWN PURE MODULE. Four surfaces send user turns — the chat
  * tab's composer, the dock over the live page, the floating mic, and the answer
- * field in the agent overlay — and every one of them has to reach the same
+ * field in the dock's agent-status header — and every one has to reach the same
  * verdict about the same words. Four copies of this decision is four chances for
  * "oui" to be treated as a new web search on one surface and as the answer to a
  * question on another. `NaviBrowserConversation` does the wiring; the decision

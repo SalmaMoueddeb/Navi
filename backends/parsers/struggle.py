@@ -1,23 +1,12 @@
 """
-WebView struggle report -> capability rows.
+WebView / extension struggle report -> capability rows.
 
-The mobile profiling service batches events it sees in the in-app browser —
-pinch-zooms, tap misses, rapid double taps, scroll hesitation — and posts a
-summary every few seconds. Those map onto the same capability vocabulary
-everything else writes to.
-
-RATES, NOT COUNTS. The client sends raw counts over a known session duration.
-Ten mis-taps in thirty seconds and ten in an hour are not the same signal, so
-everything is normalised per minute of session before being scored. This is the
-convention the architecture doc asks for: whatever the source, what lands in a
-capability row is a 0..1 ratio.
+RATES, NOT COUNTS. Counts over a known session duration are normalised per
+minute, then scored 0..1 against FULLY_BAD_PER_MINUTE.
 """
 
 from typing import Any, Optional
 
-# The per-minute rate at which a signal is considered fully "bad". Set to match
-# the REFERENCES table in apps/mobile/services/calculations/userStateScoring.js
-# so the web surface and the native one score the same behaviour the same way.
 FULLY_BAD_PER_MINUTE = {
     "tapMiss": 3.0,
     "rapidDoubleTap": 3.0,
@@ -25,8 +14,6 @@ FULLY_BAD_PER_MINUTE = {
     "scrollHesitation": 3.0,
 }
 
-# Below this there is not enough session to compute an honest rate; a user who
-# opened a page and immediately mis-tapped once is not a user in difficulty.
 MIN_SESSION_MS = 20_000
 
 
@@ -47,24 +34,19 @@ def capabilities_from_struggle(report: dict) -> list[dict]:
 
     rows: list[dict] = []
 
+    mistap = _rate_score(summary.get("tapMiss", 0), minutes, "tapMiss")
+    if mistap is not None:
+        rows.append({"name": "mistap_rate", "value": mistap, "trend": "stable"})
+
     zoom = _rate_score(summary.get("pinchZoom", 0), minutes, "pinchZoom")
     if zoom is not None:
+        rows.append({"name": "zoom_rate", "value": zoom, "trend": "stable"})
+        # Mobile-comparable alias for adaptation rules that still read zoom reliance.
         rows.append({"name": "visual_zoom_reliance", "value": zoom, "trend": "stable"})
 
-    # Hesitating and backtracking is the cognitive signal; mis-tapping is not.
     hesitation = _rate_score(summary.get("scrollHesitation", 0), minutes, "scrollHesitation")
     if hesitation is not None:
-        rows.append({"name": "cognitive_load_index", "value": hesitation, "trend": "stable"})
-
-    composite = report.get("struggle_score")
-    if isinstance(composite, (int, float)):
-        rows.append(
-            {
-                "name": "struggle_score_composite",
-                "value": round(max(0.0, min(1.0, float(composite))), 3),
-                "trend": "stable",
-            }
-        )
+        rows.append({"name": "hesitation_rate", "value": hesitation, "trend": "stable"})
 
     return rows
 

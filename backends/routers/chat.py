@@ -34,7 +34,7 @@ import time
 import unicodedata
 from typing import Any, AsyncIterator, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -63,6 +63,9 @@ class ChatTurn(BaseModel):
     session_duration_minutes: Optional[float] = None
     image_base64: Optional[str] = None
     page_context: Optional[dict[str, Any]] = None
+    # Follow-up context from the mobile session (last search / results count).
+    # String summary or small dict — see services.context_manager.
+    session_context: Optional[Any] = None
 
 
 def _sse(event: str, data: Any) -> str:
@@ -72,7 +75,73 @@ def _sse(event: str, data: Any) -> str:
 def _mistral_client():
     from mistral_client import make_client
 
-    return make_client(config.MISTRAL_API_KEY)
+    return make_client(config.get_agent_key("chat"))
+
+
+def _emit_reply_delta(
+    delta: str,
+    *,
+    buffer_for_clamp: bool,
+    reply_chunks: list[str],
+):
+    """Yield an SSE token, or buffer when denial clamp needs the full reply."""
+    if not delta:
+        return
+    if buffer_for_clamp:
+        reply_chunks.append(delta)
+        return
+    yield _sse("token", {"text": delta})
+
+
+def _stream_chat_reply(messages, buffer_for_clamp: bool, reply_chunks: list[str]):
+    """
+    Stream via OpenRouter Flash → Kimi, then Mistral.
+    """
+    try:
+        import openrouter_client
+    except ImportError:
+        openrouter_client = None  # type: ignore
+
+    if openrouter_client is not None and openrouter_client.openrouter_configured():
+        for label, model_fn in (
+            ("openrouter_flash", openrouter_client.openrouter_model_flash),
+            ("openrouter_kimi", openrouter_client.openrouter_model_kimi),
+        ):
+            try:
+                print("[chat] provider", {"provider": label})
+                for delta in openrouter_client.stream_chat(
+                    messages, max_tokens=1024, model=model_fn()
+                ):
+                    yield from _emit_reply_delta(
+                        delta,
+                        buffer_for_clamp=buffer_for_clamp,
+                        reply_chunks=reply_chunks,
+                    )
+                return
+            except Exception as or_exc:  # noqa: BLE001
+                print(
+                    f"[chat] {label} failed, trying next: "
+                    f"{type(or_exc).__name__}: {or_exc}"
+                )
+                reply_chunks.clear()
+
+    client = _mistral_client()
+    from mistral_client import mistral_slot
+
+    print("[chat] provider", {"provider": "mistral"})
+    with mistral_slot():
+        stream = client.chat.stream(
+            model=config.CHAT_MODEL, messages=messages, max_tokens=1024
+        )
+        for chunk in stream:
+            delta = getattr(chunk.data.choices[0].delta, "content", None)
+            if not delta:
+                continue
+            yield from _emit_reply_delta(
+                delta,
+                buffer_for_clamp=buffer_for_clamp,
+                reply_chunks=reply_chunks,
+            )
 
 
 def _analyse_conversation(turn: ChatTurn, profile: dict) -> Optional[dict]:
@@ -135,17 +204,34 @@ def _agent5_for(session_key: str):
             if now - last_used > AGENT5_SESSION_TTL_SECONDS:
                 del _agent5_sessions[key]
 
-        # A bound, so an unbounded stream of session ids cannot grow this
-        # without limit. Oldest first: the conversation nobody has touched in
-        # longest is the one least likely to be waiting on a confirmation.
         while len(_agent5_sessions) >= AGENT5_MAX_SESSIONS:
             oldest = min(_agent5_sessions, key=lambda k: _agent5_sessions[k][0])
             del _agent5_sessions[oldest]
 
         entry = _agent5_sessions.get(session_key)
-        agent = entry[1] if entry else Agent5()
+        if entry:
+            agent = entry[1]
+        else:
+            agent = Agent5()
+            user_id, session_id = session_key.split(":", 1)
+            stored = database.load_agent5_session(user_id, session_id)
+            if stored:
+                agent.pending_confirmation = stored.get("pending_confirmation")
+                agent.history = list(stored.get("history") or [])
         _agent5_sessions[session_key] = (now, agent)
         return agent
+
+
+def _persist_agent5(agent, session_key: str) -> None:
+    user_id, session_id = session_key.split(":", 1)
+    database.save_agent5_session(
+        user_id,
+        session_id,
+        {
+            "pending_confirmation": agent.pending_confirmation,
+            "history": list(agent.history or [])[-20:],
+        },
+    )
 
 
 # What the client may tell Agent 5 about the page on screen, and how much of it.
@@ -161,6 +247,19 @@ def _agent5_for(session_key: str):
 PAGE_CONTEXT_KEYS = (
     "url", "title", "site_type", "page_summary",
     "headings", "form_fields", "controls", "agent_status",
+    # A few link labels off the live page — the results the agent just produced.
+    # Without this, « et voir liste » had no answer: the rest of this context
+    # comes from Agent 6's analysis, which is fetched once BEFORE the search runs
+    # and therefore still describes the landing page.
+    #
+    # Same risk class as `controls`: short labels a person can already read on
+    # screen. Still nothing resembling `main_content_text`.
+    "result_sample",
+    # Session follow-up hint (last search). Injected by the chat route when the
+    # client sends session_context — never trusted as page content.
+    "session_context",
+    # Last chat turns (role + text) for follow-up / site-switch awareness.
+    "recent_turns",
 )
 PAGE_CONTEXT_LIST_CAP = 20
 PAGE_CONTEXT_FIELD_KEYS = ("name", "type", "label", "required")
@@ -223,7 +322,7 @@ def _sanitize_page_context(raw: Optional[dict]) -> Optional[dict]:
         if value is None:
             continue
 
-        if key in ("headings", "controls"):
+        if key in ("headings", "controls", "result_sample"):
             clean[key] = [str(item)[:200] for item in value if item][:PAGE_CONTEXT_LIST_CAP]
         elif key == "form_fields":
             fields = []
@@ -232,6 +331,19 @@ def _sanitize_page_context(raw: Optional[dict]) -> Optional[dict]:
                     continue
                 fields.append({k: field[k] for k in PAGE_CONTEXT_FIELD_KEYS if k in field})
             clean[key] = fields
+        elif key == "recent_turns":
+            turns = []
+            if isinstance(value, list):
+                for turn in value[:8]:
+                    if not isinstance(turn, dict):
+                        continue
+                    role = str(turn.get("role") or "user")[:20]
+                    text = str(turn.get("text") or "").strip()[:200]
+                    if text:
+                        turns.append({"role": role, "text": text})
+            clean[key] = turns
+        elif key == "session_context":
+            clean[key] = str(value)[:1500]
         else:
             clean[key] = str(value)[:500]
 
@@ -254,7 +366,8 @@ def _classify_web_intent(
 ) -> Optional[dict]:
     """Agent 5. Only worth running when the message looks like a web request."""
     try:
-        result = _agent5_for(session_key).handle(
+        agent = _agent5_for(session_key)
+        result = agent.handle(
             turn.message,
             profile=profile,
             # Was hardcoded to the default "text", which made the voice branch of
@@ -263,6 +376,7 @@ def _classify_web_intent(
             output_modality="voice" if turn.interaction_mode == "voice" else "text",
             page_context=page_context,
         )
+        _persist_agent5(agent, session_key)
         return result.to_dict() if hasattr(result, "to_dict") else dict(result)
     except Exception as exc:  # noqa: BLE001
         print(f"[chat] Agent 5 unavailable: {exc}")
@@ -363,6 +477,12 @@ def _clamp_nav_denial(
         return reply
     if web_task and web_task.get("status") == "feasible":
         return _confirm_web_task_message(web_task)
+    agent_status = str((page_context or {}).get("agent_status") or "")
+    if agent_status in ("running", "paused", "awaiting_user"):
+        return (
+            "Navi est en train d'agir sur la page ouverte. "
+            "Dites-moi si vous voulez qu'elle continue ou change de direction."
+        )
     if _looks_like_web_task(analysis, turn.message, page_context):
         return (
             "Navi peut ouvrir des sites et agir pour vous. "
@@ -427,9 +547,41 @@ async def _stream_turn(
     # `interaction_mode` already reached Agent 5 as `output_modality`; the chat
     # model itself was never told, so a spoken question got an answer written to
     # be read — headings, bullets and all.
+    # Session follow-ups ("filtre selon le prix") must see the last search.
+    try:
+        from services.context_manager import (
+            sanitize_session_context,
+            session_context_prompt_block,
+        )
+    except ImportError:
+        # When routers are loaded with backends/ on sys.path, `services` resolves
+        # to this package; fall back to a relative import from backends root.
+        import os as _os
+        import sys as _sys
+
+        _root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+        if _root not in _sys.path:
+            _sys.path.insert(0, _root)
+        from services.context_manager import (
+            sanitize_session_context,
+            session_context_prompt_block,
+        )
+
+    session_context = sanitize_session_context(turn.session_context)
+
     system_prompt = config.CHAT_SYSTEM_PROMPT
     if turn.interaction_mode == "voice":
         system_prompt += config.VOICE_SYSTEM_PROMPT_SUFFIX
+    system_prompt += session_context_prompt_block(session_context)
+
+    page_context = _sanitize_page_context(turn.page_context)
+    if page_context:
+        agent_status = str(page_context.get("agent_status") or "")
+        if agent_status in ("running", "paused", "awaiting_user"):
+            system_prompt += (
+                "\n\nL'agent navigateur Navi est EN COURS sur la page ouverte. "
+                "Ne dis pas que tu ne peux pas naviguer sur internet ni ouvrir des sites."
+            )
 
     messages = [{"role": "system", "content": system_prompt}]
     for entry in turn.conversation_history[-20:]:
@@ -439,6 +591,11 @@ async def _stream_turn(
     messages.append({"role": "user", "content": content})
 
     page_context = _sanitize_page_context(turn.page_context)
+    if session_context and session_context.get("summary"):
+        # Agent 5 already dumps page_context into its prompt — attach the
+        # session summary there so follow-ups classify as refine, not re-search.
+        page_context = dict(page_context or {})
+        page_context["session_context"] = session_context["summary"][:1500]
     web_task = None
 
     if _looks_like_web_task(analysis, turn.message, page_context):
@@ -465,6 +622,14 @@ async def _stream_turn(
                         ),
                         "short_circuit": web_task.get("status")
                         in ("feasible", "needs_clarification"),
+                        # HOP 2 OF THE GOAL PLUMBING. The SSE ships the whole
+                        # dict, so these survive by construction — but this is
+                        # the first place the goal is observable, and a zero
+                        # here means Agent 5 produced nothing rather than that
+                        # something downstream dropped it. Worth being able to
+                        # tell those apart from one log line.
+                        "sub_goals": len(web_task.get("sub_goals") or []),
+                        "has_user_goal": bool(web_task.get("user_goal")),
                     },
                     ensure_ascii=False,
                 ),
@@ -495,16 +660,8 @@ async def _stream_turn(
     buffer_for_clamp = _looks_like_web_task(analysis, turn.message, page_context)
     reply_chunks: list[str] = []
     try:
-        client = _mistral_client()
-        stream = client.chat.stream(model=config.CHAT_MODEL, messages=messages, max_tokens=1024)
-        for chunk in stream:
-            delta = getattr(chunk.data.choices[0].delta, "content", None)
-            if not delta:
-                continue
-            if buffer_for_clamp:
-                reply_chunks.append(delta)
-            else:
-                yield _sse("token", {"text": delta})
+        for event in _stream_chat_reply(messages, buffer_for_clamp, reply_chunks):
+            yield event
     except Exception as exc:  # noqa: BLE001
         yield _sse("error", {"message": f"Le modèle est indisponible : {exc}"})
         yield _sse("done", {"session_id": turn.session_id, "current_state_saved": bool(analysis)})
@@ -533,6 +690,29 @@ async def _stream_turn(
             "current_state_saved": bool(analysis),
         },
     )
+
+
+@router.get("/chat/session")
+async def get_chat_session(
+    session_id: Optional[str] = Query(None),
+    user: AuthenticatedUser = Depends(current_user),
+):
+    """Resync Agent 5 pending confirmation after app restart."""
+    sid = session_id or "default"
+    session_key = f"{user.user_id}:{sid}"
+    pending = None
+    stored = database.load_agent5_session(user.user_id, sid)
+    if stored:
+        pending = stored.get("pending_confirmation")
+    with _agent5_lock:
+        entry = _agent5_sessions.get(session_key)
+        if entry and entry[1].pending_confirmation is not None:
+            pending = entry[1].pending_confirmation
+    return {
+        "session_id": sid,
+        "has_pending": pending is not None,
+        "pending_confirmation": pending,
+    }
 
 
 @router.post("/chat")

@@ -23,6 +23,7 @@ import React, { useMemo } from 'react';
 import { Linking, StyleSheet, Text, View } from 'react-native';
 
 import { parseMarkdown } from '@/services/calculations/markdown';
+import { useNaviFonts } from '@/hooks/useNaviFonts';
 
 // Multipliers on the caller's base size. Relative rather than absolute so a user
 // on "grand texte" gets a proportionally larger heading, not the same one.
@@ -42,6 +43,11 @@ export default function NaviMarkdownText({
   // when the reply has no links; see `hasLinks` below.
   accessibilityLabel,
 }) {
+  const fonts = useNaviFonts();
+  const headingFamily = useMemo(
+    () => ({ regular: fonts.displaySemibold, bold: fonts.displayBold }),
+    [fonts]
+  );
   const blocks = useMemo(() => parseMarkdown(text), [text]);
 
   // A reply with links must NOT be collapsed into one accessibility node, or a
@@ -59,8 +65,11 @@ export default function NaviMarkdownText({
   // an unexpected shape is visible instead of silently swallowed.
   if (blocks.length === 0) {
     return text ? (
-      <Text style={[{ fontSize, lineHeight, color }, style]} accessible={!hasLinks}
-      accessibilityLabel={hasLinks ? undefined : accessibilityLabel}>
+      <Text
+        style={[{ fontFamily: fonts.regular, fontSize, lineHeight, color }, style]}
+        accessible={!hasLinks}
+        accessibilityLabel={hasLinks ? undefined : accessibilityLabel}
+      >
         {text}
       </Text>
     ) : null;
@@ -74,11 +83,22 @@ export default function NaviMarkdownText({
     });
   };
 
-  const renderSpans = (spans, inheritedColor) =>
+  /**
+   * `family` lets a block choose which typeface its runs are set in — headings
+   * pass the display face. Without it the span's own `fontFamily` would win
+   * over the parent Text's (RN resolves the innermost declaration), and every
+   * heading would silently fall back to body Manrope.
+   */
+  const renderSpans = (spans, inheritedColor, family = fonts) =>
     spans.map((span, index) => {
+      // Manrope ships each weight as its own file, so bold is a different
+      // FAMILY, not a `fontWeight` — setting the number instead would leave
+      // every **bold** run rendering at regular on Android and synthesised on
+      // iOS. Italic has no Manrope cut, so it stays a style flag and RN obliques
+      // the regular face.
       const spanStyle = {
         color: span.href ? accentColor : inheritedColor,
-        fontWeight: span.bold ? '700' : undefined,
+        fontFamily: span.bold ? family.bold : family.regular,
         fontStyle: span.italic ? 'italic' : undefined,
         textDecorationLine: span.href ? 'underline' : undefined,
       };
@@ -166,13 +186,19 @@ export default function NaviMarkdownText({
               style={{
                 fontSize: fontSize * scale,
                 lineHeight: lineHeight * scale,
-                fontWeight: '700',
+                // Headings inside a reply take the display face, the same as
+                // every other heading in the app.
+                fontFamily: fonts.displaySemibold,
+                letterSpacing: -0.02 * fontSize * scale,
                 color,
                 marginTop: isFirst ? 0 : lineHeight / 2,
                 marginBottom: 2,
               }}
             >
-              {renderSpans(block.spans, color)}
+              {/* A heading's baseline weight is 600, not 400 — Sora regular is
+                  far too light to read as a heading — so plain runs take the
+                  semibold cut and **bold** runs step up to 700. */}
+              {renderSpans(block.spans, color, headingFamily)}
             </Text>
           );
         }
@@ -212,6 +238,7 @@ export default function NaviMarkdownText({
                     fontSize,
                     lineHeight,
                     color: accentColor,
+                    fontFamily: fonts.bold,
                     // Wide enough for "10." — a numbered list that reflows its
                     // text column at item ten looks like two lists.
                     minWidth: fontSize * (block.ordered ? 1.5 : 0.9),
@@ -255,10 +282,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 4,
   },
   codeBlock: {
-    borderRadius: 10,
+    borderRadius: 18,
     borderWidth: StyleSheet.hairlineWidth,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
   codeBlockText: {
     // Already inside a padded container; a second inset would double it.
@@ -266,7 +293,7 @@ const styles = StyleSheet.create({
     backgroundColor: 'transparent',
   },
   listRow: { flexDirection: 'row', alignItems: 'flex-start' },
-  listMarker: { fontWeight: '700' },
+  listMarker: {},
   listText: { flex: 1 },
   quote: { borderLeftWidth: 3 },
   rule: { height: StyleSheet.hairlineWidth, opacity: 0.6 },

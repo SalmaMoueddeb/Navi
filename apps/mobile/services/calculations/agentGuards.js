@@ -72,6 +72,8 @@ const KNOWN_SITE_ALIASES = {
   sncf: 'sncf-connect.com',
   amazon: 'amazon.com',
   decathlon: 'decathlon.com',
+  boulanger: 'boulanger.com',
+  mytek: 'mytek.tn',
 };
 
 /**
@@ -107,8 +109,15 @@ const TERMINAL_PATTERNS = [
  * means something has gone wrong — a misread page, or a page trying to steer the
  * agent.
  */
+// Form-field clears are not account-deletion actions — « Effacer la saisie » on
+// a search widget must not block the adjacent Rechercher button.
+const FORM_FIELD_CLEAR_RE =
+  /effacer\s+la\s+saisie|vider\s+(le\s+)?champ|clear\s+(the\s+)?(field|input|search)|reset\s+(the\s+)?field/i;
+
+const SEARCH_CONTROL_RE = /recherch|search\b|lancer\s+la\s+recherche/i;
+
 const FORBIDDEN_PATTERNS = [
-  /\bdelete\b|supprimer|effacer/i,
+  /\bdelete\b|supprimer|\beffacer\b/i,
   /close (my )?account|supprimer (mon|le) compte|fermer (mon|le) compte/i,
   /\bunsubscribe\b|desabonner|resilier/i,
   /change (my )?password|changer (mon|le) mot de passe|modifier le mot de passe/i,
@@ -126,6 +135,9 @@ const ACTION_TYPES = new Set([
   'select',
   'scroll',
   'scrollTo',
+  // Opens a custom listbox and picks a matching option. Treated exactly like
+  // `select` below: the value must still be one the user authorised.
+  'openAndPick',
   'submit',
   'navigate',
   'wait',
@@ -133,33 +145,101 @@ const ACTION_TYPES = new Set([
   'done',
 ]);
 
-function normalizeText(value) {
-  return String(value == null ? '' : value)
-    .toLowerCase()
-    .normalize('NFD')
-    // Strip accents so "résilier" and "resilier" are the same word to a guard.
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+// The two normalisers live in ./textNormalize so that ./fieldBinding can share
+// them without this file and that one requiring each other. A require cycle
+// here would resolve to a half-initialised module under Metro, and a guard
+// function that is undefined does not throw — it just stops checking. Both are
+// re-exported below, since they are part of this module's public surface.
+const { normalizeText, normalizeIdentifier } = require('./textNormalize');
+const { boundRefForValue } = require('./fieldBinding');
+const { SUB_GOAL_ACTIONS } = require('./estimateStepBudget');
+const { tidyLabel } = require('./actionNarration');
+const { normalizeSearchQuery } = require('./searchQuery');
+
+/** A request longer than this is a session, not a request. Mirrors `MAX_SUB_GOALS`. */
+const MAX_SUB_GOALS = 8;
+
+/**
+ * Agent 5's steps, in the shape the rest of the device relies on.
+ *
+ * ADMISSION OWNS THIS, like everything else in this file: `sub_goals` arrives
+ * over the network from a model, and every consumer downstream — the budget,
+ * the progress tracker, the plan request — assumes an ordered list of known
+ * actions. Normalising once here means none of them has to re-check.
+ *
+ * `order` is REASSIGNED rather than trusted. It is how a step is identified in
+ * the planner's `[FAIT]` / `[À FAIRE]` list and how progress is matched back;
+ * a model emitting 1, 2, 2 would give two steps one identity.
+ *
+ * Bad entries are dropped, never fatal — four good steps and one malformed one
+ * should leave the user with four steps, not a refused task.
+ */
+function normalizeSubGoals(raw) {
+  if (!Array.isArray(raw)) return [];
+
+  const cleaned = [];
+  raw.forEach((entry, index) => {
+    if (!entry || typeof entry !== 'object') return;
+    const action = String(entry.action || '').trim().toLowerCase();
+    if (!SUB_GOAL_ACTIONS.includes(action)) return;
+    const what = String(entry.what || '').trim().slice(0, 200);
+    if (!what) return;
+    const stated = Number.isFinite(Number(entry.order)) ? Number(entry.order) : index + 1;
+    cleaned.push({ sort: [stated, index], action, what, done: entry.done === true });
+  });
+
+  cleaned.sort((a, b) => a.sort[0] - b.sort[0] || a.sort[1] - b.sort[1]);
+  return cleaned.slice(0, MAX_SUB_GOALS).map((item, position) => ({
+    order: position + 1,
+    action: item.action,
+    what: item.what,
+    done: item.done,
+  }));
 }
 
 /**
- * Normalize an identifier — a name, id, href or test id — for matching.
- *
- * On top of the accent and case handling, separators become spaces. Element names
- * are `snake_case`, `kebab-case` and paths, and `\bdelete\b` does NOT match
- * inside `delete_account`, because an underscore is a word character. Without
- * this, every word-boundary guard silently stopped working on exactly the
- * attribute most likely to name the dangerous action honestly.
+ * Default steps when Agent 5 omits `sub_goals` — without these, `allComplete`
+ * never fires and the planner re-runs search on every results page.
  */
-function normalizeIdentifier(value) {
-  return normalizeText(value).replace(/[_\-./]+/g, ' ').replace(/\s+/g, ' ').trim();
+function inferSubGoalsForTask(taskDescription, agent5Output, parameters = {}, userGoal = null) {
+  const normalized = normalizeSubGoals(agent5Output?.sub_goals);
+  if (normalized.length > 0) return normalized;
+
+  if (taskDescription === 'search_general') {
+    const what =
+      (parameters?.query && String(parameters.query).trim()) ||
+      (userGoal && String(userGoal).trim()) ||
+      'recherche';
+    return [{ order: 1, action: 'search', what: what.slice(0, 200), done: false }];
+  }
+
+  return [];
 }
 
 function matchesAny(patterns, ...texts) {
   const haystack = texts.filter(Boolean).join(' ');
   if (!haystack) return false;
   return patterns.some((pattern) => pattern.test(haystack));
+}
+
+function matchesForbidden(patterns, label, name, href, { taskDescription } = {}) {
+  const haystack = [label, name, href].filter(Boolean).join(' ');
+  if (!haystack) return false;
+  if (FORM_FIELD_CLEAR_RE.test(haystack)) return false;
+  if (taskDescription === 'search_general' && SEARCH_CONTROL_RE.test(haystack)) {
+    return false;
+  }
+  return patterns.some((pattern) => pattern.test(haystack));
+}
+
+function blockedActionMessage(element, task) {
+  if (task?.taskDescription === 'search_general') {
+    return 'Navi ne peut pas faire cette action sur ce bouton.';
+  }
+  const short = tidyLabel(element?.label || element?.name);
+  return short
+    ? `Navi ne fait pas cela tout seul : « ${short} ».`
+    : 'Navi ne peut pas faire cette action sur ce bouton.';
 }
 
 /**
@@ -268,6 +348,16 @@ function admitTask(agent5Output) {
     if (typeof value === 'string' && value.trim()) parameters[key] = value.trim();
   }
 
+  const userGoal =
+    typeof agent5Output.user_goal === 'string' && agent5Output.user_goal.trim()
+      ? agent5Output.user_goal.trim().slice(0, 500)
+      : null;
+
+  if (taskDescription === 'search_general' && parameters.query) {
+    const normalized = normalizeSearchQuery(parameters.query, userGoal || '');
+    if (normalized) parameters.query = normalized;
+  }
+
   return {
     admitted: true,
     task: {
@@ -278,6 +368,32 @@ function admitTask(agent5Output) {
       parameters,
       // Precomputed once so no per-step check has to re-derive it.
       allowedValues: new Set(Object.values(parameters).map(normalizeText)),
+      // THE GOAL, CARRIED ONTO THE ADMITTED TASK.
+      //
+      // `_agent5Output` keeps the raw classification, so the plan request was
+      // never the problem — but `_task` is what narration, the budget and the
+      // shopping heuristic read, and a goal that only exists on the raw object
+      // is invisible to all three. Copied, not referenced: the device updates
+      // `done` as the run progresses and must not write back into the object
+      // the chat is still holding.
+      //
+      // NOT AUTHORISED VALUES. `allowedValues` above is unchanged and remains
+      // the only thing `checkAction` will let the planner type. These describe
+      // what the user asked for; they are never a source of text for a field.
+      userGoal,
+      successCriteria:
+        typeof agent5Output.success_criteria === 'string' &&
+        agent5Output.success_criteria.trim()
+          ? agent5Output.success_criteria.trim().slice(0, 300)
+          : null,
+      subGoals: inferSubGoalsForTask(taskDescription, agent5Output, parameters, userGoal),
+      proposedOptions: Array.isArray(agent5Output.proposed_options)
+        ? agent5Output.proposed_options.slice(0, 8)
+        : [],
+      messageForUser:
+        typeof agent5Output.message_for_user === 'string'
+          ? agent5Output.message_for_user.trim().slice(0, 500)
+          : null,
     },
   };
 }
@@ -289,7 +405,7 @@ function admitTask(agent5Output) {
  * Resolving the ref here rather than trusting the plan's own description is the
  * point: the guard classifies the element the action will actually hit.
  */
-function checkAction(action, { elements = [], task = null } = {}) {
+function checkAction(action, { elements = [], task = null, bindings = null } = {}) {
   const allow = () => ({ verdict: 'allow' });
   const block = (reason, message) => ({ verdict: 'block', reason, message });
   const stop = (reason, message) => ({ verdict: 'stop', reason, message });
@@ -349,14 +465,18 @@ function checkAction(action, { elements = [], task = null } = {}) {
     );
   }
 
-  if (matchesAny(FORBIDDEN_PATTERNS, label, name, href)) {
-    return block(
-      'forbidden_action',
-      `Navi ne fait pas cela tout seul : « ${element.label || element.name || 'cette action'} ».`
-    );
+  if (matchesForbidden(FORBIDDEN_PATTERNS, label, name, href, { taskDescription: task.taskDescription })) {
+    return block('forbidden_action', blockedActionMessage(element, task));
   }
 
-  if (action.type === 'click' || action.type === 'submit') {
+  // EVERY ACTION THAT CLICKS CROSSES THIS, and `openAndPick` clicks.
+  //
+  // It opens a listbox by calling `el.click()`, so pointing it at a pay button
+  // would spend money exactly as `click` would. It was added to the value-bound
+  // branch below (correctly — it places a value) and that alone would have let
+  // it past the pre-payment stop, because that stop used to be spelled as a list
+  // of two verbs rather than as "anything that clicks".
+  if (action.type === 'click' || action.type === 'submit' || action.type === 'openAndPick') {
     if (matchesAny(TERMINAL_PATTERNS, label, name)) {
       // Success. The agent got them here; the decision is theirs.
       return stop(
@@ -364,10 +484,16 @@ function checkAction(action, { elements = [], task = null } = {}) {
         `Tout est prêt. La dernière étape — « ${element.label || 'valider'} » — vous revient.`
       );
     }
-    return allow();
+    // `click` and `submit` are done here. `openAndPick` carries a value and
+    // still has to clear the bound below.
+    if (action.type !== 'openAndPick') return allow();
   }
 
-  if (action.type === 'type' || action.type === 'select') {
+  // `openAndPick` is grouped with `type`/`select` deliberately: it puts a value
+  // into the page, and the fact that it does so by clicking an option rather
+  // than typing changes nothing about which values are allowed. Leaving it out
+  // of this branch would have made it the one verb that bypassed the bound.
+  if (action.type === 'type' || action.type === 'select' || action.type === 'openAndPick') {
     const text = action.type === 'type' ? action.text : action.value;
     const normalized = normalizeText(text);
 
@@ -385,6 +511,31 @@ function checkAction(action, { elements = [], task = null } = {}) {
         'value_not_in_parameters',
         'Navi ne saisit que ce que vous avez demandé. Il va vous demander cette information.'
       );
+    }
+
+    // THE RIGHT VALUE IS NOT ENOUGH; IT HAS TO GO IN THE RIGHT BOX.
+    //
+    // Everything above bounds WHAT may be typed and says nothing about WHERE, so
+    // `Paris` — an authorised value — could be typed into « Destination » and
+    // every check in this file would pass. The user would watch the agent book
+    // a journey in the wrong direction with no rule violated.
+    //
+    // ADVISORY BY CONSTRUCTION. `bindings` is derived by label matching on
+    // arbitrary third-party markup, which is heuristic and always will be. So a
+    // binding that EXISTS constrains the agent, and a binding that could not be
+    // derived constrains nothing: an unrecognised layout behaves exactly as it
+    // did before this check existed. Only a confident match can refuse.
+    if (Array.isArray(bindings) && bindings.length > 0) {
+      const expectedRef = boundRefForValue(bindings, text);
+      if (expectedRef && String(expectedRef) !== String(action.ref)) {
+        const target = bindings.find((binding) => String(binding.ref) === String(expectedRef));
+        return block(
+          'wrong_field',
+          target?.label
+            ? `Cette valeur va dans « ${target.label} », pas ici. Navi vérifie.`
+            : 'Navi allait écrire cette valeur dans le mauvais champ. Il vérifie.'
+        );
+      }
     }
 
     return allow();
@@ -426,11 +577,18 @@ const MAX_USER_VALUE_CHARS = 120;
  * TERMINAL_PATTERNS all still run on the action that would use the value.
  * Authorising the word "confirmer" does not authorise clicking a pay button.
  */
-function admitUserValue(text, { count = 0, allowedValues = null } = {}) {
+function admitUserValue(
+  text,
+  { count = 0, allowedValues = null, taskDescription = null, userGoal = null } = {}
+) {
   const refuse = (reason) => ({ admitted: false, reason });
 
-  const trimmed = String(text == null ? '' : text).trim();
+  let trimmed = String(text == null ? '' : text).trim();
   if (!trimmed) return refuse('empty');
+  if (taskDescription === 'search_general') {
+    const extracted = normalizeSearchQuery(trimmed, userGoal || '');
+    if (extracted) trimmed = extracted;
+  }
   if (trimmed.length > MAX_USER_VALUE_CHARS) return refuse('too_long');
   if (count >= MAX_USER_VALUES) return refuse('budget_exhausted');
 
@@ -454,11 +612,15 @@ module.exports = {
   admitTask,
   admitUserValue,
   checkAction,
+  normalizeSubGoals,
+  inferSubGoalsForTask,
+  MAX_SUB_GOALS,
   looksLikeTyposquat,
   isSameSite,
   normalizeText,
   normalizeIdentifier,
   KNOWN_TASK_TYPES,
+  KNOWN_SITE_ALIASES,
   ACTIONABLE_INTENTS,
   MIN_CONFIDENCE,
   MAX_USER_VALUES,

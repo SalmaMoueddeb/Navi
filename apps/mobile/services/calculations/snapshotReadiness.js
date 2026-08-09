@@ -28,9 +28,9 @@
  * here: the rule goes where it can be asserted.
  */
 
-// One attempt. Short, because a page that CAN answer answers immediately; this
-// timeout only ever elapses when the script is not there yet.
-const READY_ATTEMPT_TIMEOUT_MS = 1200;
+// One attempt. Must outlast in-page MutationObserver settle (up to 2500ms) plus
+// the DOM walk; a page that CAN answer still answers as soon as it is stable.
+const READY_ATTEMPT_TIMEOUT_MS = 4500;
 
 // Breath between attempts, so a page loading for several seconds is not asked
 // hundreds of times.
@@ -55,6 +55,12 @@ const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * @param {Function} [io.isStopped] () => boolean. Checked between attempts so a
  *                                 user pressing "reprendre la main" is obeyed
  *                                 during the wait, not after it.
+ * @param {Function} [io.isPageDead] () => truthy when the page has already
+ *                                 failed to load — an HTTP 4xx/5xx or a network
+ *                                 error the host saw. Silence from a page that
+ *                                 returned 503 is not ambiguous, and waiting out
+ *                                 the full budget for it is 15 seconds spent
+ *                                 confirming something already known.
  * @param {Function} [io.sleep]    injectable, so tests need no real timers.
  * @param {Function} [io.now]      injectable, same reason.
  * @returns {Promise<object|null>} the snapshot, or null if it never came.
@@ -64,6 +70,21 @@ async function waitForSnapshot({
   onWaiting = null,
   onAttempt = null,
   isStopped = () => false,
+  isPageDead = () => false,
+  // ANSWERED IS NOT THE SAME AS READY, and only some callers care.
+  //
+  // The guard above resolves "has the injected script run yet". This resolves a
+  // second ambiguity underneath it: a single-page app answers the moment its
+  // script is up, with a DOM that is still a bare `<div id="root">`. For the
+  // element loop that shell IS the answer — an empty element list is a real
+  // observation the planner acts on, and waiting 15 seconds for it would stall
+  // every page. For Agent 6 it is not: the server refuses an empty page, and on
+  // the fnac.com run that refusal cost one of the four analyses the session
+  // gets — plus two pointless retries, since it arrived as a 502.
+  //
+  // So the caller says what "usable" means for it. Default accepts anything,
+  // which is exactly the behaviour every existing caller already had.
+  isUsable = null,
   sleep = defaultSleep,
   now = () => Date.now(),
   attemptTimeoutMs = READY_ATTEMPT_TIMEOUT_MS,
@@ -76,17 +97,49 @@ async function waitForSnapshot({
   let attempts = 0;
 
   while (!isStopped() && now() < deadline) {
+    // SILENCE FROM A PAGE THAT RETURNED 503 IS NOT AMBIGUOUS.
+    //
+    // The whole retry policy above exists because silence usually means "not
+    // loaded yet". When the host has already seen the load fail, that reasoning
+    // does not apply and the budget buys nothing: in the run that prompted this,
+    // a 503 produced ten identical `outcome:"silence"` attempts over 16 seconds
+    // before the agent gave up and blamed the script.
+    //
+    // Checked at the top of each pass rather than once before the loop, because
+    // the failure can land mid-wait — the navigation is still in flight when the
+    // first attempt goes out.
+    const dead = isPageDead();
+    if (dead) {
+      if (typeof onAttempt === 'function') {
+        onAttempt({
+          attempts,
+          elapsedMs: now() - startedAt,
+          outcome: 'page_unavailable',
+          error: typeof dead === 'string' ? dead : null,
+        });
+      }
+      return null;
+    }
+
     attempts += 1;
     const snapshot = await attempt(attemptTimeoutMs);
 
     // A snapshot carrying its own error is a page that DID answer and said it
     // could not read itself. Retrying is still right — that can be a transient
     // mid-navigation DOM — but it is not the silent case.
+    // A snapshot that answered but is not yet usable for THIS caller reads as
+    // `not_ready`, distinct from silence and from an error: the page is there
+    // and talking, it simply has nothing in it yet.
+    const answered = !!snapshot && !snapshot.error;
+    const usable =
+      answered && (typeof isUsable !== 'function' || isUsable(snapshot) === true);
     const outcome = !snapshot
       ? 'silence'
       : snapshot.error
         ? 'error'
-        : 'ok';
+        : usable
+          ? 'ok'
+          : 'not_ready';
     if (typeof onAttempt === 'function') {
       onAttempt({
         attempts,
@@ -96,7 +149,7 @@ async function waitForSnapshot({
       });
     }
 
-    if (snapshot && !snapshot.error) return snapshot;
+    if (usable) return snapshot;
 
     if (!announced && onWaiting) {
       announced = true;

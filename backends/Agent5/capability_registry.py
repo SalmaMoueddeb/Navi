@@ -53,6 +53,10 @@ KNOWN_SITE_ALIASES = {
     "sncf": "sncf-connect.com",
     "amazon": "amazon.com",
     "decathlon": "decathlon.com",
+    "boulanger": "boulanger.com",
+    # Product-relevant FR/TN shops already exercised in mobile/agent flows.
+    # Keep short tokens (≥4) so fuzzy correction does not over-match.
+    "mytek": "mytek.tn",
 }
 
 # ---------------------------------------------------------------------------
@@ -121,6 +125,20 @@ TASK_CATEGORIES = {
         ],
         "task_description": "order_food",
         "options": ["une application de livraison", "un restaurant précis que vous avez en tête", "à emporter plutôt qu'en livraison"],
+    },
+    "electronics": {
+        "keywords": [
+            "aspirateur", "electromenager", "television", "televiseur", "ordinateur",
+            "ordi", "smartphone", "machine a laver", "frigo", "refrigerateur",
+            "boulanger", "high tech", "hifi", "casque audio", "console",
+            "electronics", "appliance", "vacuum",
+        ],
+        "task_description": "buy_product",
+        "options": [
+            "Boulanger",
+            "Amazon (le plus grand choix)",
+            "une marque précise que vous avez en tête",
+        ],
     },
 }
 
@@ -223,12 +241,152 @@ def looks_like_possible_typosquat(domain: str) -> bool:
     domains -- so this is a soft "look closer" signal fed alongside
     site_exists, not a replacement for it."""
     cleaned = domain.lower().replace("https://", "").replace("http://", "").split("/")[0]
+    if cleaned.startswith("www."):
+        cleaned = cleaned[4:]
     for name, real_domain in KNOWN_SITE_ALIASES.items():
-        if cleaned == real_domain:
+        if cleaned == real_domain or cleaned.endswith("." + real_domain):
             return False
         if name in cleaned and cleaned != real_domain:
             return True
     return False
+
+
+def _strip_accents(text: str) -> str:
+    decomposed = unicodedata.normalize("NFD", text or "")
+    return "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
+
+
+def _normalize_host(raw: str) -> str:
+    cleaned = str(raw or "").strip().lower()
+    cleaned = cleaned.replace("https://", "").replace("http://", "")
+    cleaned = cleaned.split("/")[0].split("?")[0].split("#")[0]
+    if cleaned.startswith("www."):
+        cleaned = cleaned[4:]
+    return cleaned
+
+
+def _hostname_label(host: str) -> str:
+    host = _normalize_host(host)
+    if not host:
+        return ""
+    return host.split(".")[0]
+
+
+def _levenshtein(a: str, b: str) -> int:
+    """Edit distance with early bail-out when |len| already exceeds 2."""
+    if a == b:
+        return 0
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    if abs(len(a) - len(b)) > 2:
+        return 99
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(
+                min(
+                    cur[j - 1] + 1,
+                    prev[j] + 1,
+                    prev[j - 1] + (0 if ca == cb else 1),
+                )
+            )
+        prev = cur
+    return prev[-1]
+
+
+def suggest_site_correction(raw: str):
+    """
+    Suggest a canonical known site when the user mistyped / mis-said a brand.
+
+    Returns None when no correction is needed or none is safe.
+    Returns a dict:
+      {
+        "original": str,          # what we corrected from (label or host)
+        "corrected": str|None,    # unique canonical domain
+        "ambiguous": bool,
+        "candidates": [domain, ...]
+      }
+
+    Never invents domains outside KNOWN_SITE_ALIASES. Never returns a
+    typosquat host as the correction target. Phishing lookalikes like
+    amazon-secure-login.com produce None so admit/refuse still blocks them.
+    """
+    if raw is None:
+        return None
+    raw_s = str(raw).strip()
+    if not raw_s:
+        return None
+
+    host = _normalize_host(raw_s)
+    if not host:
+        return None
+
+    norm_host = _strip_accents(host)
+    label = _strip_accents(_hostname_label(host))
+    bare = _strip_accents(raw_s.lower().strip())
+
+    # Exact alias name or exact canonical domain — nothing to fix.
+    for name, domain in KNOWN_SITE_ALIASES.items():
+        n = _strip_accents(name)
+        d_label = _strip_accents(_hostname_label(domain))
+        if norm_host == domain or bare == n or label == n or label == d_label:
+            return None
+
+    scored: list[tuple[int, str]] = []
+    for name, domain in KNOWN_SITE_ALIASES.items():
+        n = _strip_accents(name)
+        if len(n) < 4:
+            continue
+        max_dist = 1 if len(n) <= 5 else 2
+        d_label = _strip_accents(_hostname_label(domain))
+        dist = min(
+            _levenshtein(label, n),
+            _levenshtein(label, d_label),
+            _levenshtein(bare, n),
+            _levenshtein(norm_host, domain),
+        )
+        if 0 < dist <= max_dist:
+            scored.append((dist, domain))
+
+    if not scored:
+        return None
+
+    scored.sort(key=lambda item: (item[0], item[1]))
+    best_dist = scored[0][0]
+    domains: list[str] = []
+    seen = set()
+    for dist, domain in scored:
+        if dist != best_dist:
+            break
+        if domain in seen:
+            continue
+        # Never propose a typosquat as the destination.
+        if looks_like_possible_typosquat(domain):
+            continue
+        seen.add(domain)
+        domains.append(domain)
+
+    if not domains:
+        return None
+
+    original = label if "." not in norm_host else host
+    if len(domains) > 1:
+        return {
+            "original": original,
+            "corrected": None,
+            "ambiguous": True,
+            "candidates": domains,
+        }
+
+    return {
+        "original": original,
+        "corrected": domains[0],
+        "ambiguous": False,
+        "candidates": domains,
+    }
 
 
 def check_feasibility(intent_type: str, target_site, task_description) -> dict:

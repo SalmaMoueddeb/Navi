@@ -49,7 +49,9 @@ async def read_profile(user: AuthenticatedUser = Depends(current_user)):
         # Only what the user has accepted. A pending proposal is reported
         # separately and changes nothing until answered.
         "adaptation": profile.get("adaptation") or {},
-        "current_state": profile.get("current_state") or {},
+        "current_state": profile.get("current_state")
+        or (metadata.get("current_state") if isinstance(metadata, dict) else None)
+        or {},
         "capabilities": capabilities,
         "metadata": {
             "proposed_adaptation": proposal if proposal and proposal.get("status") == "pending" else None

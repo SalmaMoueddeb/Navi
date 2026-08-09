@@ -57,16 +57,15 @@ traces.forEach(({ name, trace }) => {
   assert.ok(burst, `${name}: the capture is too short to align (needs >= 16 samples on a shared grid)`);
 
   if (!trace.expect.qualifies) {
-    assert.strictEqual(
-      reading,
-      null,
+    assert.ok(
+      reading && reading.rejected,
       `${name}: expected the window to be REJECTED, but the classifier produced ${JSON.stringify(reading)}`
     );
-    console.log(`  ${name}: correctly rejected`);
+    console.log(`  ${name}: correctly rejected (${reading.rejectReason})`);
     return;
   }
 
-  assert.ok(reading, `${name}: expected a reading, but the window was rejected`);
+  assert.ok(reading && !reading.rejected, `${name}: expected a reading, but the window was rejected`);
 
   if (Number.isFinite(trace.expect.minIndex)) {
     assert.ok(

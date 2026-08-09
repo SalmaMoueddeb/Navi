@@ -101,9 +101,15 @@ def update_profile_fields(user_id: str, fields: dict[str, Any]) -> None:
 
 
 def update_current_state(user_id: str, state: dict) -> None:
-    """Agent 3's transient read of the conversation. Overwritten each turn by
-    design — it is a feeling in the moment, not a durable trait."""
-    update_profile_fields(user_id, {"current_state": state})
+    """Agent 3's transient read of the conversation.
+
+    Stored under `metadata.current_state` so deployments without a
+    `user_profiles.current_state` column (PostgREST PGRST204) still work.
+    """
+    profile = ensure_profile(user_id)
+    metadata = dict(profile.get("metadata") or {})
+    metadata["current_state"] = state
+    update_profile_fields(user_id, {"metadata": metadata})
 
 
 def update_preferences(user_id: str, preferences: dict) -> dict:
@@ -268,3 +274,36 @@ def upsert_capabilities(user_id: str, rows: list[dict], source: str) -> dict:
         print(f"[capabilities] {len(unknown)} unrecognised metric(s) dropped from {source}: {unknown}")
 
     return {"updated": updated, "skipped": skipped, "unknown": unknown}
+
+
+# --- Agent 5 session state (cross-worker) ----------------------------------
+
+
+def _agent5_session_bucket(metadata: dict) -> dict:
+    bucket = metadata.get("agent5_sessions")
+    return dict(bucket) if isinstance(bucket, dict) else {}
+
+
+def load_agent5_session(user_id: str, session_id: str) -> Optional[dict]:
+    """Persisted Agent 5 state for a conversation key."""
+    profile = fetch_profile(user_id) or {}
+    bucket = _agent5_session_bucket(profile.get("metadata") or {})
+    entry = bucket.get(session_id or "default")
+    return entry if isinstance(entry, dict) else None
+
+
+def save_agent5_session(user_id: str, session_id: str, state: dict) -> None:
+    """Store pending_confirmation + history so another worker can resume."""
+    profile = ensure_profile(user_id)
+    metadata = dict(profile.get("metadata") or {})
+    bucket = _agent5_session_bucket(metadata)
+    sid = session_id or "default"
+    bucket[sid] = {**state, "updated_at": _now()}
+    if len(bucket) > 20:
+        ordered = sorted(
+            bucket.items(),
+            key=lambda item: str((item[1] or {}).get("updated_at") or ""),
+        )
+        bucket = dict(ordered[-20:])
+    metadata["agent5_sessions"] = bucket
+    update_profile_fields(user_id, {"metadata": metadata})

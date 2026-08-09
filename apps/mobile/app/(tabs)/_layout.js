@@ -1,64 +1,56 @@
 import { Ionicons } from '@expo/vector-icons';
 import { Tabs } from 'expo-router';
 
-import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import NaviTabBar from '@/components/ui/NaviTabBar';
 
 /**
- * The tab bar is on screen on every tab, so it is the one piece of chrome that
- * must never be left on the old palette — an unthemed bar under a dark app is
- * the most visible way for dark mode to look half-finished.
+ * A tab's glyph, declared beside the route it belongs to.
  *
- * Its height follows `minTouchTarget`: these are the four controls the user
- * hits most often, so they are the ones an adaptation for imprecise motor
- * control most needs to grow.
+ * FILLED WHEN SELECTED, OUTLINE OTHERWISE. That is the second, non-colour
+ * signal for which tab you are on — `NaviTabBar` already changes the label's
+ * weight for the same reason, and neither depends on being able to tell the
+ * active violet from the inactive grey.
+ */
+const tabIcon = (name) =>
+  function TabIcon({ color, focused, size }) {
+    return <Ionicons name={focused ? name : `${name}-outline`} size={size} color={color} />;
+  };
+
+/**
+ * Four tabs: Browser, Chat, Scanner, Account.
+ *
+ * THE MIC IS NOT WIRED HERE. This file used to own a `handleMicPress` that
+ * started dictation and pass it to the bar's docked mic. The mic is a draggable
+ * chat head at the root now (`NaviFloatingMic`), and it already owns the richer
+ * flow — the wake word, the conversation loop and the turn-by-turn listening
+ * that a bare `startDictation` never had. Two entry points into the same engine
+ * is how the two of them ended up disagreeing about whether it was listening.
+ *
+ * Merge conflict resolution (architecture audit Phase 10): keep the root mic
+ * ownership from the incoming branch; drop the duplicate handleMicPress from
+ * HEAD so voice activation stays in `NaviFloatingMic` + `activateVoiceInteraction`.
  */
 export default function TabLayout() {
-  const { tokens } = useNaviTheme();
-  const { colors, minTouchTarget, font } = tokens;
-
   return (
     <Tabs
-      screenOptions={{
-        headerShown: false,
-        tabBarActiveTintColor: colors.primary,
-        tabBarInactiveTintColor: colors.textMuted,
-        tabBarStyle: {
-          backgroundColor: colors.surface,
-          borderTopColor: colors.cardBorder,
-          height: minTouchTarget + 30,
-          paddingTop: 6,
-          paddingBottom: 6,
-        },
-        tabBarLabelStyle: { fontSize: font(11), fontWeight: '600' },
-      }}
+      screenOptions={{ headerShown: false }}
+      tabBar={(props) => <NaviTabBar {...props} />}
     >
       <Tabs.Screen
         name="index"
-        options={{
-          title: 'Navigation',
-          tabBarIcon: ({ color }) => <Ionicons name="compass" size={24} color={color} />,
-        }}
+        options={{ title: 'Navigate', tabBarIcon: tabIcon('navigate') }}
       />
       <Tabs.Screen
         name="navi"
-        options={{
-          title: 'Navi',
-          tabBarIcon: ({ color }) => <Ionicons name="chatbubble-ellipses" size={24} color={color} />,
-        }}
+        options={{ title: 'Navi', tabBarIcon: tabIcon('chatbubble-ellipses') }}
       />
       <Tabs.Screen
         name="explore"
-        options={{
-          title: 'Scanner',
-          tabBarIcon: ({ color }) => <Ionicons name="scan" size={24} color={color} />,
-        }}
+        options={{ title: 'Scanner', tabBarIcon: tabIcon('scan') }}
       />
       <Tabs.Screen
         name="compte"
-        options={{
-          title: 'Compte',
-          tabBarIcon: ({ color }) => <Ionicons name="person" size={24} color={color} />,
-        }}
+        options={{ title: 'Compte', tabBarIcon: tabIcon('person-circle') }}
       />
     </Tabs>
   );

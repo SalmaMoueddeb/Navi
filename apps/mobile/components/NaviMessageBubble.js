@@ -25,14 +25,25 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import React, { useEffect, useMemo, useRef } from 'react';
+import { LinearGradient } from 'expo-linear-gradient';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Image, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { NaviRadii } from '@/constants/naviDesignSystem';
 import { markdownToPlainText } from '@/services/calculations/markdown';
+import { isGroupedError } from '@/services/calculations/errorGrouping';
 import naviVoice from './NaviVoice';
 import NaviMarkdownText from './NaviMarkdownText';
-import { NaviMini } from './NaviMascot';
+import NaviGroupedErrorBubble from './NaviGroupedErrorBubble';
+import NaviResultSummary from './NaviResultSummary';
+import SearchResultsCard from './SearchResultsCard';
+import FilterPanel from './FilterPanel';
+import { getNaviContextManager } from '@/services/NaviContextManager';
+import {
+  applyProductFilters,
+} from '@/services/calculations/productFilters';
+import { submitUserTurn } from '@/services/NaviBrowserConversation';
 
 const BASE_BUBBLE_FONT = 15;
 const BASE_BUBBLE_LINE = 22;
@@ -43,16 +54,44 @@ export default function NaviMessageBubble({
   compact = false,
   onConfirm,
   onReject,
+  onVoiceReadYes,
+  onVoiceReadNo,
   onPickOption,
   onOpenTask,
+  /** When true, hide re-admit — an agent is already driving the WebView. */
+  agentLive = false,
+  /** Callback when result summary actions are clicked */
+  onResultAction,
+  /** Callback to send message text back to input */
+  onMessageSelect,
 }) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
-  const { colors } = tokens;
+  const { colors, gradients } = tokens;
 
   const isNavi = message.role === 'navi';
   // An empty Navi bubble is one that is still being written into.
   const awaitingFirstToken = isNavi && !message.text;
+
+  // A run of failures collapses into one bubble instead of a wall of them.
+  //
+  // THIS IS ONLY DECIDED HERE — it is rendered further down, after the hooks.
+  // It used to return early on this line, above five hooks, so a message that
+  // BECAME a grouped error (which is how they arrive: the group forms as the
+  // retries fail) rendered fewer hooks than it had the render before, and React
+  // tore the whole tree down with "Rendered fewer hooks than expected". Hooks
+  // cannot sit behind a condition; the early return goes below them.
+  const groupedError = isNavi && isGroupedError(message);
+
+  const searchResults = message.searchResults || [];
+  const hasSearchResults = searchResults.length > 0;
+  const hasResultSummary = message.resultSummary && message.resultSummary.length > 0;
+  const [showFilters, setShowFilters] = useState(false);
+  const [localResults, setLocalResults] = useState(searchResults);
+
+  useEffect(() => {
+    setLocalResults(searchResults);
+  }, [message.id, searchResults.length]);
 
   // Its own animation value. Sharing the screen's would tie the typing dots to
   // whatever else that value drives — in the chat tab, the mascot.
@@ -69,20 +108,73 @@ export default function NaviMessageBubble({
     return () => loop.stop();
   }, [awaitingFirstToken, pulse]);
 
+  // Every hook above has run, so this return is safe: it changes what is drawn,
+  // never how many hooks were called.
+  if (groupedError) {
+    return (
+      <View style={[s.msgRow, s.naviRow]}>
+        <NaviGroupedErrorBubble message={message} />
+      </View>
+    );
+  }
+
   const task = message.webTask;
   const status = task?.status;
   const options = task?.proposed_options || [];
 
-  // A confirmation is only answerable when there is something concrete to say
-  // yes to. Without a site, "Oui, vas-y" would confirm nothing.
-  const showConfirm = status === 'needs_clarification' && !!task?.target_site;
+  // A confirmation is answerable whenever Agent 5 asked for one. Without a
+  // site, the buttons still resolve yes/no — the server carries pending state.
+  const showConfirm = status === 'needs_clarification' && !task?.stale;
+  const confirmSiteLabel = task?.target_site || 'cette action';
+  const showVoiceRead = isNavi && message.voiceReadPrompt && message.voiceReadText;
+  const showSpeakButton =
+    isNavi && !awaitingFirstToken && !message.hideSpeakButton && !message.voiceReadPrompt;
+
+  // Who is speaking is carried by two channels the design gives for free —
+  // which side the bubble sits on, and whether it is frosted glass or the brand
+  // gradient — so there is no avatar or "Navi" caption to read past on every
+  // single turn.
+  const Bubble = isNavi ? View : LinearGradient;
+  const bubbleProps = isNavi
+    ? { style: [s.bubble, s.naviBubble, compact && s.bubbleCompact] }
+    : {
+        colors: gradients.action,
+        locations: gradients.actionLocations,
+        start: { x: 0, y: 0 },
+        end: { x: 1, y: 1 },
+        style: [s.bubble, s.userBubble, compact && s.bubbleCompact],
+      };
 
   return (
     <View style={[s.msgRow, isNavi ? s.naviRow : s.userRow]}>
-      {isNavi && !compact && <NaviMini size={30} style={s.miniWrap} />}
-      <View style={[s.bubble, isNavi ? s.naviBubble : s.userBubble]}>
-        {isNavi && !compact && <Text style={s.naviLabel}>Navi</Text>}
-
+      {/* The touch target wraps the bubble rather than replacing it: the fill is
+          what says who is speaking (glass or gradient), and a TouchableOpacity
+          cannot be a LinearGradient. The width cap lives here so the bubble
+          inside still measures against the row, not against its own wrapper. */}
+      <TouchableOpacity
+        style={isNavi ? s.naviTouch : s.userTouch}
+        activeOpacity={0.9}
+        onLongPress={async () => {
+          if (message.text) {
+            try {
+              const clip = require('expo-clipboard');
+              if (clip?.setStringAsync) await clip.setStringAsync(message.text);
+            } catch {
+              try {
+                const { Clipboard } = require('react-native');
+                if (Clipboard?.setString) Clipboard.setString(message.text);
+              } catch {}
+            }
+          }
+        }}
+        onPress={() => {
+          if (!isNavi && onMessageSelect && message.text) {
+            onMessageSelect(message.text);
+          }
+        }}
+        delayLongPress={400}
+      >
+        <Bubble {...bubbleProps}>
         {message.image && (
           <Image source={{ uri: message.image }} style={s.msgImage} resizeMode="cover" />
         )}
@@ -116,7 +208,7 @@ export default function NaviMessageBubble({
             fontSize={BASE_BUBBLE_FONT * zoom}
             lineHeight={BASE_BUBBLE_LINE * zoom}
             color={isNavi ? colors.textPrimary : colors.textOnPrimary}
-            accentColor={isNavi ? colors.primary : colors.textOnPrimary}
+            accentColor={isNavi ? colors.accent : colors.textOnPrimary}
             mutedColor={isNavi ? colors.textMuted : colors.textOnPrimary}
             codeBackground={isNavi ? colors.surfaceAlt : colors.overlay}
             // The whole bubble as one announcement, so a screen reader does not
@@ -127,15 +219,39 @@ export default function NaviMessageBubble({
           />
         )}
 
-        {isNavi && !awaitingFirstToken && (
+        {showSpeakButton && (
           <TouchableOpacity
             style={[s.speakBtn, { minHeight: tokens.minTouchTarget / 1.5 }]}
             onPress={() => naviVoice.chatResponse(message.text)}
             accessibilityRole="button"
             accessibilityLabel="Lire la réponse à voix haute"
           >
-            <Ionicons name="volume-medium-outline" size={16} color={colors.primary} />
+            <Ionicons name="volume-medium" size={15} color={colors.accent} />
+            <Text style={s.speakBtnText}>Lis-le moi</Text>
           </TouchableOpacity>
+        )}
+
+        {showVoiceRead && (
+          <View style={s.confirmRow}>
+            <TouchableOpacity
+              style={[s.confirmBtn, s.confirmYes, { minHeight: tokens.minTouchTarget }]}
+              onPress={() => onVoiceReadYes?.(message.voiceReadText, message)}
+              accessibilityRole="button"
+              accessibilityLabel="Oui, lire à voix haute"
+            >
+              <Ionicons name="volume-high" size={18} color={colors.textOnPrimary} />
+              <Text style={s.confirmYesText}>Oui</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[s.confirmBtn, s.confirmNo, { minHeight: tokens.minTouchTarget }]}
+              onPress={() => onVoiceReadNo?.(message)}
+              accessibilityRole="button"
+              accessibilityLabel="Non, ne pas lire"
+            >
+              <Ionicons name="close" size={18} color={colors.textPrimary} />
+              <Text style={s.confirmNoText}>Non</Text>
+            </TouchableOpacity>
+          </View>
         )}
 
         {/* Agent 5 asked something. Two buttons beat typing "oui" — especially
@@ -147,9 +263,9 @@ export default function NaviMessageBubble({
               onPress={() => onConfirm?.(task)}
               accessibilityRole="button"
               accessibilityLabel="Oui, vas-y"
-              accessibilityHint={`Confirme que Navi peut continuer sur ${task.target_site}`}
+              accessibilityHint={`Confirme que Navi peut continuer : ${confirmSiteLabel}`}
             >
-              <Ionicons name="checkmark" size={18} color="#FFFFFF" />
+              <Ionicons name="checkmark" size={18} color={colors.textOnPrimary} />
               <Text style={s.confirmYesText}>Oui, vas-y</Text>
             </TouchableOpacity>
 
@@ -160,7 +276,9 @@ export default function NaviMessageBubble({
               accessibilityLabel="Non, autre chose"
               accessibilityHint="Demande à Navi de proposer autre chose"
             >
-              <Ionicons name="close" size={18} color={colors.text} />
+              {/* Was `colors.text`, a key that does not exist on the palette —
+                  the icon rendered with no colour at all. */}
+              <Ionicons name="close" size={18} color={colors.textPrimary} />
               <Text style={s.confirmNoText}>Non, autre chose</Text>
             </TouchableOpacity>
           </View>
@@ -183,9 +301,9 @@ export default function NaviMessageBubble({
           </View>
         )}
 
-        {/* Kept for a task that was not auto-started, and for returning to one
-            after leaving the Navigator tab. */}
-        {isNavi && status === 'feasible' && (
+        {/* Only when the task has not been started and no agent is live.
+            Otherwise the button fights the running session ("2 chats" look). */}
+        {isNavi && status === 'feasible' && !task?.started && !agentLive && (
           <TouchableOpacity
             style={[s.webTaskBtn, { minHeight: tokens.minTouchTarget }]}
             onPress={() => onOpenTask?.(task)}
@@ -193,84 +311,184 @@ export default function NaviMessageBubble({
             accessibilityLabel="Ouvrir et essayer pour toi"
             accessibilityHint={`Ouvre ${task.target_site} et laisse Navi essayer d’avancer pour vous`}
           >
-            <Ionicons name="compass-outline" size={18} color="#FFFFFF" />
+            <Ionicons name="compass-outline" size={18} color={colors.textOnPrimary} />
             <Text style={s.webTaskBtnText}>Ouvrir et essayer pour toi</Text>
           </TouchableOpacity>
         )}
-      </View>
+        {isNavi && status === 'feasible' && task?.started && agentLive && (
+          <Text style={s.webTaskStartedHint} accessibilityLiveRegion="polite">
+            Navi s’en occupe…
+          </Text>
+        )}
+
+        {isNavi && hasSearchResults && (
+          <>
+            <SearchResultsCard
+              results={localResults}
+              onFilter={() => setShowFilters(true)}
+              onProductSelect={(product) => {
+                const target = product.link || product.name;
+                if (target) submitUserTurn(`Ouvre ${target}`);
+              }}
+            />
+            <FilterPanel
+              visible={showFilters}
+              onClose={() => setShowFilters(false)}
+              availableFilters={getNaviContextManager().getAvailableFilters()}
+              resultCount={localResults.length}
+              onApply={(filters) => {
+                const command = {
+                  filters: {
+                    maxPrice: filters.maxPrice,
+                    minRating: filters.minRating,
+                    brands: filters.brands,
+                  },
+                  sort: filters.sort,
+                };
+                const filtered = applyProductFilters(
+                  getNaviContextManager().getLastResults().length
+                    ? getNaviContextManager().getLastResults()
+                    : searchResults,
+                  command
+                );
+                getNaviContextManager().updateAfterFilter(filters, filtered);
+                setLocalResults(filtered);
+                onResultAction?.('filter_applied', { filters, filtered });
+              }}
+            />
+          </>
+        )}
+
+        {isNavi && !hasSearchResults && hasResultSummary && (
+          <View style={s.resultSummaryWrap}>
+            <NaviResultSummary
+              results={message.resultSummary}
+              taskDescription={message.resultTask || ''}
+              site={message.resultSite || ''}
+              onAction={(actionId) => onResultAction?.(actionId)}
+            />
+          </View>
+        )}
+        </Bubble>
+      </TouchableOpacity>
     </View>
   );
 }
 
+/**
+ * The design's bubble geometry, exactly: 26pt on three corners and 8pt on the
+ * one nearest its speaker, so the tail points without needing a drawn tail.
+ * Navi's side is frosted glass over the ambient ground; the user's is the brand
+ * gradient. Those two fills — plus which edge the bubble hugs — are what say who
+ * is talking, which is why the avatar and the "Navi" caption are gone.
+ */
 function makeStyles(t) {
-  const { colors: c, font } = t;
+  const { colors: c, surfaces: sf, font, fonts: f } = t;
   return StyleSheet.create({
-    msgRow: { flexDirection: 'row', marginBottom: 12, alignItems: 'flex-end' },
+    msgRow: { flexDirection: 'row', marginBottom: 12 },
     naviRow: { justifyContent: 'flex-start' },
     userRow: { justifyContent: 'flex-end' },
-    miniWrap: { marginRight: 6, marginBottom: 2 },
     bubble: {
-      maxWidth: '80%',
-      paddingHorizontal: 14,
-      paddingVertical: 10,
-      borderRadius: 18,
+      paddingHorizontal: 17,
+      paddingVertical: 15,
+      borderRadius: 26,
     },
+    bubbleCompact: { paddingHorizontal: 14, paddingVertical: 12, borderRadius: 20 },
+
+    // The width caps sit on the touch wrapper, not on the bubble: nested against
+    // its own wrapper a second percentage would compound (88% of 88%) and quietly
+    // narrow every bubble in the thread.
+    naviTouch: { maxWidth: '88%' },
+    userTouch: { maxWidth: '82%' },
+
     naviBubble: {
-      backgroundColor: c.surface,
-      borderBottomLeftRadius: 4,
-      borderWidth: 1,
-      borderColor: c.cardBorder,
+      borderBottomLeftRadius: 8,
+      backgroundColor: sf.glass,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassBorder,
+      shadowColor: sf.shadow,
+      shadowOpacity: 0.16,
+      shadowRadius: 19,
+      shadowOffset: { width: 0, height: 10 },
+      elevation: 2,
     },
-    userBubble: { backgroundColor: c.primary, borderBottomRightRadius: 4 },
-    naviLabel: {
-      fontSize: font(11),
-      fontWeight: '700',
-      color: c.primary,
-      marginBottom: 3,
+    userBubble: {
+      borderBottomRightRadius: 8,
+      shadowColor: sf.shadow,
+      shadowOpacity: 0.4,
+      shadowRadius: 17,
+      shadowOffset: { width: 0, height: 10 },
+      elevation: 4,
     },
+    resultSummaryWrap: { marginTop: 10, marginHorizontal: -8 },
+
     // `bubbleText` / `naviText` / `userText` are gone with the plain <Text>:
     // NaviMarkdownText is handed the composed size and the resolved colour
     // directly, because it needs both per block rather than once per bubble.
-    msgImage: { width: 180, height: 130, borderRadius: 12, marginBottom: 8 },
-    dots: { flexDirection: 'row', gap: 4, paddingVertical: 6 },
-    dot: { width: 7, height: 7, borderRadius: 4, backgroundColor: c.primary },
-    speakBtn: { alignSelf: 'flex-start', marginTop: 6, justifyContent: 'center' },
+    msgImage: { width: 180, height: 130, borderRadius: NaviRadii.md, marginBottom: 10 },
+    dots: { flexDirection: 'row', gap: 5, paddingVertical: 5 },
+    dot: { width: 7, height: 7, borderRadius: 4, backgroundColor: c.accent },
 
-    confirmRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
+    speakBtn: {
+      alignSelf: 'flex-start',
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+      marginTop: 10,
+      paddingHorizontal: 13,
+      paddingVertical: 7,
+      borderRadius: NaviRadii.pill,
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
+    },
+    speakBtnText: { fontFamily: f.bold, fontSize: font(12), color: c.accent },
+
+    confirmRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
     confirmBtn: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
       gap: 6,
-      paddingHorizontal: 14,
-      borderRadius: 12,
+      paddingHorizontal: 16,
+      borderRadius: NaviRadii.pill,
     },
     confirmYes: { backgroundColor: c.primary },
-    confirmYesText: { color: c.textOnPrimary, fontWeight: '700', fontSize: font(15) },
-    confirmNo: { backgroundColor: c.surfaceAlt, borderWidth: 1, borderColor: c.cardBorder },
-    confirmNoText: { color: c.textPrimary, fontWeight: '600', fontSize: font(15) },
+    confirmYesText: { fontFamily: f.bold, color: c.textOnPrimary, fontSize: font(14) },
+    confirmNo: {
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
+    },
+    confirmNoText: { fontFamily: f.semibold, color: c.textPrimary, fontSize: font(14) },
 
-    optionsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 },
+    optionsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
     optionChip: {
       justifyContent: 'center',
-      paddingHorizontal: 12,
-      borderRadius: 999,
-      backgroundColor: c.surfaceAlt,
-      borderWidth: 1,
-      borderColor: c.cardBorder,
+      paddingHorizontal: 15,
+      borderRadius: NaviRadii.pill,
+      backgroundColor: sf.glassSoft,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassSoftBorder,
     },
-    optionChipText: { color: c.textPrimary, fontSize: font(14) },
+    optionChipText: { fontFamily: f.semibold, color: c.textPrimary, fontSize: font(13.5) },
 
     webTaskBtn: {
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'center',
       gap: 8,
-      marginTop: 10,
-      paddingHorizontal: 14,
-      borderRadius: 12,
+      marginTop: 12,
+      paddingHorizontal: 16,
+      borderRadius: NaviRadii.pill,
       backgroundColor: c.primary,
     },
-    webTaskBtnText: { color: c.textOnPrimary, fontWeight: '700', fontSize: font(15) },
+    webTaskBtnText: { fontFamily: f.bold, color: c.textOnPrimary, fontSize: font(14) },
+    webTaskStartedHint: {
+      marginTop: 10,
+      fontFamily: f.bold,
+      fontSize: font(13),
+      color: c.accent,
+    },
   });
 }

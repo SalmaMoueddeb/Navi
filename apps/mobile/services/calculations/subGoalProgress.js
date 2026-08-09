@@ -1,0 +1,262 @@
+/**
+ * NAVI — which of the user's steps are actually finished.
+ *
+ * WHY THE PLANNER DOES NOT DECIDE THIS. The planner returns `sub_goal: n` to say
+ * which step it thinks it is on, and that number is a HINT, nothing more. "Have
+ * I finished?" is exactly the question a model that has lost the plot answers
+ * wrongly, and the failure is self-reinforcing: a step wrongly marked done is
+ * skipped forever, a step wrongly left open is repeated forever. The run that
+ * prompted this work was the second kind — six steps re-running one search.
+ *
+ * FOUR WAYS THE PLANNER'S TAG WOULD LIE, all of them ordinary:
+ *
+ *   - the model omits `sub_goal` entirely;
+ *   - `suggestShoppingAction` produces actions locally, with no tag at all;
+ *   - a search submit changes the URL (`impact: major`) while the click that
+ *     opens a result is never tagged;
+ *   - dismissing a cookie banner is `impact: major` for a completely unrelated
+ *     reason.
+ *
+ * So completion is decided HERE, from things that can be observed: where the
+ * page went, what Agent 6 says it is, and what the history says was done.
+ *
+ * TWO RULES THAT ARE NOT OBVIOUS AND MATTER MOST:
+ *
+ *   ORDER IS THE USER'S. A step cannot complete before the one in front of it.
+ *   Landing on an article by luck does not mean the search was performed —
+ *   and if it did, the agent would skip the search the user asked for.
+ *
+ *   DONE IS FOREVER. Navigating back to a results page must not re-open
+ *   `search`. Without this the agent oscillates: open a result, go back, decide
+ *   the search is unfinished, search again. That is the original bug with extra
+ *   steps.
+ *
+ * PURE, so it can be checked without a device — see
+ * `services/__manual__/subGoalProgress.check.js`.
+ */
+
+/** Query strings and fragments differ across a search without the page changing. */
+function pagePath(url) {
+  const text = String(url || '');
+  if (!text) return '';
+  const withoutFragment = text.split('#')[0];
+  return withoutFragment.split('?')[0].replace(/\/+$/, '').toLowerCase();
+}
+
+function queryPart(url) {
+  const text = String(url || '');
+  const index = text.indexOf('?');
+  return index === -1 ? '' : text.slice(index + 1).split('#')[0];
+}
+
+function sameOrigin(url, site) {
+  const host = String(url || '')
+    .replace(/^[a-z]+:\/\//i, '')
+    .split('/')[0]
+    .toLowerCase();
+  const want = String(site || '')
+    .replace(/^[a-z]+:\/\//i, '')
+    .split('/')[0]
+    .toLowerCase();
+  if (!host || !want) return false;
+  const bare = (value) => value.replace(/^www\./, '');
+  return bare(host) === bare(want) || bare(host).endsWith(`.${bare(want)}`);
+}
+
+/** A URL that is a search / results page rather than a piece of content. */
+const SEARCH_URL_RE =
+  /[?&](q|query|search|s|k|text|recherche|search_query)=|\/search\/result|\/search|\/recherche|special:search|\/results\b/i;
+
+function looksLikeSearchUrl(url) {
+  return SEARCH_URL_RE.test(String(url || ''));
+}
+
+const { marksSearchSubmitted } = require('./shoppingHeuristics');
+
+/**
+ * Did the history successfully submit a search?
+ *
+ * Requires an explicit submit or a click on a search control — not any click
+ * after typing, which falsely completed search on pages that already had query
+ * params in the URL.
+ */
+function searchWasSubmitted(history) {
+  const entries = Array.isArray(history) ? history : [];
+  for (const entry of entries) {
+    if (!entry || entry.ok !== true) continue;
+    if (entry.type === 'submit' || entry.searchSubmit === true) return true;
+  }
+  return false;
+}
+
+/** Agent 6's reading of the page, when there is one. */
+function pageState(analysis) {
+  const progress = analysis && analysis.goal_progress;
+  if (!progress || typeof progress !== 'object') return null;
+  const state = String(progress.page_state || '').trim();
+  return state || null;
+}
+
+/**
+ * Is this one step finished?
+ *
+ * Returns a boolean, and NEVER `true` on a guess: when the evidence a rule
+ * wants is missing (Agent 6 timed out, no URL), the rule degrades to the
+ * weakest observation it can still make — the URL test — rather than to `true`.
+ * A step wrongly marked done is skipped for the rest of the run.
+ */
+function isStepComplete(goal, context) {
+  const {
+    beforeUrl = '',
+    afterUrl = '',
+    targetSite = '',
+    analysis = null,
+    history = [],
+    snapshot = null,
+  } = context || {};
+
+  const state = pageState(analysis);
+  const submitted = searchWasSubmitted(history);
+
+  switch (goal.action) {
+    case 'navigate':
+      // Arriving is the whole step.
+      return sameOrigin(afterUrl, targetSite);
+
+    case 'search': {
+      if (!submitted) return false;
+      if (looksLikeSearchUrl(afterUrl)) return true;
+      const pathMoved = pagePath(beforeUrl) !== pagePath(afterUrl);
+      const queryMoved = queryPart(beforeUrl) !== queryPart(afterUrl);
+      const moved = pathMoved || queryMoved;
+      if (state) return state === 'results' || state === 'article';
+      // SPA results (YouTube, etc.): DOM refills heavily without a URL change.
+      const beforeCount = Number(context.beforeElementCount);
+      const afterCount = Number(context.afterElementCount);
+      if (
+        Number.isFinite(beforeCount) &&
+        Number.isFinite(afterCount) &&
+        afterCount - beforeCount >= 10
+      ) {
+        return true;
+      }
+      return !!moved;
+    }
+
+    case 'open_result': {
+      // Only meaningful once there were results to open. The ordering guard in
+      // `updateSubGoals` enforces that too; repeated here because this function
+      // is also used to answer "is this one step done?" on its own.
+      if (!submitted) return false;
+      if (state) return state === 'article' || state === 'form';
+      // No Agent 6: we left the results page for something that is not another
+      // search. That is what opening a result looks like from the outside.
+      return !!afterUrl && !looksLikeSearchUrl(afterUrl) && !!beforeUrl && pagePath(beforeUrl) !== pagePath(afterUrl);
+    }
+
+    case 'filter':
+    case 'sort': {
+      if (state === 'results' || state === 'article') return true;
+      if (queryPart(beforeUrl) !== queryPart(afterUrl)) return true;
+      const before = Number(context.beforeElementCount);
+      const after = Number(context.afterElementCount);
+      if (Number.isFinite(before) && Number.isFinite(after)) {
+        return Math.abs(after - before) >= 3;
+      }
+      return false;
+    }
+
+    case 'fill': {
+      // A field that now holds something it did not hold before.
+      const filled = (snapshot?.elements || []).filter((element) => element.filled).length;
+      return filled > 0;
+    }
+
+    case 'read':
+      // Reading is done when there is something to read.
+      return state === 'article' || state === 'results';
+
+    default:
+      return false;
+  }
+}
+
+/**
+ * The step list, updated from what the page did.
+ *
+ * @param {Array<object>} subGoals
+ * @param {object} context see `isStepComplete`
+ * @returns {{subGoals: Array<object>, changed: boolean, current: object|null}}
+ */
+function updateSubGoals(subGoals, context) {
+  const list = Array.isArray(subGoals) ? subGoals : [];
+  if (list.length === 0) {
+    return { subGoals: list, changed: false, current: null };
+  }
+
+  let changed = false;
+  const next = [];
+
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+
+    // `done` is always a boolean on the way out, whatever came in. The planner
+    // renders `[FAIT]` off it and `allComplete` reduces over it; an `undefined`
+    // read as falsy by one caller and rendered as "undefined" by another is the
+    // kind of difference that only shows up in a prompt nobody looks at.
+    const goal = { ...raw, done: raw.done === true };
+
+    // DONE IS FOREVER. Re-evaluating a finished step is how the agent
+    // oscillates: open a result, go back, decide the search is unfinished,
+    // search again.
+    if (goal.done) {
+      next.push(goal);
+      continue;
+    }
+
+    // ORDER IS THE USER'S. Everything before this must be finished first —
+    // otherwise arriving on an article by accident would retire the search the
+    // user actually asked for.
+    const earlierUnfinished = next.some((earlier) => !earlier.done);
+    if (earlierUnfinished) {
+      next.push(goal);
+      continue;
+    }
+
+    if (isStepComplete(goal, context)) {
+      next.push({ ...goal, done: true });
+      changed = true;
+    } else {
+      next.push(goal);
+    }
+  }
+
+  return {
+    subGoals: next,
+    changed,
+    current: next.find((goal) => !goal.done) || null,
+  };
+}
+
+/** Everything the user asked for is finished. */
+function allComplete(subGoals) {
+  const list = Array.isArray(subGoals) ? subGoals : [];
+  return list.length > 0 && list.every((goal) => goal && goal.done);
+}
+
+/** The step the agent should be working on, or null when there are none left. */
+function currentSubGoal(subGoals) {
+  const list = Array.isArray(subGoals) ? subGoals : [];
+  return list.find((goal) => goal && !goal.done) || null;
+}
+
+module.exports = {
+  updateSubGoals,
+  isStepComplete,
+  allComplete,
+  currentSubGoal,
+  searchWasSubmitted,
+  looksLikeSearchUrl,
+  sameOrigin,
+  pagePath,
+};

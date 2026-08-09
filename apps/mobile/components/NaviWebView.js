@@ -14,7 +14,7 @@
  */
 
 import React, { useRef, useState, useCallback, useImperativeHandle, forwardRef, useMemo } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Platform } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { Ionicons } from '@expo/vector-icons';
 
@@ -126,8 +126,12 @@ const NaviWebView = forwardRef(({
   // ── Messages du WebView ──────────────────
 
   const onMessage = useCallback((event) => {
+    const raw = event.nativeEvent.data;
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return;
     try {
-      const payload = JSON.parse(event.nativeEvent.data);
+      const payload = JSON.parse(trimmed);
       switch (payload.channel) {
         case 'dom_ready':
           onDomReady?.(payload.data);
@@ -177,6 +181,9 @@ const NaviWebView = forwardRef(({
         style={s.webview}
         javaScriptEnabled
         domStorageEnabled
+        sharedCookiesEnabled={Platform.OS === 'ios'}
+        thirdPartyCookiesEnabled={Platform.OS === 'android'}
+        cacheEnabled
         onMessage={onMessage}
         onNavigationStateChange={onNavigationStateChange}
         onLoadStart={() => setIsLoading(true)}
@@ -185,7 +192,7 @@ const NaviWebView = forwardRef(({
         // Tells sites that honour prefers-color-scheme to serve their own dark
         // theme, so the browser inside a dark app is not a white rectangle.
         forceDarkOn={tokens.scheme === 'dark'}
-        userAgent="NaviAssistant/1.0"
+        // Platform-default WebView UA — no custom bot token.
       />
 
       {showNavBar && (

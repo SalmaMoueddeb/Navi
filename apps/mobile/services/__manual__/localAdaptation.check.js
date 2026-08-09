@@ -2,10 +2,12 @@ const assert = require('assert');
 const {
   deriveLocalAdaptation,
   mergeAdaptations,
+  buildSuggestions,
   profileIdFor,
   BASE_TOUCH_TARGET,
 } = require('../calculations/localAdaptation');
 const { capabilitiesFromMiniGames } = require('../NaviCapabilitySync');
+const { PRESETS, previewAdaptation, rowsFromValues } = require('../capabilityLab');
 const realAggregate = require('../../mascot_mini_games_docs/output_salma.json');
 
 // --- nothing to go on means no adaptation ------------------------------------
@@ -21,7 +23,7 @@ assert.strictEqual(
     { name: 'reading_comfort', value: 0.9 },
     { name: 'motor_precision', value: 0.9 },
     { name: 'tremor_index', value: 0.05 },
-    { name: 'detail_processing_affinity', value: 0.8 },
+    { name: 'mistap_rate', value: 0.1 },
   ]),
   null,
   'good scores must not trigger an adaptation'
@@ -60,13 +62,35 @@ assert.strictEqual(
     { name: 'reading_comfort', value: 0 },
     { name: 'motor_precision', value: 0 },
     { name: 'tremor_index', value: 1 },
-    { name: 'detail_processing_affinity', value: 0 },
+    { name: 'mistap_rate', value: 0.9 },
+    { name: 'hesitation_rate', value: 0.8 },
   ]);
   assert.ok(worst.fontScale > 1, 'text only grows');
   assert.ok(worst.minTouchTarget > BASE_TOUCH_TARGET, 'targets only grow');
-  assert.strictEqual(worst.contrast, 'high');
   assert.strictEqual(worst.reduceMotion, true);
+  assert.strictEqual(worst.pacing, 'slow');
   assert.ok(worst.reason.length > 0, 'the user is owed a reason, not just a change');
+}
+
+// --- extension rates drive chrome tokens -------------------------------------
+{
+  const mistap = deriveLocalAdaptation([{ name: 'mistap_rate', value: 0.75 }]);
+  assert.strictEqual(mistap.minTouchTarget, 60);
+  const zoom = deriveLocalAdaptation([{ name: 'zoom_rate', value: 0.55 }]);
+  assert.strictEqual(zoom.fontScale, 1.25);
+  const hes = deriveLocalAdaptation([{ name: 'hesitation_rate', value: 0.5 }]);
+  assert.strictEqual(hes.pacing, 'slow');
+  const suggestions = buildSuggestions(mistap, {});
+  assert.ok(suggestions.some((s) => s.token === 'minTouchTarget'));
+}
+
+// --- lab presets produce rows + suggestions ----------------------------------
+{
+  const preview = previewAdaptation(PRESETS.extension_lutte.values);
+  assert.ok(preview.capabilities.length >= 3);
+  assert.ok(preview.proposed);
+  assert.ok(preview.suggestions.length > 0);
+  assert.strictEqual(rowsFromValues(PRESETS.confortable.values).length, 9);
 }
 
 // --- the profile id is deterministic -----------------------------------------

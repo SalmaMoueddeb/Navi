@@ -46,9 +46,9 @@ import { mapWireType, summariseWindow } from '@/services/calculations/userStateS
 // ALWAYS_REPLAY_MINI_GAMES in app/_layout.js.
 export const USER_STATE_DETECTION_DEFAULT = true;
 
-// One sample per two minutes of active use: long enough for rates to mean
-// something, short enough that a bad stretch is not averaged away.
-const TICK_ACTIVE_MS = 2 * 60000;
+// One sample per two minutes of active use (15s in __DEV__ for adaptation tests).
+const TICK_ACTIVE_MS =
+  typeof __DEV__ !== 'undefined' && __DEV__ ? 15_000 : 2 * 60000;
 const TICK_CHECK_MS = 10000;
 
 const BURST_DURATION_MS = 3000;
@@ -103,6 +103,10 @@ export class NaviUserStateAgent {
     this._burstGyro = [];
     this._lastBurstAt = 0;
     this._latestTremor = null;
+    this._lastTremorDebug = null;
+    this._navigationAt = null;
+    this._firstTapAfterNavMs = null;
+    this._periodicBurstInterval = null;
 
     this._sensorAvailability = null;
     this._lowPower = false;
@@ -139,7 +143,15 @@ export class NaviUserStateAgent {
       this._maybeEmit();
     }, TICK_CHECK_MS);
 
-    this.logger.log?.(`[UserState] started (tick every ${TICK_ACTIVE_MS / 60000} min of active time)`);
+    // Periodic held burst (not only post-tap) so tremor can land without
+    // requiring a finger-up event every time.
+    this._periodicBurstInterval = setInterval(() => {
+      this._scheduleBurst();
+    }, BURST_THROTTLE_MS);
+
+    this.logger.log?.(
+      `[UserState] started (tick every ${TICK_ACTIVE_MS / 1000}s of active time)`
+    );
     return true;
   }
 
@@ -150,6 +162,10 @@ export class NaviUserStateAgent {
     if (this._tickInterval) {
       clearInterval(this._tickInterval);
       this._tickInterval = null;
+    }
+    if (this._periodicBurstInterval) {
+      clearInterval(this._periodicBurstInterval);
+      this._periodicBurstInterval = null;
     }
     this._unwatchAppState();
     this._unwatchLowPower();
@@ -180,6 +196,19 @@ export class NaviUserStateAgent {
       await this.start();
     }
     return consent;
+  }
+
+  /** Last capabilities synced — used by Adapter / presentationFor. */
+  getLastCapabilities() {
+    return Array.isArray(this._lastSyncedCapabilities)
+      ? this._lastSyncedCapabilities
+      : [];
+  }
+
+  /** Seed capabilities before the first UserState sync (mini-games path). */
+  seedCapabilities(capabilities) {
+    if (!Array.isArray(capabilities) || capabilities.length === 0) return;
+    this._lastSyncedCapabilities = capabilities;
   }
 
   setAdaptationProfile(profileId) {
@@ -304,6 +333,13 @@ export class NaviUserStateAgent {
 
     // A drag is not a tap; scoring its travel as hand jitter would be wrong.
     if (touch.maxDriftPx < 24) {
+      if (
+        this._navigationAt &&
+        this._firstTapAfterNavMs == null &&
+        Date.now() - this._navigationAt < 15000
+      ) {
+        this._firstTapAfterNavMs = Date.now() - this._navigationAt;
+      }
       this._push({ type: 'tap', durationMs, jitterPx }, TAP_JITTER_SURFACE);
     }
 
@@ -343,6 +379,8 @@ export class NaviUserStateAgent {
   }
 
   recordNavigation(screen) {
+    this._navigationAt = Date.now();
+    this._firstTapAfterNavMs = null;
     this._push({ type: 'navigation', screen }, 'native');
   }
 
@@ -494,13 +532,35 @@ export class NaviUserStateAgent {
 
     try {
       const burst = alignBurst(accel, gyro, SAMPLE_RATE_HZ);
+      if (!burst) {
+        this._lastTremorDebug = { rejected: true, rejectReason: 'alignFailed' };
+        return;
+      }
       const reading = computeDeviceTremorIndex(burst);
-      // null means the window did not qualify at all (phone on a table, walking,
-      // gross motion). That is NOT a tremor-free result, so nothing is recorded.
-      if (reading) this._latestTremor = reading;
+      if (reading?.rejected) {
+        this._lastTremorDebug = reading;
+        this.logger.debug?.(
+          `[UserState] tremor rejected: ${reading.rejectReason}`
+        );
+        return;
+      }
+      if (reading && Number.isFinite(reading.index)) {
+        this._latestTremor = reading;
+        this._lastTremorDebug = { ok: true, index: reading.index };
+      }
     } catch (e) {
       this.logger.debug?.('[UserState] tremor scoring failed:', e.message);
     }
+  }
+
+  /**
+   * Force one sensor burst then emit a sample (Compte lab / __DEV__).
+   */
+  async measureTremorNow() {
+    this._lastBurstAt = 0;
+    await this._beginBurst();
+    await new Promise((r) => setTimeout(r, BURST_DURATION_MS + 200));
+    return this._maybeEmit({ force: true });
   }
 
   /**
@@ -558,6 +618,7 @@ export class NaviUserStateAgent {
     const windowEnd = Date.now();
     const surfaces = [...this._surfaces];
     const tremor = this._latestTremor;
+    const firstTapAfterNavMs = this._firstTapAfterNavMs;
     // Captured before any await. setAdaptationProfile forces an emit and then
     // changes the profile, so reading it later would stamp this window with the
     // profile that replaced it — exactly the mislabelling profile scoping exists
@@ -570,6 +631,7 @@ export class NaviUserStateAgent {
     this._surfaces.clear();
     this._windowStart = windowEnd;
     this._latestTremor = null;
+    this._firstTapAfterNavMs = null;
     this._accumulatedActiveMs = 0;
     this._activeSince = this._appState === 'active' ? windowEnd : null;
 
@@ -577,6 +639,9 @@ export class NaviUserStateAgent {
       await this._readContext();
       const baseline = await this.store.getScoringBaseline();
       const signals = summariseWindow({ events, activeMs, windowStart, windowEnd });
+      if (Number.isFinite(firstTapAfterNavMs) && signals.motor) {
+        signals.motor.firstTapAfterNavMs = firstTapAfterNavMs;
+      }
 
       const sensors = ['touch'];
       if (tremor && Array.isArray(tremor.sensors)) sensors.unshift(...tremor.sensors);
@@ -591,7 +656,7 @@ export class NaviUserStateAgent {
         surfaces,
         sensors,
         signals,
-        tremor,
+        tremor: tremor && !tremor.rejected ? tremor : null,
         baseline,
       });
 
@@ -672,6 +737,7 @@ export class NaviUserStateAgent {
       droppedEvents: this._droppedEvents,
       surfaces: [...this._surfaces],
       lowPower: this._lowPower,
+      lastTremorDebug: this._lastTremorDebug,
       lastTremor: this._latestTremor,
       sensorAvailability: this._sensorAvailability,
       profileId: this._profileId,

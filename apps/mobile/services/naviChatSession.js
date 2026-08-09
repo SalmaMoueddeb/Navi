@@ -31,10 +31,102 @@ import { transcriptFor } from '@/constants/naviAgentStatus';
 import naviVoice from '@/components/NaviVoice';
 import { agentDebug } from '@/services/calculations/naviAgentDebug';
 import { frenchTaskLabel } from '@/services/calculations/taskLabels';
+import { getNaviContextManager } from '@/services/NaviContextManager';
+import { productsFromResultSample } from '@/services/calculations/productFilters';
+import { buildDigest } from '@/services/calculations/resultDigest';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { naviRequest } from '@/lib/naviApi';
+
+const STORAGE_KEY = '@navi_chat_messages';
+const SESSION_STORAGE_KEY = '@navi_chat_session_id';
+/** Cap persisted transcript (Phase 11) — unbounded AsyncStorage was a risk. */
+const MAX_PERSISTED_MESSAGES = 200;
 
 let service = null;
 let messages = [];
 let inFlight = false;
+
+/**
+ * Load persisted messages asynchronously.
+ *
+ * THIS IS WRAPPED BECAUSE IT USED TO KILL THE DEV SERVER. These two reads ran
+ * bare at module scope, and `AsyncStorage.getItem` does not merely return a
+ * rejected promise when there is no storage behind it — on the web build it
+ * reaches for `window.localStorage` and throws SYNCHRONOUSLY. A synchronous
+ * throw during module evaluation propagates straight out of the factory, so
+ * `expo start` (which prerenders the web routes in Node, where there is no
+ * `window`) died with `ReferenceError: window is not defined` before it ever
+ * finished booting. Nothing could connect to it — the phone's "no apps
+ * connected" and the dead QR were both this.
+ *
+ * The `.catch()` on the second chain was no protection: it catches rejections,
+ * and this was never a rejection.
+ *
+ * An import must not be able to take the process down. Storage hydration is
+ * best-effort by nature — a device with no history simply starts empty — so a
+ * failure here degrades to exactly that.
+ */
+function hydrateFromStorage() {
+  try {
+    AsyncStorage.getItem(STORAGE_KEY)
+      .then((data) => {
+        if (!data) return;
+        try {
+          const parsed = JSON.parse(data);
+          if (Array.isArray(parsed) && messages.length === 0) {
+            messages = parsed;
+            notify();
+          }
+        } catch (e) {
+          console.warn('Failed to load chat history', e);
+        }
+      })
+      .catch(() => {});
+
+    AsyncStorage.getItem(SESSION_STORAGE_KEY)
+      .then((sid) => {
+        if (sid) getSharedChatbotService().sessionId = sid;
+      })
+      .then(() => resyncAgent5Session())
+      .catch(() => {});
+  } catch (e) {
+    // No storage in this environment — the web prerender pass, mainly. The app
+    // starts with an empty history rather than not starting.
+    console.debug('[chat] storage unavailable at startup:', e?.message);
+  }
+}
+
+hydrateFromStorage();
+
+/** Drop stale confirmation chips when the server has no pending_confirmation. */
+export async function resyncAgent5Session() {
+  const service = getSharedChatbotService();
+  const sid = service.sessionId;
+  if (!sid) return;
+  try {
+    // GET, EXPLICITLY. `naviRequest` defaults to POST, and this route is
+    // `@router.get` — so every call answered 405 Method Not Allowed and this
+    // function has never once done its job. The `catch` below reads an offline
+    // device and a 405 identically, which is why it never showed up as an error:
+    // the only trace was a line in the server log.
+    const data = await naviRequest(
+      `/api/v1/chat/session?session_id=${encodeURIComponent(sid)}`,
+      { method: 'GET' }
+    );
+    if (data?.has_pending) return;
+    let changed = false;
+    const next = messages.map((m) => {
+      if (m.webTask?.status === 'needs_clarification') {
+        changed = true;
+        return { ...m, webTask: { ...m.webTask, status: 'stale', stale: true } };
+      }
+      return m;
+    });
+    if (changed) setMessages(next);
+  } catch {
+    // Offline — keep local UI; user can still type.
+  }
+}
 
 /** Matches chat replies that falsely claim Navi cannot browse. */
 const NAV_DENIAL_RE =
@@ -68,6 +160,44 @@ export function rewriteStaleNavDenial(task) {
     getSharedChatbotService().replaceDenialHistory(confirm);
     agentDebug('rewrite_denial', { site: task.target_site });
   }
+  return changed;
+}
+
+/**
+ * Hide "Ouvrir et essayer pour toi" once a session is actually running for that
+ * task — otherwise the dock still shows a re-admit CTA at step 5.
+ */
+export function markWebTasksStarted(task) {
+  const site = task?.target_site;
+  let changed = false;
+  const next = messages.map((m) => {
+    if (m.role !== 'navi' || !m.webTask || m.webTask.status !== 'feasible') {
+      return m;
+    }
+    if (m.webTask.started) return m;
+    if (site && m.webTask.target_site && m.webTask.target_site !== site) {
+      return m;
+    }
+    changed = true;
+    return { ...m, webTask: { ...m.webTask, started: true } };
+  });
+  if (changed) {
+    setMessages(next);
+    agentDebug('web_task_started', { site: site || null });
+  }
+  return changed;
+}
+
+/** After dismiss, allow the admit CTA again so the user can retry. */
+export function clearWebTasksStarted() {
+  let changed = false;
+  const next = messages.map((m) => {
+    if (m.role !== 'navi' || !m.webTask?.started) return m;
+    changed = true;
+    const { started: _drop, ...webTask } = m.webTask;
+    return { ...m, webTask };
+  });
+  if (changed) setMessages(next);
   return changed;
 }
 
@@ -119,6 +249,21 @@ export function getMessages() {
   return messages;
 }
 
+/**
+ * Last N transcript turns for Agent 5 / Agent 8 session awareness.
+ * Role + clipped text only — no images, no webTask blobs.
+ */
+export function getRecentTurns(limit = 6) {
+  const max = Math.max(1, Math.min(12, Number(limit) || 6));
+  return messages
+    .filter((m) => m && (m.role === 'user' || m.role === 'navi') && m.text)
+    .slice(-max)
+    .map((m) => ({
+      role: m.role === 'navi' ? 'navi' : 'user',
+      text: String(m.text).replace(/\s+/g, ' ').trim().slice(0, 200),
+    }));
+}
+
 /** True while a reply is streaming. Both surfaces must respect it. */
 export function isSending() {
   return inFlight;
@@ -130,8 +275,14 @@ export function subscribeMessages(listener) {
 }
 
 function setMessages(next) {
-  messages = next;
+  const capped =
+    Array.isArray(next) && next.length > MAX_PERSISTED_MESSAGES
+      ? next.slice(-MAX_PERSISTED_MESSAGES)
+      : next;
+  messages = capped;
   notify();
+  // Persist asynchronously without blocking
+  AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(capped)).catch(() => {});
 }
 
 /** Append a message and return its index, so the caller can update it later. */
@@ -139,6 +290,40 @@ export function appendMessage(message) {
   const next = [...messages, message];
   setMessages(next);
   return next.length - 1;
+}
+
+const VOICE_READ_QUESTION = 'Voulez-vous que je le lise à voix haute ?';
+
+/**
+ * Show a heading outline in the dock and ask before TTS (no auto-read).
+ *
+ * @param {string} outline formatted multi-line outline
+ * @returns {{ outlineIndex: number, promptIndex: number }|null}
+ */
+export function presentPageOutlineInChat(outline) {
+  const text = String(outline || '').trim();
+  if (!text) return null;
+  const outlineIndex = appendMessage({
+    role: 'navi',
+    text,
+    hideSpeakButton: true,
+  });
+  const promptIndex = appendMessage({
+    role: 'navi',
+    text: VOICE_READ_QUESTION,
+    voiceReadPrompt: true,
+    voiceReadText: text,
+  });
+  return { outlineIndex, promptIndex };
+}
+
+export function dismissVoiceReadPrompt(promptIndex, { spoke = false } = {}) {
+  if (promptIndex < 0 || promptIndex >= messages.length) return;
+  const patch = { voiceReadPrompt: false };
+  if (!spoke) {
+    patch.text = 'D’accord — le sommaire reste dans la conversation.';
+  }
+  updateMessage(promptIndex, patch);
 }
 
 export function updateMessage(index, patch) {
@@ -159,10 +344,36 @@ export function updateMessage(index, patch) {
  */
 export async function sendChatMessage(
   text,
-  { image = null, imageUri = null, pageContext = null, interactionMode = 'text', speak = true } = {}
+  {
+    image = null,
+    imageUri = null,
+    pageContext = null,
+    sessionContext = null,
+    interactionMode = 'text',
+    speak = true,
+  } = {}
 ) {
   const trimmed = (text || '').trim();
-  if ((!trimmed && !image) || inFlight) return null;
+  if (!trimmed && !image) return null;
+
+  // A second voice turn while chat is still streaming used to return null with
+  // no bubble and no spoken feedback — mic kept listening, chat stayed empty.
+  if (inFlight) {
+    if (interactionMode === 'voice') {
+      try {
+        await naviVoice.speak('Un instant, je termine.');
+      } catch {
+        /* ignore */
+      }
+      const started = Date.now();
+      while (inFlight && Date.now() - started < 10000) {
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      if (inFlight) return null;
+    } else {
+      return null;
+    }
+  }
 
   const displayText = trimmed || 'Analyse cette image';
   setInteractionMode(interactionMode);
@@ -188,11 +399,17 @@ export async function sendChatMessage(
     const response = await getSharedChatbotService().sendMessage(displayText, {
       image,
       pageContext,
+      sessionContext,
       interactionMode,
       onToken: (accumulated) => updateMessage(replyIndex, { text: accumulated }),
     });
 
     if (!response) return null;
+
+    if (response.sessionId) {
+      getSharedChatbotService().sessionId = response.sessionId;
+      AsyncStorage.setItem(SESSION_STORAGE_KEY, response.sessionId).catch(() => {});
+    }
 
     if (response.isError) {
       updateMessage(replyIndex, { text: response.errorMessage });
@@ -247,7 +464,10 @@ export async function sendChatMessage(
       });
     }
 
-    if (speak && response.text) naviVoice.chatResponse(response.text);
+    if (speak && response.text) {
+      // Await TTS so conversation mode can listen for the next turn after.
+      await naviVoice.chatResponse(response.text);
+    }
     return response;
   } finally {
     inFlight = false;
@@ -268,26 +488,95 @@ export async function sendChatMessage(
  * report ("j'ai cherché des billets sur…") reads to `_looks_like_web_task` like
  * a fresh web request.
  */
-export function reportAgentOutcome(result, { task = null } = {}) {
+export function reportAgentOutcome(result, { task = null, pageContext = null, analysis = null } = {}) {
   if (!result) return;
 
   const site = task?.target_site || '';
   const onSite = site ? ` sur ${site}` : '';
 
-  // The wording comes from `constants/naviAgentStatus`, shared with the overlay,
+  // Seed session context from the live page sample so follow-ups like
+  // "filtre selon le prix" refine results instead of re-searching.
+  if (result.status === 'done' && pageContext?.result_sample?.length) {
+    const query =
+      task?.parameters?.query ||
+      task?.parameters?.produit ||
+      task?.task_description ||
+      '';
+    const products = productsFromResultSample(pageContext.result_sample, {
+      query,
+      site,
+    });
+    if (products.length) {
+      getNaviContextManager().updateAfterSearch(query, products, site);
+    }
+  }
+
+  // The wording comes from `constants/naviAgentStatus`, shared with the dock's
+  // agent-status header,
   // so the floating sheet and the conversation can never describe the same run
   // differently. Null means this status should say nothing — `stopped` is the
   // user having pressed "Reprendre la main".
-  const text = transcriptFor(result.status, { site, message: result.message });
+  // Prefer the agent's history-based flag — step count alone includes failed
+  // attempts and would soften a true cold failure.
+  const hadProgress = result.hadProgress === true;
+
+  // WHAT THE RUN ACTUALLY FOUND, so a `budget` or `stuck` ending reports the
+  // task rather than the step counter. Agent 6's reading of the page is
+  // preferred over `result_sample`: it is the model's answer to "what are the
+  // results here", where the sample is whatever link labels the snapshot
+  // happened to carry. Both are already on hand — neither costs a call.
+  const findings =
+    result.goalProgress?.result_items?.length
+      ? result.goalProgress.result_items
+      : (pageContext?.result_sample || []).map((item) =>
+          typeof item === 'string' ? { title: item } : item
+        );
+
+  const digest =
+    result.status === 'done'
+      ? buildDigest({
+          pageSummary: analysis?.page_summary || pageContext?.page_summary,
+          resultItems: result.goalProgress?.result_items,
+          task,
+          pageContext,
+        })
+      : '';
+
+  const text = transcriptFor(result.status, {
+    site,
+    message: result.message,
+    hadProgress,
+    findings,
+    // Names the one step that was left, so "je n'ai pas pu aller plus loin"
+    // says what "plus loin" would have been.
+    subGoals: result.subGoals || task?.sub_goals || null,
+    digest,
+  });
   if (!text) return;
 
-  appendMessage({ role: 'navi', text });
+  const ctx = getNaviContextManager();
+  const searchResults =
+    result.status === 'done' && ctx.hasRecentResults() ? ctx.getLastResults() : null;
+  const resultSummary =
+    !searchResults?.length && pageContext?.result_sample?.length
+      ? pageContext.result_sample
+      : null;
+
+  appendMessage({
+    role: 'navi',
+    text,
+    ...(searchResults?.length ? { searchResults, action: 'search', query: task?.parameters?.query } : {}),
+    ...(resultSummary ? { resultSummary, resultSite: site, resultTask: frenchTaskLabel(task?.task_description) } : {}),
+  });
 
   // Spoken when the conversation is a spoken one. The `done` message ends on
   // "Que voulez-vous faire ensuite ?" — a question a voice user has to HEAR, or
   // the conversational loop ends here with Navi waiting and the user unaware
   // they were asked anything.
-  if (isVoiceConversation()) naviVoice.chatResponse(text);
+  if (isVoiceConversation()) {
+    // Pause conversation listen while reporting, then let the loop continue.
+    void naviVoice.speakAside(text);
+  }
 
   // Short and value-free: the next turn needs to know an attempt happened and
   // how it ended, not what was typed into the page. French label only — never
@@ -318,4 +607,5 @@ export function resetChatSession() {
   service?.reset();
   inFlight = false;
   setMessages([]);
+  AsyncStorage.removeItem(STORAGE_KEY).catch(() => {});
 }

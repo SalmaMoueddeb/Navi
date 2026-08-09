@@ -17,6 +17,16 @@ supabase>=2.0.0
 playwright>=1.40.0
 beautifulsoup4>=4.12.2
 
+# --- Scanner (PDF raster, pure wheels — no Poppler) ---
+pypdfium2>=4.30.0
+Pillow>=10.0.0
+
 # --- Testing ---
 pytest>=8.0.0
 httpx>=0.25.0
+
+# --- Agent 8 vision (optional) ---
+# Lets the browser planner SEE the page instead of reading a flat element list.
+# Optional by construction: absent SDK or absent GEMINI_API_KEY falls back to the
+# text-only Mistral planner, which is unchanged.
+google-genai>=1.0.0

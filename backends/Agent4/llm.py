@@ -30,10 +30,22 @@ def _make_mistral_client(api_key):
 
 
 def generate_tasks_for_profile(handoff: ProfileHandoff) -> TaskBundle:
-    if not MISTRAL_API_KEY:
+    # AGENT4_API_KEY when set, else the shared key. Resolved lazily rather than
+    # at import, so a key added to the environment after this module loaded is
+    # still picked up — this agent runs on a background task, long after startup.
+    import sys
+    from pathlib import Path
+
+    backends_dir = str(Path(__file__).resolve().parent.parent)
+    if backends_dir not in sys.path:
+        sys.path.insert(0, backends_dir)
+    from mistral_client import agent_key
+
+    api_key = agent_key("agent4")
+    if not api_key:
         raise ValueError("MISTRAL_API_KEY environment variable is missing. Please add it to your .env file.")
 
-    client = _make_mistral_client(MISTRAL_API_KEY)
+    client = _make_mistral_client(api_key)
 
     prompt = """
 You are the UI Adaptation Agent for the Navi accessibility system.
