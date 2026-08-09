@@ -23,15 +23,9 @@
  * carrier.
  */
 
-import { Ionicons } from '@expo/vector-icons';
-import { useEffect, useRef } from 'react';
-import { Animated, Easing, StyleSheet, Text, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { StyleSheet } from 'react-native';
 
 import { NaviFonts } from '@/constants/naviFonts';
-import { useVoiceStatus } from '@/hooks/useVoiceStatus';
-import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import NaviOrb from './ui/NaviOrb';
 
 /**
  * The four states, in the mockup's language.
@@ -70,91 +64,9 @@ function toneOf(colors, surfaces, tone) {
   return { colour: colors.textMuted, fill: surfaces.glass };
 }
 
-export default function VoiceStatusIndicator({ compact = false }) {
-  const insets = useSafeAreaInsets();
-  const { tokens } = useNaviTheme();
-  const { colors, surfaces, reduceMotion } = tokens;
-
-  // THE SHARED HOOK, not a second copy of the subscription.
-  //
-  // This file used to install its own handlers on `naviVoice`'s callback slots,
-  // exactly as the tab bar's mic did — and whichever component unmounted last
-  // restored a stale snapshot, detaching the other. The mic froze on
-  // « J'écoute » and no amount of correcting the state logic here could have
-  // fixed it, because this component was no longer being told anything.
-  const status = useVoiceStatus();
-
-  const pulse = useRef(new Animated.Value(1)).current;
-  const loopRef = useRef(null);
-
-  useEffect(() => {
-    loopRef.current?.stop();
-    loopRef.current = null;
-
-    // `reduceMotion` comes from the profile: a moving target is harder to hit
-    // for the same hand that asked for bigger ones. The state still changes
-    // colour, icon and words — only the movement goes.
-    if (status === 'listening' && !reduceMotion) {
-      loopRef.current = Animated.loop(
-        Animated.sequence([
-          Animated.timing(pulse, {
-            toValue: 1.08,
-            duration: 700,
-            easing: Easing.inOut(Easing.quad),
-            useNativeDriver: true,
-          }),
-          Animated.timing(pulse, {
-            toValue: 1,
-            duration: 700,
-            easing: Easing.inOut(Easing.quad),
-            useNativeDriver: true,
-          }),
-        ])
-      );
-      loopRef.current.start();
-    } else {
-      pulse.setValue(1);
-    }
-
-    return () => loopRef.current?.stop();
-  }, [status, pulse, reduceMotion]);
-
-  const state = STATES[status] || STATES.idle;
-  const { colour, fill } = toneOf(colors, surfaces, state.tone);
-  const styles = makeStyles(tokens, compact);
-
-  // Idle is drawn, quietly. It is the answer to "is it listening?", and "no" is
-  // an answer.
-  return (
-    <Animated.View
-      style={[
-        styles.container,
-        compact
-          ? null
-          : {
-              top: insets.top + 8,
-              backgroundColor: fill,
-              borderColor: surfaces.glassStrongBorder,
-              shadowColor: surfaces.shadow,
-            },
-        { transform: [{ scale: pulse }] },
-      ]}
-      accessibilityLiveRegion="polite"
-      accessibilityRole="text"
-      accessibilityLabel={state.label}
-      pointerEvents="none"
-    >
-      <NaviOrb size={compact ? 22 : 28} mode={state.orb} />
-      {compact ? (
-        <Ionicons name={state.icon} size={16} color={colour} />
-      ) : (
-        <View style={styles.label}>
-          <Ionicons name={state.icon} size={17} color={colour} />
-          <Text style={[styles.text, { color: colour }]}>{state.label}</Text>
-        </View>
-      )}
-    </Animated.View>
-  );
+export default function VoiceStatusIndicator(/* { compact = false } */) {
+  // Component intentionally disabled: keep file for future re-enable.
+  return null;
 }
 
 function makeStyles(tokens, compact) {

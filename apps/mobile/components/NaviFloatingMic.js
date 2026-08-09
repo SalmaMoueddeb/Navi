@@ -5,22 +5,8 @@
  * On welcome/auth: one-shot wake + dictation so host guides (speakThenListen) own the mic.
  */
 
-import { Ionicons } from '@expo/vector-icons';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Animated,
-  Easing,
-  Platform,
-  StyleSheet,
-  Text,
-  View,
-  PanResponder,
-  Dimensions,
-} from 'react-native';
-import { LinearGradient } from 'expo-linear-gradient';
-import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { NaviFonts } from '@/constants/naviFonts';
-import NaviListeningOverlay from './ui/NaviListeningOverlay';
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import {
   isComposerOpen,
@@ -28,7 +14,21 @@ import {
 } from '@/services/naviComposerPresence';
 import { markVoicePreferred } from '@/services/naviVoiceSession';
 import { getVoicePreferences } from '@/services/voice/voicePreferences';
+import { Ionicons } from '@expo/vector-icons';
+import { LinearGradient } from 'expo-linear-gradient';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Animated,
+  Dimensions,
+  Easing,
+  PanResponder,
+  Platform,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 import naviVoice from './NaviVoice';
+import NaviListeningOverlay from './ui/NaviListeningOverlay';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const ECHO_MS = 2200;
@@ -165,7 +165,7 @@ export default function NaviFloatingMic({
         setIsListening(false);
         setMicReady(false);
         setHeard('');
-        flash('Micro en veille');
+        
       },
       onUtterance: async (text) => {
         const trimmed = String(text || '').trim();
