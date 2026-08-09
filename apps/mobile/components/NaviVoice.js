@@ -49,6 +49,36 @@ try {
   console.warn('Native Speech Recognition module not available in Expo Go.');
 }
 
+// Speech recognition (wake word / dictation) puts the native iOS audio session
+// into `.playAndRecord`, which iOS then routes to the earpiece by default. That
+// session lingers after listening stops, so TTS played right after inherits the
+// earpiece route unless we force the session back to plain `.playback` first.
+let Audio = null;
+let InterruptionModeIOS = null;
+let InterruptionModeAndroid = null;
+try {
+  ({ Audio, InterruptionModeIOS, InterruptionModeAndroid } = require('expo-av'));
+} catch {
+  Audio = null;
+}
+
+async function routeTtsToSpeaker() {
+  if (!Audio) return;
+  try {
+    await Audio.setAudioModeAsync({
+      allowsRecordingIOS: false,
+      playsInSilentModeIOS: true,
+      staysActiveInBackground: false,
+      interruptionModeIOS: InterruptionModeIOS?.DoNotMix,
+      shouldDuckAndroid: true,
+      interruptionModeAndroid: InterruptionModeAndroid?.DoNotMix,
+      playThroughEarpieceAndroid: false,
+    });
+  } catch (err) {
+    console.warn('[voice] failed to route TTS to speaker:', err?.message || err);
+  }
+}
+
 const VOICE_CONFIG = {
   language: 'fr-FR',
   pitch: 1.1,
@@ -221,6 +251,7 @@ class NaviVoiceService {
     if (prefs.voiceEnabled === false) return;
     if (!this.isEnabled || !text) return;
     await this.stop();
+    await routeTtsToSpeaker();
 
     this.isSpeaking = true;
     this._voiceSpeakStart();
