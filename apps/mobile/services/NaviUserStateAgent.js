@@ -205,6 +205,12 @@ export class NaviUserStateAgent {
       : [];
   }
 
+  /** Seed capabilities before the first UserState sync (mini-games path). */
+  seedCapabilities(capabilities) {
+    if (!Array.isArray(capabilities) || capabilities.length === 0) return;
+    this._lastSyncedCapabilities = capabilities;
+  }
+
   setAdaptationProfile(profileId) {
     if (this._profileId === profileId) return;
     // Emit what we have first: mixing pre- and post-adaptation interaction into

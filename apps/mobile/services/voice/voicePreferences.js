@@ -13,6 +13,8 @@ const DEFAULTS = {
   speechRate: 0.95,
   speechPitch: 1.1,
   autoConversation: true,
+  /** unknown | accepted | declined — see voiceConsent.js */
+  voiceConsent: 'unknown',
 };
 
 let cache = { ...DEFAULTS };
@@ -30,7 +32,12 @@ function notify() {
 }
 
 export function getVoicePreferences() {
-  return { ...cache };
+  return {
+    ...cache,
+    voiceConsent: ['accepted', 'declined'].includes(cache.voiceConsent)
+      ? cache.voiceConsent
+      : 'unknown',
+  };
 }
 
 export function subscribeVoicePreferences(fn) {

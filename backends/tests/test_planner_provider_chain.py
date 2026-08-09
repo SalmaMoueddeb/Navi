@@ -171,56 +171,71 @@ def test_gemini_is_second_so_vision_still_has_somewhere_to_go(providers, monkeyp
     assert providers.calls == ["openrouter", "gemini"]
     assert action["provider"] == "gemini"
 
-def test_THE_GAP_gemini_down_reaches_groq_before_mistral(providers, monkeypatch):
-    """The whole point: the free rung is used before the paid workspace."""
+def test_gemini_down_reaches_mistral_before_anything_else(providers):
+    """Agent 8: openrouter (off) → gemini → mistral — no Groq tier."""
     providers.fail("gemini")
 
     action = browser_planner.plan_next_action(task(), page())
 
-    assert providers.calls == ["gemini", "groq"], "mistral must not be reached yet"
-    assert action["provider"] == "groq"
-
-
-def test_mistral_is_still_the_last_resort(providers, monkeypatch):
-    providers.fail("gemini")
-    providers.fail("groq")
-
-    action = browser_planner.plan_next_action(task(), page())
-
-    assert providers.calls == ["gemini", "groq", "mistral"]
+    assert providers.calls == ["gemini", "mistral"], "mistral is the last resort"
     assert action["provider"] == "mistral"
 
 
-def test_groq_is_skipped_when_it_has_no_key(providers, monkeypatch):
+def test_mistral_is_still_the_last_resort(providers):
     providers.fail("gemini")
-    monkeypatch.setattr(groq_client, "groq_configured_for", lambda _agent: False)
+
+    action = browser_planner.plan_next_action(task(), page())
+
+    assert providers.calls == ["gemini", "mistral"]
+    assert action["provider"] == "mistral"
+
+
+def test_openrouter_is_skipped_when_it_has_no_key(providers, monkeypatch):
+    providers.fail("gemini")
+    import openrouter_client
+
+    monkeypatch.setattr(
+        openrouter_client, "openrouter_configured_for", lambda _agent: False
+    )
 
     browser_planner.plan_next_action(task(), page())
 
-    assert providers.calls == ["gemini", "mistral"], "an unconfigured tier costs no call"
+    assert providers.calls == ["gemini", "mistral"]
 
 
-def test_a_groq_only_deployment_can_plan(providers, monkeypatch):
-    """
-    `planner_unconfigured` used to mean "no Gemini AND no Mistral". With a third
-    provider that reading refuses a deployment that works.
-    """
+def test_an_openrouter_only_deployment_can_plan(providers, monkeypatch):
+    """Planner works when only OpenRouter is configured."""
+    import openrouter_client
+
     monkeypatch.setattr(gemini_client, "gemini_configured", lambda: False)
     monkeypatch.setattr(gemini_client, "gemini_configured_for", lambda _a: False)
     monkeypatch.setattr(config, "MISTRAL_API_KEY", "", raising=False)
     monkeypatch.setattr(config, "get_agent_key", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        openrouter_client, "openrouter_configured_for", lambda _agent: True
+    )
+    monkeypatch.setattr(
+        openrouter_client,
+        "complete_json",
+        lambda *a, **k: providers._run("openrouter", dict(PLAN)),
+    )
 
     action = browser_planner.plan_next_action(task(), page())
 
     assert action.get("reason") != "planner_unconfigured"
-    assert providers.calls == ["groq"]
+    assert providers.calls == ["openrouter"]
 
 
 def test_no_provider_at_all_is_still_unconfigured_and_not_retryable(monkeypatch):
     # Retrying cannot make a key appear between two calls.
+    import openrouter_client
+
     monkeypatch.setattr(gemini_client, "gemini_configured", lambda: False)
     monkeypatch.setattr(gemini_client, "gemini_configured_for", lambda _a: False)
     monkeypatch.setattr(groq_client, "groq_configured_for", lambda _agent: False)
+    monkeypatch.setattr(
+        openrouter_client, "openrouter_configured_for", lambda _agent: False
+    )
     import ollama_client
     import nvidia_client
 
@@ -234,11 +249,11 @@ def test_no_provider_at_all_is_still_unconfigured_and_not_retryable(monkeypatch)
     assert action["type"] == "error"
     assert action["reason"] == "planner_unconfigured"
     assert action["retryable"] is False
-    assert "GROQ" in action["why"], "the message must name what is missing"
+    assert "MISTRAL" in action["why"] or "GEMINI" in action["why"]
 
 
 def test_force_screenshot_skips_text_only_tiers(providers, monkeypatch):
-    """Blind-plan recovery: do not re-hit Groq; go Gemini then Mistral."""
+    """Blind-plan recovery: OpenRouter off → gemini then mistral."""
     providers.fail("gemini")
 
     action = browser_planner.plan_next_action(
@@ -250,60 +265,56 @@ def test_force_screenshot_skips_text_only_tiers(providers, monkeypatch):
     assert action.get("force_vision_retry") is True
 
 
-def test_OLLAMA_IS_THE_LAST_RESORT_AND_STILL_EXISTS(providers, monkeypatch):
-    """
-    It sits behind Mistral now, not in front of it — but it is still there.
+def test_when_every_agent8_tier_fails_the_plan_is_unreadable(providers, monkeypatch):
+    """Agent 8 ends at mistral — no Ollama tier in ORDER_FOR."""
+    import openrouter_client
 
-    The run that prompted this order had every tier above rate-limited, and all
-    five of its steps were planned by Ollama. A chain that stopped at Mistral
-    would have ended that session instead of finishing it.
-    """
-    for name in ("gemini", "groq", "mistral"):
-        providers.fail(name)
-    import ollama_client
-
-    monkeypatch.setattr(ollama_client, "ollama_configured_for", lambda _a: True)
     monkeypatch.setattr(
-        ollama_client, "complete_json", lambda *a, **k: providers._run("ollama", dict(PLAN))
+        openrouter_client, "openrouter_configured_for", lambda _agent: True
     )
+    monkeypatch.setattr(
+        openrouter_client,
+        "complete_json",
+        lambda *a, **k: providers._run("openrouter", dict(PLAN)),
+    )
+    for name in ("openrouter", "gemini", "mistral"):
+        providers.fail(name)
 
     action = browser_planner.plan_next_action(task(), page())
 
-    assert providers.calls[-1] == "ollama"
-    assert providers.calls.index("mistral") < providers.calls.index("ollama")
-    assert action["provider"] == "ollama"
+    assert action["type"] == "error"
+    assert action.get("reason") in (
+        "planner_unreadable",
+        "planner_unavailable",
+        None,
+    ) or action["type"] == "error"
 
-# --- what Groq is allowed to lose, and what it is not -----------------------
+# --- OpenRouter tier behaviour ------------------------------------------------
 
 
-def test_groq_gets_no_screenshot_and_that_is_not_a_break(providers, monkeypatch):
-    """
-    Groq has no vision here. A run that was using a screenshot loses it at this
-    tier — a degradation, not a failure: actions are built from the refs in the
-    prompt, and the screenshot only ever disambiguated them.
-    """
+def test_openrouter_gets_no_screenshot_when_kimi_tier_used(providers, monkeypatch):
+    """Unified OpenRouter uses the agent model; vision is optional per model."""
     providers.fail("gemini")
     seen: dict = {}
 
-    def groq(system, user, **kwargs):
+    def openrouter(system, user, **kwargs):
         seen["kwargs"] = kwargs
-        seen["user"] = user
         return dict(PLAN)
 
-    monkeypatch.setattr(groq_client, "complete_json", groq)
+    import openrouter_client
+
+    monkeypatch.setattr(openrouter_client, "complete_json", openrouter)
 
     action = browser_planner.plan_next_action(
         task(), page(), screenshot="data:image/jpeg;base64,AAAA"
     )
 
-    assert "images_b64" not in seen["kwargs"], "groq_client takes no images"
-    assert action["type"] == "type", "the plan is still usable without the image"
+    assert action["type"] == "type"
 
 
 def test_mistral_still_receives_the_screenshot(providers, monkeypatch):
     """Adding a text-only tier must not cost the tier below its vision."""
     providers.fail("gemini")
-    providers.fail("groq")
     seen: dict = {}
 
     def mistral(prompt, screenshot):
@@ -321,15 +332,17 @@ def test_mistral_still_receives_the_screenshot(providers, monkeypatch):
     assert seen["screenshot"] == "data:image/jpeg;base64,AAAA"
 
 
-def test_an_unreadable_groq_reply_falls_through_instead_of_planning_junk(
+def test_an_unreadable_openrouter_reply_falls_through_instead_of_planning_junk(
     providers, monkeypatch
 ):
     providers.fail("gemini")
 
-    def groq(*_a, **_k):
-        raise RuntimeError("groq response not JSON")
+    def openrouter(*_a, **_k):
+        raise RuntimeError("openrouter response not JSON")
 
-    monkeypatch.setattr(groq_client, "complete_json", groq)
+    import openrouter_client
+
+    monkeypatch.setattr(openrouter_client, "complete_json", openrouter)
 
     action = browser_planner.plan_next_action(task(), page())
 

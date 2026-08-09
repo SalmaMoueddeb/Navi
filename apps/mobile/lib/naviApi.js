@@ -31,7 +31,13 @@ const DEFAULT_MAX_RETRIES = 2;
 
 // A response in this set means the request itself is wrong. Sending it again
 // unchanged produces the same answer, so a retry is pure cost.
-const PERMANENT_STATUSES = new Set([400, 401, 403, 404, 409, 413, 422]);
+//
+// 405 belongs here for the same reason as 404, and its absence was costing
+// three round trips per call: a route that does not accept this verb will not
+// start accepting it a second later. It reached the log as a triplet of
+// identical `405 Method Not Allowed` lines, which read as three callers rather
+// than one caller retried twice.
+const PERMANENT_STATUSES = new Set([400, 401, 403, 404, 405, 409, 413, 422]);
 
 export class NaviApiError extends Error {
   constructor(message, { status = null, retryable = true, cause = null } = {}) {

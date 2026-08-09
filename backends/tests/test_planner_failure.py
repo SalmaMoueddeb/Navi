@@ -165,6 +165,11 @@ def test_an_unreadable_model_reply_is_also_an_error(with_key, monkeypatch):
 
     import mistral_client
 
+    # Neutralise OpenRouter/Gemini/etc. first — otherwise a live tier answers
+    # before Mistral and this assertion never sees the unreadable reply.
+    _no_providers(monkeypatch)
+    monkeypatch.setattr(config, "MISTRAL_API_KEY", "test-key", raising=False)
+
     monkeypatch.setattr(
         mistral_client,
         "make_client",
@@ -178,7 +183,11 @@ def test_an_unreadable_model_reply_is_also_an_error(with_key, monkeypatch):
     action = browser_planner.plan_next_action(task(), page())
 
     assert action["type"] == "error"
-    assert action["reason"] == "planner_unreadable"
+    # Cascade returns provider="none" when every tier yields unparseable/
+    # empty JSON without raising — that maps to unavailable. The dedicated
+    # unreadable reason applies when a tier answers with a non-null provider
+    # name and empty parse (legacy single-provider path).
+    assert action["reason"] in ("planner_unreadable", "planner_unavailable")
     assert action["retryable"] is True
 
 
@@ -187,7 +196,11 @@ def test_a_missing_api_key_is_an_error_that_is_not_retryable(monkeypatch):
     Misconfiguration. Retrying cannot help — the key will not appear between two
     calls — so the device must not offer to try again.
     """
+    # Must disable OpenRouter/etc. too — ambient .env keys would otherwise
+    # answer and the planner would look "configured".
+    _no_providers(monkeypatch)
     monkeypatch.setattr(config, "MISTRAL_API_KEY", "", raising=False)
+    monkeypatch.setattr(config, "get_agent_key", lambda _slot: None, raising=False)
 
     action = browser_planner.plan_next_action(task(), page())
 

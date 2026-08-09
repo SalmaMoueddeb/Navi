@@ -51,6 +51,22 @@ def test_sanitize_resolves_query_ref_via_binding_and_label():
     assert result["text"] == "dentiste"
 
 
+def test_search_type_forces_parameters_query_text():
+    elements = [{"ref": "5", "tag": "input", "type": "search", "label": "Recherche simple"}]
+    result = browser_planner._sanitize_shape(
+        {
+            "type": "type",
+            "ref": "5",
+            "text": "Chercher sur mise à jour des impôts",
+        },
+        _admitted(parameters={"query": "mise à jour des impôts"}),
+        elements,
+        None,
+    )
+    assert result["type"] == "type"
+    assert result["text"] == "mise à jour des impôts"
+
+
 def test_sanitize_resolves_query_via_fuzzy_placeholder_without_binding():
     elements = [
         {

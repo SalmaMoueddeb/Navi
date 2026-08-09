@@ -37,9 +37,20 @@ _failure: Optional[str] = None
 
 
 class Agent6Modules:
-    def __init__(self, parse_html: Callable, analyze_content: Callable):
+    def __init__(
+        self,
+        parse_html: Callable,
+        analyze_content: Callable,
+        admission_error: Optional[Callable] = None,
+    ):
         self.parse_html = parse_html
         self.analyze_content = analyze_content
+        # Why a payload cannot be analysed, asked BEFORE `analyze_content` so the
+        # route can answer 422 instead of catching the refusal among genuine
+        # upstream failures and calling all of them 502. Optional so an older
+        # Agent 6 without it still loads — the route falls back to the old
+        # behaviour rather than failing to import.
+        self.admission_error = admission_error
 
 
 def _clear(names) -> dict[str, Any]:
@@ -80,10 +91,15 @@ def load() -> Optional[Agent6Modules]:
         saved = _clear(_COLLIDING)
         sys.path.insert(0, AGENT6_DIR)
         try:
+            import analyzer  # noqa: PLC0415
             from analyzer import analyze_content  # noqa: PLC0415
             from scraper import parse_html  # noqa: PLC0415
 
-            _loaded = Agent6Modules(parse_html=parse_html, analyze_content=analyze_content)
+            _loaded = Agent6Modules(
+                parse_html=parse_html,
+                analyze_content=analyze_content,
+                admission_error=getattr(analyzer, "admission_error", None),
+            )
             return _loaded
         except Exception as exc:  # noqa: BLE001
             _failure = f"{type(exc).__name__}: {exc}"

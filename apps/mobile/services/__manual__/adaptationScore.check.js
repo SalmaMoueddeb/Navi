@@ -24,6 +24,9 @@ const {
   scoreAdaptation,
   undoableSelectors,
   visibleArea,
+  hidesAfterAutoUndo,
+  countsTowardReadingArea,
+  readingFlowArea,
 } = require('../calculations/adaptationScore');
 
 let checks = 0;
@@ -120,6 +123,15 @@ check('with no deterministic list, every model hide is undoable', () => {
 
 check('blank and malformed selectors are dropped rather than undone', () => {
   assert.deepStrictEqual(undoableSelectors(['  ', null, 'nav', 42], []), ['nav', '42']);
+});
+
+check('auto-undone selectors are excluded from permanent hides', () => {
+  const out = hidesAfterAutoUndo(['.bad', '.good', '.bad2'], ['.bad', '.bad2']);
+  assert.deepStrictEqual(out, ['.good']);
+});
+
+check('no auto-undo keeps all hides', () => {
+  assert.deepStrictEqual(hidesAfterAutoUndo(['a', 'b'], []), ['a', 'b']);
 });
 
 // --- garbage ------------------------------------------------------------------
@@ -226,6 +238,26 @@ check('one paragraph hidden out of ten is a choice, not a failure', () => {
   const before = Array.from({ length: 10 }, () => rect(340, 200));
   const after = before.map((r, i) => (i === 3 ? rect(340, 0) : r));
   assert.strictEqual(scoreAdaptation(before, after).lostContent, false);
+});
+
+check('fixed text inside a reading root does not inflate keptRatio baseline', () => {
+  const flow = [
+    { width: 340, height: 400, position: 'static' },
+    { width: 340, height: 380, position: 'static' },
+  ];
+  const withStickyPromo = [
+    ...flow,
+    { width: 360, height: 800, position: 'fixed' },
+  ];
+  assert.strictEqual(readingFlowArea(withStickyPromo), readingFlowArea(flow));
+  assert.ok(countsTowardReadingArea('fixed') === false);
+  assert.ok(countsTowardReadingArea('sticky') === false);
+  assert.ok(countsTowardReadingArea('static') === true);
+
+  const before = readingFlowArea(withStickyPromo);
+  const after = readingFlowArea(flow);
+  const ratio = after / before;
+  assert.ok(ratio >= MIN_KEPT_RATIO, 'hiding fixed overlay must not look like content loss');
 });
 
 console.log(`\n${checks} checks passed.`);

@@ -21,7 +21,11 @@
  */
 
 const assert = require('assert');
-const { presentationFor } = require('../calculations/contentPresentation');
+const {
+  presentationFor,
+  capDenseSitePresentation,
+  denseMaxFontScale,
+} = require('../calculations/contentPresentation');
 
 let checks = 0;
 function check(label, fn) {
@@ -197,6 +201,24 @@ check('a malformed capability row is ignored, not read as zero', () => {
   });
   assert.strictEqual(p.focusMode, 'none');
   assert.strictEqual(p.fontFamily, 'system');
+});
+
+check('dense-site cap respects Compte Grand / Très grand', () => {
+  assert.strictEqual(denseMaxFontScale({}), 1.15);
+  assert.strictEqual(denseMaxFontScale({ textSize: 'large' }), 1.45);
+  assert.strictEqual(denseMaxFontScale({ textSize: 'xlarge' }), 1.6);
+  assert.strictEqual(denseMaxFontScale({ fontScale: 1.25 }), 1.45);
+  const capped = capDenseSitePresentation(
+    { fontScale: 1.3, lineHeight: 1.7 },
+    { overlapPairs: 4, textSize: 'large', fontScale: 1.3 }
+  );
+  assert.strictEqual(capped.denseSite, true);
+  assert.strictEqual(capped.maxFontScale, 1.45);
+  const mild = capDenseSitePresentation(
+    { fontScale: 1.1, lineHeight: 1.7 },
+    { overlapPairs: 4, textSize: 'normal' }
+  );
+  assert.strictEqual(mild.maxFontScale, 1.15);
 });
 
 console.log(`\n${checks} checks passed`);

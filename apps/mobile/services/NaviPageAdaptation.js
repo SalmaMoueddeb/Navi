@@ -13,6 +13,11 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { naviRequest } from '@/lib/naviApi';
 import { prepareSnapshot } from '@/services/NaviPageAnalysis';
 import { deterministicClutter } from '@/services/calculations/pageClutter';
+import { applySiteRules, pathnameOf } from '@/services/calculations/siteRulesMerge';
+import {
+  shouldBlockAdaptation,
+  setAdaptationHiddenSelectors,
+} from '@/services/adaptationAgentGate';
 
 const PREF_PREFIX = '@navi/adapt/';
 const CACHE_PREFIX = '@navi/adapt-cache/';
@@ -78,10 +83,16 @@ export async function rememberAdaptationChoice(url, choice) {
   }
 }
 
-async function readCache(origin, profileHash) {
+function cacheKeyFor(origin, pathname, profileHash) {
+  const path = String(pathname || '/').slice(0, 120);
+  return `${origin}|${path}|${profileHash}`;
+}
+
+async function readCache(origin, pathname, profileHash) {
   if (!origin || !profileHash) return null;
+  const key = cacheKeyFor(origin, pathname, profileHash);
   try {
-    const raw = await AsyncStorage.getItem(CACHE_PREFIX + origin);
+    const raw = await AsyncStorage.getItem(CACHE_PREFIX + key);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.profileHash !== profileHash) return null;
@@ -93,11 +104,12 @@ async function readCache(origin, profileHash) {
   }
 }
 
-async function writeCache(origin, profileHash, adaptation) {
+async function writeCache(origin, pathname, profileHash, adaptation) {
   if (!origin || !profileHash || !adaptation) return;
+  const key = cacheKeyFor(origin, pathname, profileHash);
   try {
     await AsyncStorage.setItem(
-      CACHE_PREFIX + origin,
+      CACHE_PREFIX + key,
       JSON.stringify({ adaptation, profileHash, at: Date.now() })
     );
   } catch {
@@ -124,6 +136,7 @@ export function mergePageHides(deterministicSelectors, modelAdaptation) {
   }
   return {
     simplifiedSummary: String(model.simplifiedSummary || ''),
+    pageOutline: Array.isArray(model.pageOutline) ? model.pageOutline : [],
     readingLevel: model.readingLevel || 'standard',
     layout: model.layout || {
       columns: 1,
@@ -133,6 +146,8 @@ export function mergePageHides(deterministicSelectors, modelAdaptation) {
     },
     cssOverrides: String(model.cssOverrides || ''),
     elementsToHideSelectors: hides,
+    siteRules:
+      model.siteRules && typeof model.siteRules === 'object' ? model.siteRules : undefined,
   };
 }
 
@@ -143,6 +158,7 @@ export function localClutterAdaptation(blocks) {
   const { selectors } = deterministicClutter(blocks);
   return {
     simplifiedSummary: '',
+    pageOutline: [],
     readingLevel: 'standard',
     layout: {
       columns: 1,
@@ -161,40 +177,65 @@ export function localClutterAdaptation(blocks) {
  * @param {object} snapshot from the WebView
  * @param {object} [opts]
  * @param {Array<object>} [opts.clutterMap]
+ * @param {Array<object>} [opts.featureMap]
  * @param {object} [opts.tokens]
  * @param {Array} [opts.capabilities]
  */
 export async function adaptPage(snapshot, opts = {}) {
+  // Phase 8: never restyle the page while the browser agent owns the WebView.
+  const gate = shouldBlockAdaptation();
+  if (gate.blocked && !opts.forceWhileAgent) {
+    return { ok: false, reason: gate.reason, message: gate.message };
+  }
+
   const prepared = prepareSnapshot(snapshot);
   if (!prepared.ok) {
     return { ok: false, reason: prepared.reason };
   }
 
   const clutterMap = Array.isArray(opts.clutterMap) ? opts.clutterMap : [];
+  const featureMap = Array.isArray(opts.featureMap) ? opts.featureMap : [];
   const local = localClutterAdaptation(clutterMap);
   const origin = originOf(prepared.url);
+  const pathname = pathnameOf(prepared.url);
   const hash = profileHashFor(opts.tokens || {}, opts.capabilities || []);
 
-  const cached = await readCache(origin, hash);
+  const cached = await readCache(origin, pathname, hash);
   if (cached) {
+    const modelForMerge =
+      clutterMap.length === 0
+        ? { ...cached, elementsToHideSelectors: [] }
+        : cached;
+    const merged = mergePageHides(local.elementsToHideSelectors, modelForMerge);
+    const adaptation = applySiteRules(merged, prepared.url);
+    setAdaptationHiddenSelectors(adaptation?.elementsToHideSelectors || []);
     return {
       ok: true,
-      adaptation: mergePageHides(local.elementsToHideSelectors, cached),
+      adaptation,
       fromCache: true,
       local,
+      mapEmpty: clutterMap.length === 0,
     };
   }
 
   try {
     // Always send clutter_map (array). Empty = fail-closed on the server:
     // no invented nav/aside hides. Omitting the field would reopen that hole.
+    const clientCaps = (opts.capabilities || []).slice(0, 20);
+    const body = {
+      url: prepared.url || '',
+      html: prepared.html,
+      clutter_map: clutterMap.slice(0, 40),
+      feature_map: featureMap.slice(0, 40),
+      tokens: opts.tokens || {},
+    };
+    // Omit when empty so /web/adapt keeps database.get_capabilities() measurements.
+    if (clientCaps.length) {
+      body.capabilities = clientCaps;
+    }
     const adaptation = await naviRequest('/api/v1/web/adapt', {
       method: 'POST',
-      body: {
-        url: prepared.url || '',
-        html: prepared.html,
-        clutter_map: clutterMap.slice(0, 40),
-      },
+      body,
       timeoutMs: 20000,
     });
     // Empty map: keep model CSS/summary but never trust model hides off-map.
@@ -203,10 +244,12 @@ export async function adaptPage(snapshot, opts = {}) {
         ? { ...adaptation, elementsToHideSelectors: [] }
         : adaptation;
     const merged = mergePageHides(local.elementsToHideSelectors, modelForMerge);
-    await writeCache(origin, hash, adaptation);
+    const withRules = applySiteRules(merged, prepared.url);
+    await writeCache(origin, pathname, hash, adaptation);
+    setAdaptationHiddenSelectors(withRules?.elementsToHideSelectors || []);
     return {
       ok: true,
-      adaptation: merged,
+      adaptation: withRules,
       fromCache: false,
       local,
       mapEmpty: clutterMap.length === 0,
@@ -214,9 +257,11 @@ export async function adaptPage(snapshot, opts = {}) {
   } catch (error) {
     // Model failed — still return the deterministic pass so banners disappear.
     if (local.elementsToHideSelectors.length) {
+      const localWithRules = applySiteRules(local, prepared.url, true);
+      setAdaptationHiddenSelectors(localWithRules.elementsToHideSelectors);
       return {
         ok: true,
-        adaptation: local,
+        adaptation: localWithRules,
         fromCache: false,
         localOnly: true,
         reason: 'unavailable',
@@ -241,6 +286,8 @@ export function adaptationFailureMessage(reason) {
       return 'Cette page contient des informations personnelles, Navi préfère ne pas l’envoyer.';
     case 'noop':
       return "Rien d'évident à masquer — la page est déjà claire.";
+    case 'agent_running':
+      return 'Navi travaille sur cette page. Arrêtez la tâche avant d’adapter l’affichage.';
     case 'local_only':
     case 'degraded':
       return 'Adaptation basique appliquée — le service avancé est temporairement indisponible.';

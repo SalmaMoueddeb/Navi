@@ -23,6 +23,7 @@
 import { naviRequest } from '@/lib/naviApi';
 import {
   containsSensitiveMarkup,
+  hasAnalysableContent,
   redactPageHtml,
 } from '@/services/calculations/pageRedaction';
 
@@ -46,6 +47,15 @@ export function prepareSnapshot(snapshot) {
     // whose markup must not be transmitted, and the honest outcome is to decline
     // rather than to send a little bit of it.
     return { ok: false, reason: 'redaction_incomplete' };
+  }
+
+  // NOT FATAL, UNLIKE EVERYTHING ABOVE IT. A page with nothing in it is a page
+  // that has not finished loading, and the answer is to ask again in a moment —
+  // so this reason is marked retryable and, crucially, must not be charged
+  // against the session's analysis budget. Sending it anyway is what produced
+  // three 502s and left one analysis for the rest of the run.
+  if (!hasAnalysableContent(html)) {
+    return { ok: false, reason: 'page_empty', retryable: true };
   }
 
   return { ok: true, html, truncated, counts, url: snapshot.url, title: snapshot.title };
@@ -84,7 +94,10 @@ export async function analyzePage(snapshot, { userIntent = null } = {}) {
   const prepared = prepareSnapshot(snapshot);
   if (!prepared.ok) {
     console.debug('[NaviPageAnalysis] not sending:', prepared.reason);
-    return { ok: false, reason: prepared.reason };
+    // `retryable` travels with the reason so the caller can tell "this page will
+    // never be analysable" from "this page is not ready yet" — the second must
+    // not spend one of the session's four analyses.
+    return { ok: false, reason: prepared.reason, retryable: prepared.retryable === true };
   }
 
   try {
@@ -99,8 +112,13 @@ export async function analyzePage(snapshot, { userIntent = null } = {}) {
     return { ok: true, analysis };
   } catch (error) {
     // 503 means Agent 6 is not deployed here; anything else is transient. Either
-    // way the caller's fallback is the same, so the distinction is only logged.
+    // way the user-facing fallback is the same, so the distinction is only
+    // logged — except for 422, which the server now uses to say the page it was
+    // sent had nothing in it. That one the caller must not be charged for.
     console.debug('[NaviPageAnalysis] analysis unavailable:', error?.status, error?.message);
+    if (error?.status === 422) {
+      return { ok: false, reason: 'page_empty', status: 422, retryable: true };
+    }
     return { ok: false, reason: 'unavailable', status: error?.status ?? null };
   }
 }

@@ -4,11 +4,16 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { useEffect, useMemo, useState } from 'react';
-import { Pressable, StyleSheet, Switch, Text, View } from 'react-native';
+import { Linking, Pressable, StyleSheet, Switch, Text, View } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import naviNarrator from '@/services/NaviNarrator';
+import {
+  collectVoiceDiagnostics,
+  formatDiagnosticsSummary,
+} from '@/services/voice/voiceDiagnostics';
+import { messageForDictationError } from '@/services/voice/voiceMicHandler';
 import {
   getVoicePreferences,
   loadVoicePreferences,
@@ -33,13 +38,20 @@ function nearest(steps, value) {
 
 export default function VoiceSettingsPanel() {
   const { tokens } = useNaviTheme();
-  const { colors, surfaces, font, minTouchTarget } = tokens;
+  const { colors, surfaces, font, minTouchTarget, fonts: f } = tokens;
   const s = useMemo(() => makeStyles(tokens), [tokens]);
   const [prefs, setPrefs] = useState(getVoicePreferences());
+  const [diag, setDiag] = useState(null);
+  const [micTest, setMicTest] = useState(null);
+  const [micTesting, setMicTesting] = useState(false);
 
   useEffect(() => {
     loadVoicePreferences().then(setPrefs);
     return subscribeVoicePreferences(setPrefs);
+  }, []);
+
+  useEffect(() => {
+    collectVoiceDiagnostics().then(setDiag).catch(() => {});
   }, []);
 
   const update = async (partial) => {
@@ -70,6 +82,7 @@ export default function VoiceSettingsPanel() {
         colors={colors}
         surfaces={surfaces}
         font={font}
+        fonts={f}
         minTouchTarget={minTouchTarget}
       />
       <Toggle
@@ -80,6 +93,7 @@ export default function VoiceSettingsPanel() {
         colors={colors}
         surfaces={surfaces}
         font={font}
+        fonts={f}
         minTouchTarget={minTouchTarget}
       />
       <Toggle
@@ -90,10 +104,50 @@ export default function VoiceSettingsPanel() {
         colors={colors}
         surfaces={surfaces}
         font={font}
+        fonts={f}
         minTouchTarget={minTouchTarget}
         isLast={false}
       />
 
+      <View
+        style={{
+          minHeight: minTouchTarget,
+          paddingVertical: 13,
+          borderBottomWidth: StyleSheet.hairlineWidth * 2,
+          borderBottomColor: surfaces.hairline,
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 12,
+        }}
+      >
+        <View style={{ flex: 1 }}>
+          <Text style={{ color: colors.textPrimary, fontFamily: f.bold, fontSize: font(14) }}>
+            Consentement vocal
+          </Text>
+          <Text style={{ color: colors.textMuted, fontFamily: f.regular, fontSize: font(12), marginTop: 4 }}>
+            {prefs.voiceConsent === 'accepted'
+              ? 'Accepté — Navi démarre sans redemander.'
+              : prefs.voiceConsent === 'declined'
+                ? 'Refusé — un prochain « Navi » redemandera.'
+                : 'Non choisi — Navi demandera au prochain réveil.'}
+          </Text>
+        </View>
+        <Pressable
+          onPress={() => update({ voiceConsent: 'unknown' })}
+          accessibilityRole="button"
+          accessibilityLabel="Réinitialiser le consentement vocal"
+          style={{
+            paddingHorizontal: 12,
+            paddingVertical: 8,
+            borderRadius: NaviRadii.md,
+            backgroundColor: surfaces.glassSoft,
+          }}
+        >
+          <Text style={{ color: colors.primary, fontFamily: f.semibold, fontSize: font(12) }}>
+            Réinit.
+          </Text>
+        </Pressable>
+      </View>
       <Text style={[s.sectionLabel, { color: colors.accent }]}>
         Niveau de détail du narrateur
       </Text>
@@ -118,7 +172,7 @@ export default function VoiceSettingsPanel() {
               <Text
                 style={{
                   color: active ? colors.textOnPrimary : colors.textSecondary,
-                  fontFamily: active ? NaviFonts.bold : NaviFonts.semibold,
+                  fontFamily: active ? f.bold : f.semibold,
                   fontSize: font(13),
                 }}
               >
@@ -152,7 +206,7 @@ export default function VoiceSettingsPanel() {
                 style={{
                   color: active ? colors.textOnPrimary : colors.textSecondary,
                   fontSize: font(13),
-                  fontFamily: active ? NaviFonts.bold : NaviFonts.semibold,
+                  fontFamily: active ? f.bold : f.semibold,
                 }}
               >
                 {rate.toFixed(2)}x
@@ -185,7 +239,7 @@ export default function VoiceSettingsPanel() {
                 style={{
                   color: active ? colors.textOnPrimary : colors.textSecondary,
                   fontSize: font(13),
-                  fontFamily: active ? NaviFonts.bold : NaviFonts.semibold,
+                  fontFamily: active ? f.bold : f.semibold,
                 }}
               >
                 {pitch.toFixed(1)}
@@ -207,15 +261,82 @@ export default function VoiceSettingsPanel() {
         accessibilityRole="button"
         accessibilityLabel="Tester la voix"
       >
-        <Text style={{ color: colors.textOnPrimary, fontFamily: NaviFonts.bold, fontSize: font(15) }}>
+        <Text style={{ color: colors.textOnPrimary, fontFamily: f.bold, fontSize: font(15) }}>
           Tester la voix
+        </Text>
+      </Pressable>
+
+      <Text style={[s.sectionLabel, { color: colors.accent }]}>État du micro</Text>
+      {diag ? (
+        <Text style={[s.diagText, { color: colors.textSecondary, fontSize: font(12) }]}>
+          {formatDiagnosticsSummary(diag)}
+        </Text>
+      ) : (
+        <Text style={[s.diagText, { color: colors.textMuted, fontSize: font(12) }]}>
+          Chargement…
+        </Text>
+      )}
+
+      <Pressable
+        style={[s.testBtn, { backgroundColor: surfaces.glassSoft, minHeight: minTouchTarget, marginTop: 10 }]}
+        onPress={async () => {
+          setMicTesting(true);
+          setMicTest(null);
+          naviVoice.clearListenFailure();
+          const started = await naviVoice.startDictation({
+            onFinal: (text) => {
+              const trimmed = String(text || '').trim();
+              if (trimmed) {
+                setMicTest(`Entendu : « ${trimmed} »`);
+              } else {
+                const failure = naviVoice.lastListenFailure || 'empty';
+                setMicTest(messageForDictationError(failure));
+              }
+              naviVoice.clearListenFailure();
+              setMicTesting(false);
+            },
+            onError: (code) => {
+              setMicTest(messageForDictationError(code));
+              naviVoice.clearListenFailure();
+              setMicTesting(false);
+            },
+          });
+          if (!started) {
+            setMicTest(messageForDictationError(naviVoice.lastListenFailure || 'unavailable'));
+            naviVoice.clearListenFailure();
+            setMicTesting(false);
+          }
+        }}
+        disabled={micTesting}
+        accessibilityRole="button"
+        accessibilityLabel="Tester le micro"
+      >
+        <Text style={{ color: colors.textPrimary, fontFamily: f.bold, fontSize: font(15) }}>
+          {micTesting ? 'Écoute…' : 'Tester le micro'}
+        </Text>
+      </Pressable>
+
+      {micTest ? (
+        <Text style={[s.diagText, { color: colors.textPrimary, fontSize: font(13), marginTop: 8 }]}>
+          {micTest}
+        </Text>
+      ) : null}
+
+      <Pressable
+        style={[s.linkBtn, { minHeight: minTouchTarget }]}
+        onPress={() => Linking.openSettings()}
+        accessibilityRole="button"
+        accessibilityLabel="Ouvrir les réglages système"
+      >
+        <Text style={{ color: colors.accent, fontFamily: f.semibold, fontSize: font(14) }}>
+          Ouvrir les réglages
         </Text>
       </Pressable>
     </View>
   );
 }
 
-function Toggle({ label, hint, value, onChange, colors, surfaces, font, minTouchTarget, isLast = false }) {
+function Toggle({ label, hint, value, onChange, colors, surfaces, font, minTouchTarget, fonts: f, isLast = false }) {
   return (
     <View
       style={[
@@ -231,7 +352,7 @@ function Toggle({ label, hint, value, onChange, colors, surfaces, font, minTouch
         <Text
           style={{
             color: colors.textPrimary,
-            fontFamily: NaviFonts.bold,
+            fontFamily: f.bold,
             fontSize: font(14),
             flex: 1,
             paddingRight: 12,
@@ -250,7 +371,7 @@ function Toggle({ label, hint, value, onChange, colors, surfaces, font, minTouch
         <Text
           style={{
             color: colors.textMuted,
-            fontFamily: NaviFonts.regular,
+            fontFamily: f.regular,
             fontSize: font(11.5),
             marginTop: 3,
           }}
@@ -268,7 +389,8 @@ function Toggle({ label, hint, value, onChange, colors, surfaces, font, minTouch
  * an opaque `surface` card at 16pt, which read as a component from a different
  * app wedged into the middle of the settings list.
  */
-function makeStyles() {
+function makeStyles(t) {
+  const naviType = buildNaviType(t.fonts);
   return StyleSheet.create({
     card: {
       borderRadius: 32,
@@ -281,9 +403,9 @@ function makeStyles() {
       gap: 9,
       marginBottom: 8,
     },
-    title: { fontFamily: NaviType.displaySm.fontFamily },
+    title: { fontFamily: naviType.displaySm.fontFamily },
     sectionLabel: {
-      ...NaviType.eyebrow,
+      ...naviType.eyebrow,
       marginTop: 18,
       marginBottom: 9,
     },
@@ -305,6 +427,15 @@ function makeStyles() {
       alignItems: 'center',
       justifyContent: 'center',
       paddingHorizontal: 16,
+    },
+    diagText: {
+      fontFamily: naviType.body.fontFamily,
+      lineHeight: 18,
+    },
+    linkBtn: {
+      marginTop: 12,
+      alignItems: 'center',
+      justifyContent: 'center',
     },
   });
 }

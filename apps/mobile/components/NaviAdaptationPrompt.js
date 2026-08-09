@@ -20,12 +20,12 @@
  */
 
 import { Ionicons } from '@expo/vector-icons';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { isBusy, subscribeBusy } from '@/lib/naviBusy';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import GlassCard from './ui/GlassCard';
 import GradientButton from './ui/GradientButton';
@@ -78,6 +78,8 @@ function changeList(proposal) {
 
 export default function NaviAdaptationPrompt() {
   const { proposal, preferences, respondToProposal, tokens } = useNaviTheme();
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
+  const naviType = useMemo(() => buildNaviType(tokens.fonts), [tokens.fonts]);
   const [visible, setVisible] = useState(false);
   const slide = useRef(new Animated.Value(120)).current;
 
@@ -155,13 +157,13 @@ export default function NaviAdaptationPrompt() {
             <NaviOrb size={86} mode="speaking" />
           </View>
 
-          <Text style={[NaviType.eyebrow, s.eyebrow, { color: colors.accent }]}>
+          <Text style={[naviType.eyebrow, s.eyebrow, { color: colors.accent }]}>
             Navi peut adapter l’affichage
           </Text>
 
           <Text
             style={[
-              NaviType.displayMd,
+              naviType.displayMd,
               s.title,
               { color: colors.textPrimary, fontSize: font(20), lineHeight: font(26) },
             ]}
@@ -189,7 +191,7 @@ export default function NaviAdaptationPrompt() {
                 <Text
                   style={{
                     color: colors.textPrimary,
-                    fontFamily: NaviFonts.semibold,
+                    fontFamily: tokens.fonts.semibold,
                     fontSize:
                       change.token === 'fontScale' && Number.isFinite(change.value)
                         ? Math.round(13.5 * change.value)
@@ -236,27 +238,30 @@ export default function NaviAdaptationPrompt() {
   );
 }
 
-const s = StyleSheet.create({
-  overlay: {
-    ...StyleSheet.absoluteFillObject,
-    justifyContent: 'flex-end',
-    zIndex: 50,
-  },
-  sheetWrap: { padding: 14 },
-  sheet: { paddingHorizontal: 24, paddingTop: 26, paddingBottom: 18 },
-  orbRow: { alignItems: 'center', marginBottom: 14 },
-  eyebrow: { textAlign: 'center', marginBottom: 8 },
-  title: { textAlign: 'center', marginBottom: 10 },
-  reason: { textAlign: 'center', fontFamily: NaviFonts.regular, marginBottom: 16 },
-  preview: {
-    borderRadius: NaviRadii.lg,
-    borderWidth: StyleSheet.hairlineWidth * 2,
-    padding: 14,
-    gap: 9,
-    marginBottom: 18,
-  },
-  previewRow: { flexDirection: 'row', alignItems: 'center', gap: 9 },
-  accept: { marginBottom: 4 },
-  tertiary: { alignItems: 'center', justifyContent: 'center' },
-  tertiaryText: { fontFamily: NaviFonts.bold, textDecorationLine: 'underline' },
-});
+function makeStyles(t) {
+  const { fonts: f } = t;
+  return StyleSheet.create({
+    overlay: {
+      ...StyleSheet.absoluteFillObject,
+      justifyContent: 'flex-end',
+      zIndex: 50,
+    },
+    sheetWrap: { padding: 14 },
+    sheet: { paddingHorizontal: 24, paddingTop: 26, paddingBottom: 18 },
+    orbRow: { alignItems: 'center', marginBottom: 14 },
+    eyebrow: { textAlign: 'center', marginBottom: 8 },
+    title: { textAlign: 'center', marginBottom: 10 },
+    reason: { textAlign: 'center', fontFamily: f.regular, marginBottom: 16 },
+    preview: {
+      borderRadius: NaviRadii.lg,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      padding: 14,
+      gap: 9,
+      marginBottom: 18,
+    },
+    previewRow: { flexDirection: 'row', alignItems: 'center', gap: 9 },
+    accept: { marginBottom: 4 },
+    tertiary: { alignItems: 'center', justifyContent: 'center' },
+    tertiaryText: { fontFamily: f.bold, textDecorationLine: 'underline' },
+  });
+}

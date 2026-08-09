@@ -30,7 +30,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Image, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import { markdownToPlainText } from '@/services/calculations/markdown';
 import { isGroupedError } from '@/services/calculations/errorGrouping';
@@ -55,6 +54,8 @@ export default function NaviMessageBubble({
   compact = false,
   onConfirm,
   onReject,
+  onVoiceReadYes,
+  onVoiceReadNo,
   onPickOption,
   onOpenTask,
   /** When true, hide re-admit — an agent is already driving the WebView. */
@@ -72,14 +73,15 @@ export default function NaviMessageBubble({
   // An empty Navi bubble is one that is still being written into.
   const awaitingFirstToken = isNavi && !message.text;
 
-  // Check if this is a grouped error
-  if (isNavi && isGroupedError(message)) {
-    return (
-      <View style={[s.msgRow, s.naviRow]}>
-        <NaviGroupedErrorBubble message={message} />
-      </View>
-    );
-  }
+  // A run of failures collapses into one bubble instead of a wall of them.
+  //
+  // THIS IS ONLY DECIDED HERE — it is rendered further down, after the hooks.
+  // It used to return early on this line, above five hooks, so a message that
+  // BECAME a grouped error (which is how they arrive: the group forms as the
+  // retries fail) rendered fewer hooks than it had the render before, and React
+  // tore the whole tree down with "Rendered fewer hooks than expected". Hooks
+  // cannot sit behind a condition; the early return goes below them.
+  const groupedError = isNavi && isGroupedError(message);
 
   const searchResults = message.searchResults || [];
   const hasSearchResults = searchResults.length > 0;
@@ -106,13 +108,27 @@ export default function NaviMessageBubble({
     return () => loop.stop();
   }, [awaitingFirstToken, pulse]);
 
+  // Every hook above has run, so this return is safe: it changes what is drawn,
+  // never how many hooks were called.
+  if (groupedError) {
+    return (
+      <View style={[s.msgRow, s.naviRow]}>
+        <NaviGroupedErrorBubble message={message} />
+      </View>
+    );
+  }
+
   const task = message.webTask;
   const status = task?.status;
   const options = task?.proposed_options || [];
 
-  // A confirmation is only answerable when there is something concrete to say
-  // yes to. Without a site, "Oui, vas-y" would confirm nothing.
-  const showConfirm = status === 'needs_clarification' && !!task?.target_site;
+  // A confirmation is answerable whenever Agent 5 asked for one. Without a
+  // site, the buttons still resolve yes/no — the server carries pending state.
+  const showConfirm = status === 'needs_clarification' && !task?.stale;
+  const confirmSiteLabel = task?.target_site || 'cette action';
+  const showVoiceRead = isNavi && message.voiceReadPrompt && message.voiceReadText;
+  const showSpeakButton =
+    isNavi && !awaitingFirstToken && !message.hideSpeakButton && !message.voiceReadPrompt;
 
   // Who is speaking is carried by two channels the design gives for free —
   // which side the bubble sits on, and whether it is frosted glass or the brand
@@ -203,7 +219,7 @@ export default function NaviMessageBubble({
           />
         )}
 
-        {isNavi && !awaitingFirstToken && (
+        {showSpeakButton && (
           <TouchableOpacity
             style={[s.speakBtn, { minHeight: tokens.minTouchTarget / 1.5 }]}
             onPress={() => naviVoice.chatResponse(message.text)}
@@ -215,6 +231,29 @@ export default function NaviMessageBubble({
           </TouchableOpacity>
         )}
 
+        {showVoiceRead && (
+          <View style={s.confirmRow}>
+            <TouchableOpacity
+              style={[s.confirmBtn, s.confirmYes, { minHeight: tokens.minTouchTarget }]}
+              onPress={() => onVoiceReadYes?.(message.voiceReadText, message)}
+              accessibilityRole="button"
+              accessibilityLabel="Oui, lire à voix haute"
+            >
+              <Ionicons name="volume-high" size={18} color={colors.textOnPrimary} />
+              <Text style={s.confirmYesText}>Oui</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[s.confirmBtn, s.confirmNo, { minHeight: tokens.minTouchTarget }]}
+              onPress={() => onVoiceReadNo?.(message)}
+              accessibilityRole="button"
+              accessibilityLabel="Non, ne pas lire"
+            >
+              <Ionicons name="close" size={18} color={colors.textPrimary} />
+              <Text style={s.confirmNoText}>Non</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
         {/* Agent 5 asked something. Two buttons beat typing "oui" — especially
             for the motor-impaired and low-vision users this app is built for. */}
         {isNavi && showConfirm && (
@@ -224,7 +263,7 @@ export default function NaviMessageBubble({
               onPress={() => onConfirm?.(task)}
               accessibilityRole="button"
               accessibilityLabel="Oui, vas-y"
-              accessibilityHint={`Confirme que Navi peut continuer sur ${task.target_site}`}
+              accessibilityHint={`Confirme que Navi peut continuer : ${confirmSiteLabel}`}
             >
               <Ionicons name="checkmark" size={18} color={colors.textOnPrimary} />
               <Text style={s.confirmYesText}>Oui, vas-y</Text>
@@ -344,7 +383,7 @@ export default function NaviMessageBubble({
  * is talking, which is why the avatar and the "Navi" caption are gone.
  */
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font } = t;
+  const { colors: c, surfaces: sf, font, fonts: f } = t;
   return StyleSheet.create({
     msgRow: { flexDirection: 'row', marginBottom: 12 },
     naviRow: { justifyContent: 'flex-start' },
@@ -403,7 +442,7 @@ function makeStyles(t) {
       borderWidth: StyleSheet.hairlineWidth * 2,
       borderColor: sf.glassSoftBorder,
     },
-    speakBtnText: { fontFamily: NaviFonts.bold, fontSize: font(12), color: c.accent },
+    speakBtnText: { fontFamily: f.bold, fontSize: font(12), color: c.accent },
 
     confirmRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
     confirmBtn: {
@@ -415,13 +454,13 @@ function makeStyles(t) {
       borderRadius: NaviRadii.pill,
     },
     confirmYes: { backgroundColor: c.primary },
-    confirmYesText: { fontFamily: NaviFonts.bold, color: c.textOnPrimary, fontSize: font(14) },
+    confirmYesText: { fontFamily: f.bold, color: c.textOnPrimary, fontSize: font(14) },
     confirmNo: {
       backgroundColor: sf.glassSoft,
       borderWidth: StyleSheet.hairlineWidth * 2,
       borderColor: sf.glassSoftBorder,
     },
-    confirmNoText: { fontFamily: NaviFonts.semibold, color: c.textPrimary, fontSize: font(14) },
+    confirmNoText: { fontFamily: f.semibold, color: c.textPrimary, fontSize: font(14) },
 
     optionsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
     optionChip: {
@@ -432,7 +471,7 @@ function makeStyles(t) {
       borderWidth: StyleSheet.hairlineWidth * 2,
       borderColor: sf.glassSoftBorder,
     },
-    optionChipText: { fontFamily: NaviFonts.semibold, color: c.textPrimary, fontSize: font(13.5) },
+    optionChipText: { fontFamily: f.semibold, color: c.textPrimary, fontSize: font(13.5) },
 
     webTaskBtn: {
       flexDirection: 'row',
@@ -444,10 +483,10 @@ function makeStyles(t) {
       borderRadius: NaviRadii.pill,
       backgroundColor: c.primary,
     },
-    webTaskBtnText: { fontFamily: NaviFonts.bold, color: c.textOnPrimary, fontSize: font(14) },
+    webTaskBtnText: { fontFamily: f.bold, color: c.textOnPrimary, fontSize: font(14) },
     webTaskStartedHint: {
       marginTop: 10,
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13),
       color: c.accent,
     },

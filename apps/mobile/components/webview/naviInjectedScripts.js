@@ -410,6 +410,11 @@ export const ADAPTIVE_INJECTED_SCRIPT =
  * remains the redaction barrier for the markup path; this is a second, narrower
  * channel and it does not widen it.
  */
+export {
+  FEATURE_MAP_CHANNEL,
+  FEATURE_MAP_SCRIPT,
+} from './featureMapScript';
+
 export const CLUTTER_MAP_CHANNEL = 'navi-clutter-map';
 
 export const CLUTTER_MAP_SCRIPT = `

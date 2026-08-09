@@ -37,7 +37,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { STATUS_COPY, toneColor } from '@/constants/naviAgentStatus';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { tabBarClearancePx } from '@/lib/tabBarClearance';
@@ -47,12 +47,12 @@ import {
   submitUserTurn,
 } from '@/services/NaviBrowserConversation';
 import { useKeyboardOffset } from '@/hooks/useKeyboardOffset';
-import { claimComposer } from '@/services/naviComposerPresence';
 import { terminalActions } from '@/services/calculations/actionNarration';
-import { getMessages, isSending, subscribeMessages } from '@/services/naviChatSession';
+import { getMessages, isSending, subscribeMessages, dismissVoiceReadPrompt } from '@/services/naviChatSession';
 import NaviActionNarration from './NaviActionNarration';
 import NaviMessageBubble from './NaviMessageBubble';
 import naviVoice from './NaviVoice';
+import { interpretVoiceResult, messageForDictationError } from '@/services/voice/voiceMicHandler';
 
 function agentIsActive(agentState) {
   if (!agentState || agentState.status === 'idle') return false;
@@ -126,6 +126,10 @@ export default function NaviChatDock({
 
   const agentActive = agentIsActive(agentState);
   const live = agentIsLive(agentState);
+  const isTerminal =
+    agentActive &&
+    !live &&
+    ['blocked', 'error', 'budget', 'refused', 'stopped'].includes(agentState?.status);
 
   // The same hook the Navi tab uses. The overlap measurement below was written
   // here first and moved out unchanged — one of the two composers being right
@@ -189,23 +193,35 @@ export default function NaviChatDock({
     }
     setMicNotice(null);
     setListening(true);
-    // Prefer speakThenListen timing (grace + silence-after-speech + quiet retry).
-    const heard = await naviVoice.speakThenListen({
-      say: '',
-      retries: 0,
-      quietEmptyRetries: 1,
-      onPartial: setInput,
-      emptyPrompt: '',
+    const result = await naviVoice.activateVoiceInteraction({
+      onAccepted: async () => {
+        const heard = await naviVoice.speakThenListen({
+          say: '',
+          retries: 0,
+          quietEmptyRetries: 1,
+          onPartial: setInput,
+          emptyPrompt: '',
+          silenceMs: 6000,
+          preferVoxtral: true,
+        });
+        if (heard.reason === 'cancelled') return;
+        const interpreted = interpretVoiceResult(heard);
+        if (interpreted.userMessage) {
+          setMicNotice(interpreted.userMessage);
+          naviVoice.clearListenFailure();
+          return;
+        }
+        const spoken = interpreted.text;
+        if (!spoken) {
+          setMicNotice(messageForDictationError('empty'));
+          return;
+        }
+        setInput(spoken);
+        send(spoken, { interactionMode: 'voice' });
+      },
     });
     setListening(false);
-    if (heard.reason === 'cancelled') return;
-    const trimmed = String(heard.text || '').trim();
-    if (!trimmed) {
-      setMicNotice('Je n’ai rien entendu — réessaie.');
-      return;
-    }
-    setInput(trimmed);
-    send(trimmed, { interactionMode: 'voice' });
+    if (result === 'declined' || result === 'cancelled') return;
   }, [listening, send]);
 
   // A dictation left running when the dock unmounts would keep the microphone
@@ -247,7 +263,11 @@ export default function NaviChatDock({
   }, [sheetExpanded]);
 
   // Always claim while this dock is mounted — the voice bar is a composer.
-  useEffect(() => claimComposer(), []);
+  // NOT CLAIMED ANY MORE. `claimComposer` exists to stop two microphones being
+  // on screen at once, and this dock no longer has one — claiming would only
+  // hide the single remaining mic on the one tab where people browse.
+  // The mechanism stays in `naviComposerPresence` for whatever grows a composer
+  // with a mic next; it simply has no claimant today.
 
   // A bar, not just a number. Watching 3/6 climb tells the user nothing about
   // whether the agent is working or stuck; a bar that moves alongside a sentence
@@ -298,7 +318,9 @@ export default function NaviChatDock({
         .join(' — ')
     : busy
       ? 'Navi écrit…'
-      : lastNavi?.text || 'Parler à Navi';
+      // No « Parler à Navi » fallback: the collapsed bar is not drawn at all
+      // when there is no last message, so this branch only ever runs with one.
+      : lastNavi?.text || '';
 
   const meta = agentActive
     ? isHandoff
@@ -306,11 +328,7 @@ export default function NaviChatDock({
       : STATUS_COPY[agentState.status] || STATUS_COPY.running
     : null;
   const statusColor = meta ? toneColor(meta.tone, colors) : colors.primary;
-  const showStepCounter =
-    agentActive &&
-    (agentState.status === 'running' || agentState.status === 'paused') &&
-    typeof agentState.steps === 'number' &&
-    agentState.stepBudget;
+  const showStepCounter = false;
 
   const pendingQuestion = agentState?.question || agentState?.message || '';
   const showBinaryChips =
@@ -322,6 +340,23 @@ export default function NaviChatDock({
     const text = String((await readClipboardText()) || '').trim();
     if (text) setInput(text);
   }, []);
+
+  const handleVoiceReadYes = useCallback((spokenText, message) => {
+    const idx = messages.findIndex((m) => m === message);
+    if (spokenText) {
+      try {
+        naviVoice.speak(String(spokenText).slice(0, 1600));
+      } catch {
+        /* TTS optional */
+      }
+    }
+    if (idx >= 0) dismissVoiceReadPrompt(idx, { spoke: true });
+  }, [messages]);
+
+  const handleVoiceReadNo = useCallback((message) => {
+    const idx = messages.findIndex((m) => m === message);
+    if (idx >= 0) dismissVoiceReadPrompt(idx, { spoke: false });
+  }, [messages]);
 
   const renderCompactAnswer = () => (
     <View style={s.compactComposer}>
@@ -385,7 +420,10 @@ export default function NaviChatDock({
         )}
         <Text
           style={s.voiceStatusText}
-          numberOfLines={awaitingUserAnswer || isHandoff ? 3 : 1}
+          numberOfLines={
+            isTerminal ? 2 : awaitingUserAnswer || isHandoff ? 3 : 1
+          }
+          ellipsizeMode="tail"
         >
           {statusLine}
         </Text>
@@ -412,7 +450,7 @@ export default function NaviChatDock({
 
       {/* One compact action row for terminal states — no stacked Fermer below. */}
       {agentActive && !live ? (
-        <View style={s.agentActions}>
+        <View style={[s.agentActions, isTerminal && s.agentActionsTerminal]}>
           {terminalActions(agentState.status).map((cta) => (
             <TouchableOpacity
               key={cta.id}
@@ -513,28 +551,13 @@ export default function NaviChatDock({
         </View>
       ) : null}
 
-      {/* Mic stays available; keep it compact when the agent is mid-run so the
-          page stays the main surface. */}
-      <TouchableOpacity
-        style={[
-          s.bigMic,
-          listening && s.bigMicActive,
-          s.bigMicCompact,
-        ]}
-        onPress={toggleMic}
-        accessibilityRole="button"
-        accessibilityLabel={listening ? 'Arrêter d’écouter' : 'Parler à Navi'}
-        accessibilityState={{ busy: listening }}
-      >
-        <Ionicons
-          name={listening ? 'radio-outline' : 'mic'}
-          size={22}
-          color={colors.textOnPrimary}
-        />
-        <Text style={s.bigMicLabel} numberOfLines={1}>
-          {listening ? 'J’écoute…' : 'Parler'}
-        </Text>
-      </TouchableOpacity>
+      {/* NO MIC HERE ANY MORE.
+          This was a "Parler à Navi" button, and it was the second microphone on
+          the Navigation tab — which is why the floating one used to vanish the
+          moment you opened a page: `claimComposer` told it to hide so the two
+          would not sit eight millimetres apart doing the same thing. The mic is
+          the draggable orb now, on every screen including this one, so there is
+          nothing to hide from and nothing to duplicate. */}
 
       {floating && awaitingUserAnswer ? renderCompactAnswer() : null}
 
@@ -547,6 +570,16 @@ export default function NaviChatDock({
   );
 
   if (!sheetExpanded) {
+    // NOTHING TO SAY, NOTHING DRAWN.
+    //
+    // Collapsed and idle, this bar read « Parler à Navi » — an invitation to do
+    // the one thing the floating orb is already there for, laid across the
+    // bottom of the page the user is trying to read. It earns its place only
+    // when it is carrying something: an agent running, a reply being written,
+    // a question waiting, or the last thing Navi said.
+    const hasSomethingToShow = agentActive || busy || needsAnswer || !!lastNavi;
+    if (!hasSomethingToShow) return null;
+
     return renderVoiceChrome(true);
   }
 
@@ -583,6 +616,8 @@ export default function NaviChatDock({
               agentLive={live}
               onConfirm={() => send('oui')}
               onReject={() => send('non')}
+              onVoiceReadYes={handleVoiceReadYes}
+              onVoiceReadNo={handleVoiceReadNo}
               onPickOption={(option) => send(option)}
               onOpenTask={onOpenTask}
               onMessageSelect={(text) => {
@@ -646,7 +681,8 @@ export default function NaviChatDock({
 }
 
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap, fonts: f } = t;
+  const naviType = buildNaviType(f);
   return StyleSheet.create({
     // Floats over a live web page, so it uses the design's strong glass and a
     // long purple shadow: it has to read as Navi rather than as part of the
@@ -683,7 +719,7 @@ function makeStyles(t) {
     },
     voiceStatusText: {
       flex: 1,
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13.5),
       color: c.textPrimary,
     },
@@ -714,7 +750,7 @@ function makeStyles(t) {
     bigMicActive: { backgroundColor: c.error },
     bigMicLabel: {
       color: c.textOnPrimary,
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(15.5),
     },
 
@@ -746,15 +782,19 @@ function makeStyles(t) {
     },
     progressFill: { height: '100%', borderRadius: 999 },
     agentSteps: {
-      ...NaviType.eyebrow,
+      ...naviType.eyebrow,
       color: c.accent,
     },
     agentActions: {
       flexDirection: 'row',
-      flexWrap: 'wrap',
+      flexWrap: 'nowrap',
       gap: 8,
       paddingHorizontal: 16,
       marginBottom: 4,
+    },
+    agentActionsTerminal: {
+      marginBottom: 0,
+      paddingHorizontal: 12,
     },
     agentBtn: {
       flexDirection: 'row',
@@ -767,7 +807,7 @@ function makeStyles(t) {
     agentBtnPrimary: { backgroundColor: c.primary },
     agentBtnPrimaryText: {
       color: c.textOnPrimary,
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13),
     },
     agentBtnSecondary: {
@@ -777,20 +817,20 @@ function makeStyles(t) {
     },
     agentBtnSecondaryText: {
       color: c.textPrimary,
-      fontFamily: NaviFonts.semibold,
+      fontFamily: f.semibold,
       fontSize: font(13),
     },
     agentBtnDanger: { backgroundColor: c.error },
     agentBtnDangerText: {
       color: c.textOnPrimary,
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13),
     },
 
     transcript: { flexGrow: 0 },
     transcriptContent: { paddingHorizontal: 16, paddingBottom: 8 },
     empty: {
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(14),
       color: c.textMuted,
       paddingVertical: 16,
@@ -819,7 +859,7 @@ function makeStyles(t) {
       borderWidth: StyleSheet.hairlineWidth * 2,
       borderColor: sf.glassSoftBorder,
       color: c.textPrimary,
-      fontFamily: NaviFonts.medium,
+      fontFamily: f.medium,
       fontSize: font(14.5),
     },
     sendBtn: {
@@ -838,7 +878,7 @@ function makeStyles(t) {
     micNotice: {
       paddingHorizontal: 16,
       paddingTop: 6,
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(13),
       color: c.textMuted,
     },

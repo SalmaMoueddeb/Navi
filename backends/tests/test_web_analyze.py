@@ -42,9 +42,12 @@ PAGE = """
 
 def auth() -> dict:
     now = int(time.time())
+    secret = config.SUPABASE_JWT_SECRET or os.environ.get(
+        "SUPABASE_JWT_SECRET", "test-secret"
+    )
     token = pyjwt.encode(
         {"sub": USER, "aud": "authenticated", "iat": now, "exp": now + 3600},
-        config.SUPABASE_JWT_SECRET,
+        secret,
         algorithm="HS256",
     )
     return {"Authorization": f"Bearer {token}"}
@@ -143,8 +146,6 @@ def stub_only_the_model(monkeypatch):
     if modules is None:
         pytest.skip("Agent 6 could not be loaded")
 
-    analyzer_globals = modules.analyze_content.__globals__
-
     class FakeMessage:
         # Deliberately claims an EMPTY structure. If the model's version can win,
         # this test fails — which is the whole point.
@@ -155,14 +156,15 @@ def stub_only_the_model(monkeypatch):
             ' "accessibility_notes": ["Contraste faible"]}'
         )
 
-    class FakeChat:
-        def complete(self, **kwargs):
-            return type("R", (), {"choices": [type("C", (), {"message": FakeMessage()})()]})()
+    import json
+    import llm_chain
 
-    monkeypatch.setitem(analyzer_globals, "get_mistral_api_key", lambda: "sk-test-key")
-    monkeypatch.setitem(
-        analyzer_globals, "_make_mistral_client", lambda api_key: type("Cl", (), {"chat": FakeChat()})()
-    )
+    stub_payload = json.loads(FakeMessage.content)
+
+    def fake_complete_json(*_a, **_kw):
+        return stub_payload, "stub"
+
+    monkeypatch.setattr(llm_chain, "complete_json", fake_complete_json)
     return modules
 
 

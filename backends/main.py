@@ -110,6 +110,14 @@ async def health():
         "agent8_planner": _probe("browser_planner", "plan_next_action"),
     }
 
+    llm_providers = None
+    try:
+        import llm_gateway
+
+        llm_providers = llm_gateway.provider_state()
+    except Exception as exc:  # noqa: BLE001
+        llm_providers = {"error": f"{type(exc).__name__}: {exc}"}
+
     degraded = bool(missing) or not supabase_auth.get("ok")
     return {
         "status": "degraded" if degraded else "ok",
@@ -117,4 +125,5 @@ async def health():
         "missing_config": missing,
         "supabase_auth": supabase_auth,
         "agents": agents,
+        "llm_gateway": llm_providers,
     }

@@ -184,13 +184,45 @@ def test_no_model_answer_still_yields_a_usable_object():
         assert out["cssOverrides"] == ""
         assert out["elementsToHideSelectors"] == []
         assert out["layout"]["columns"] == 1
+        assert out["pageOutline"] == []
         assert set(out) == {
             "simplifiedSummary",
             "readingLevel",
             "layout",
             "cssOverrides",
             "elementsToHideSelectors",
+            "pageOutline",
+            "siteRules",
         }
+
+
+def test_build_page_outline_dedupes_and_caps_at_seven():
+    structure = {
+        "title": "BOFiP — impôts",
+        "headings": [
+            "Mise à jour des impôts",
+            "Déclaration en ligne",
+            "Calendrier",
+            "FAQ",
+            "Mise à jour des impôts",
+            "BOFiP — impôts",
+            "Section A",
+            "Section B",
+            "Section C",
+            "Section D",
+        ],
+    }
+    outline = page_adapter.build_page_outline(structure)
+    assert len(outline) == 7
+    assert outline[0] == "Mise à jour des impôts"
+    assert "BOFiP — impôts" not in outline
+    assert outline.count("Mise à jour des impôts") == 1
+
+
+def test_sanitize_adaptation_carries_page_outline():
+    headings = ["Titre principal", "Sous-partie"]
+    out = page_adapter.sanitize_adaptation({}, page_outline=headings)
+    assert out["pageOutline"] == headings
 
 
 # --- the profile that goes in ------------------------------------------------
@@ -288,6 +320,14 @@ def test_empty_offered_map_refuses_all_model_hides():
         offered=set(),
     )
     assert out["elementsToHideSelectors"] == []
+
+
+def test_simplified_summary_clamped_to_seven_lines():
+    long = "\n".join(f"Ligne {i} du résumé." for i in range(1, 12))
+    out = page_adapter.sanitize_adaptation({"simplifiedSummary": long})
+    lines = [ln for ln in out["simplifiedSummary"].splitlines() if ln.strip()]
+    assert len(lines) == 7
+    assert lines[0].startswith("Ligne 1")
 
 
 def test_adapt_page_empty_clutter_map_list_fail_closes(monkeypatch):
@@ -397,3 +437,63 @@ def test_single_quoted_data_navi_block_maps_to_device_stamp():
         page_adapter._selector_on_map("[data-navi-block='b7']", OFFERED)
         == '[data-navi-block="b7"]'
     )
+
+
+FEATURE_OFFERED = {
+    "#FnacFooter",
+    ".hero-slider",
+    ".hero-slide",
+    "main",
+    "address.store-line",
+}
+
+
+def test_site_rules_refuse_selectors_not_on_feature_map():
+    raw = {
+        "siteRules": {
+            "carouselTracks": [".invented-carousel", ".hero-slider"],
+            "footerDark": "#FnacFooter",
+            "focusRoots": ["body"],
+        }
+    }
+    out = page_adapter.sanitize_adaptation(
+        raw, offered=set(), offered_features=FEATURE_OFFERED
+    )
+    rules = out["siteRules"]
+    assert rules.get("carouselTracks") == [".hero-slider"]
+    assert rules.get("footerDark") == "#FnacFooter"
+    assert "focusRoots" not in rules
+
+
+def test_site_rules_empty_when_feature_map_empty():
+    raw = {
+        "siteRules": {
+            "carouselTracks": [".hero-slider"],
+            "faintSelectors": ["address.store-line"],
+        }
+    }
+    out = page_adapter.sanitize_adaptation(
+        raw, offered=set(), offered_features=set()
+    )
+    assert out["siteRules"] == {}
+
+
+def test_site_rules_accepts_fnac_like_carousel_and_address():
+    raw = {
+        "siteRules": {
+            "carouselTracks": [".hero-slider"],
+            "carouselSlides": [".hero-slide"],
+            "faintSelectors": ["address.store-line"],
+            "focusRoots": ["main"],
+            "readingColumns": ["main"],
+        }
+    }
+    out = page_adapter.sanitize_adaptation(
+        raw, offered=set(), offered_features=FEATURE_OFFERED
+    )
+    rules = out["siteRules"]
+    assert rules["carouselTracks"] == [".hero-slider"]
+    assert rules["carouselSlides"] == [".hero-slide"]
+    assert rules["faintSelectors"] == ["address.store-line"]
+    assert rules["focusRoots"] == ["main"]
+    assert rules["readingColumns"] == ["main"]

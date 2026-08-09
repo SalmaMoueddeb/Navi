@@ -23,7 +23,7 @@ const { deriveLocalAdaptation } = require('./localAdaptation');
  *   speak: boolean,
  *   minTouchTarget: number,
  *   reduceMotion: boolean,
- *   fontFamily: 'system'|'dyslexia',
+ *   fontFamily: 'system'|'dyslexia'|'atkinson',
  *   focusMode: 'none'|'line'|'sentence',
  *   linearize: boolean,
  *   theme: 'paper'|'highContrast',
@@ -68,9 +68,11 @@ function presentationFor(tokens = {}) {
   // find those letterforms harder, and imposing them on a profile that never
   // asked is the same mistake as leaving a 10px page alone. It is applied when
   // reading is measurably hard, and offered otherwise.
-  const fontFamily = readingComfort !== null && readingComfort < 0.5
-    ? 'dyslexia'
-    : 'system';
+  const fontChoice = ['system', 'dyslexia', 'atkinson', 'opendyslexic'].includes(t.fontFamily)
+    ? t.fontFamily
+    : null;
+  const fontFamily = fontChoice
+    || (readingComfort !== null && readingComfort < 0.5 ? 'dyslexia' : 'system');
 
   // --- FOCUS: keep the reader's place --------------------------------------
   //
@@ -129,6 +131,35 @@ function valueOf(capabilities, name) {
   return row && Number.isFinite(row.value) ? row.value : null;
 }
 
+/**
+ * Dense-site font scale ceiling, raised when Compte asks for Grand / Très grand
+ * so a cluttered layout cannot erase the user's explicit size preference.
+ */
+function denseMaxFontScale({ textSize, fontScale } = {}) {
+  const size = String(textSize || '').toLowerCase();
+  const scale = Number(fontScale) || 1;
+  if (size === 'xlarge' || scale >= 1.45) return 1.6;
+  if (size === 'large' || scale >= 1.25) return 1.45;
+  return 1.15;
+}
+
 module.exports = {
   presentationFor,
+  denseMaxFontScale,
+  /** Cap presentation when adaptation overlap signals a dense layout (BOFIP). */
+  capDenseSitePresentation(
+    presentation,
+    { overlapPairs = 0, keptRatio = 1, textSize, fontScale } = {}
+  ) {
+    const p = { ...presentation };
+    const overlaps = Number(overlapPairs) || 0;
+    const kept = keptRatio == null ? 1 : Number(keptRatio);
+    if (overlaps >= 3 || (kept < 0.85 && overlaps >= 1)) {
+      const profileScale = Number(fontScale) || Number(p.fontScale) || 1;
+      p.maxFontScale = denseMaxFontScale({ textSize, fontScale: profileScale });
+      p.lineHeight = Math.min(Number(p.lineHeight) || 1.65, 1.55);
+      p.denseSite = true;
+    }
+    return p;
+  },
 };

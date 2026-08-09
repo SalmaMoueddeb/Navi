@@ -1,5 +1,5 @@
 """
-Agent 5 Gemini-first → Mistral fallback (Agent 8 control shape).
+Agent 5 Gemini-first → OpenRouter → Mistral fallback.
 """
 
 import os
@@ -12,6 +12,8 @@ BACKENDS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BACKENDS_DIR)
 sys.path.insert(0, os.path.join(BACKENDS_DIR, "Agent5"))
 
+from agent5 import Agent5
+
 
 @pytest.fixture
 def agent_llm(monkeypatch):
@@ -20,17 +22,29 @@ def agent_llm(monkeypatch):
 
     monkeypatch.setattr(agent5_module, "search_api_configured", lambda: False)
     monkeypatch.setenv("LLM_PROVIDER", "auto")
-    # Ensure constructor sees a Mistral key for fallback path.
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
-    # Pretend Gemini is available unless a test overrides.
     fake_gemini = MagicMock()
     fake_gemini.gemini_configured_for.return_value = True
     fake_gemini.gemini_cooling_down.return_value = False
     monkeypatch.setitem(sys.modules, "gemini_client", fake_gemini)
 
-    from agent5 import Agent5
+    fake_openrouter = MagicMock()
+    fake_openrouter.openrouter_configured_for.return_value = False
+    monkeypatch.setitem(sys.modules, "openrouter_client", fake_openrouter)
+
+    import llm_chain
+
+    real_complete = llm_chain.complete_json
+
+    def chain_without_mistral_tier(system, user, **kwargs):
+        order = kwargs.get("order") or ()
+        if order == ("mistral",):
+            return None, "mistral"
+        return real_complete(system, user, **kwargs)
+
+    monkeypatch.setattr(llm_chain, "complete_json", chain_without_mistral_tier)
 
     a = Agent5(use_llm=True)
     a.mistral_api_key = "test-key"
@@ -40,7 +54,7 @@ def agent_llm(monkeypatch):
 
 
 def test_gemini_success_skips_mistral(agent_llm, monkeypatch):
-    agent, fake_gemini, agent5_module = agent_llm
+    agent, fake_gemini, _agent5_module = agent_llm
     fake_gemini.complete_json.return_value = {
         "status": "feasible",
         "intent_type": "direct_navigation",
@@ -58,11 +72,9 @@ def test_gemini_success_skips_mistral(agent_llm, monkeypatch):
         mistral_called["n"] += 1
         raise AssertionError("Mistral should not be called when Gemini succeeds")
 
-    monkeypatch.setattr(agent, "_handle_with_mistral", boom)
+    monkeypatch.setattr(Agent5, "_handle_with_mistral", lambda self, *_a, **_k: boom())
 
-    result = agent._handle_with_llm(
-        "va sur boulanger.com", {}, "text", None
-    )
+    result = agent._handle_with_llm("va sur boulanger.com", {}, "text", None)
     assert result["status"] == "feasible"
     assert result["target_site"] == "boulanger.com"
     assert result.get("_provider") == "gemini"
@@ -74,15 +86,8 @@ def test_gemini_fail_falls_back_to_mistral(agent_llm, monkeypatch):
     agent, fake_gemini, _agent5_module = agent_llm
     fake_gemini.complete_json.side_effect = RuntimeError("gemini down")
 
-    # No Groq in this suite — disable so Gemini failure reaches Mistral.
-    fake_groq = MagicMock()
-    fake_groq.groq_configured_for.return_value = False
-    monkeypatch.setitem(sys.modules, "groq_client", fake_groq)
-
-    monkeypatch.setattr(
-        agent,
-        "_handle_with_mistral",
-        lambda *a, **k: {
+    def fake_mistral(self, *_a, **_k):
+        return {
             "status": "feasible",
             "intent_type": "specific_task",
             "target_site": "amazon.com",
@@ -91,8 +96,9 @@ def test_gemini_fail_falls_back_to_mistral(agent_llm, monkeypatch):
             "confidence": 0.85,
             "message_for_user": None,
             "proposed_options": [],
-        },
-    )
+        }
+
+    monkeypatch.setattr(Agent5, "_handle_with_mistral", fake_mistral)
 
     result = agent._handle_with_llm("je veux un sac", {}, "text", None)
     assert result["status"] == "feasible"
@@ -105,9 +111,9 @@ def test_force_mistral_skips_gemini(agent_llm, monkeypatch):
     agent.provider = "mistral"
 
     monkeypatch.setattr(
-        agent,
+        Agent5,
         "_handle_with_mistral",
-        lambda *a, **k: {
+        lambda self, *_a, **_k: {
             "status": "needs_clarification",
             "intent_type": "vague_task",
             "target_site": None,

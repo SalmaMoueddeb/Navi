@@ -19,11 +19,12 @@
  */
 
 import { LinearGradient } from 'expo-linear-gradient';
+import { useMemo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { NaviRadii } from '@/constants/naviDesignSystem';
-import { NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 
 export default function GradientButton({
   label,
@@ -38,6 +39,7 @@ export default function GradientButton({
 }) {
   const { tokens } = useNaviTheme();
   const { colors, gradients, surfaces, minTouchTarget, font } = tokens;
+  const naviType = useMemo(() => buildNaviType(tokens.fonts), [tokens.fonts]);
 
   const resolvedHeight = Math.max(height, minTouchTarget);
   const radius = NaviRadii.pill;
@@ -46,9 +48,9 @@ export default function GradientButton({
     <Text
       numberOfLines={1}
       style={[
-        NaviType.button,
+        naviType.button,
         {
-          fontSize: font(NaviType.button.fontSize),
+          fontSize: font(naviType.button.fontSize),
           color: variant === 'primary' ? colors.textOnPrimary : colors.textSecondary,
           textAlign: 'center',
         },

@@ -9,6 +9,7 @@
  */
 
 import * as Speech from 'expo-speech';
+import { Platform } from 'react-native';
 
 import { markdownToSpeech } from '@/services/calculations/markdown';
 import {
@@ -25,7 +26,18 @@ import {
   shouldTriggerWake,
   stripWakePhrase,
 } from '@/services/voice/phrases';
-import { getVoicePreferences } from '@/services/voice/voicePreferences';
+import { getVoicePreferences, saveVoicePreferences } from '@/services/voice/voicePreferences';
+import {
+  CONSENT_ACCEPTED,
+  CONSENT_DECLINED,
+  CONSENT_PROMPT,
+  CONSENT_RETRY_PROMPT,
+  CONSENT_DECLINED_MESSAGE,
+  needsConsentPrompt,
+  isAffirmativeConsent,
+  isNegativeConsent,
+  normalizeConsent,
+} from '@/services/voice/voiceConsent';
 import { emitVoice } from '@/services/voice/voiceEvents';
 import rnVoiceEngine from '@/services/voice/rnVoiceEngine';
 import whisperEngine from '@/services/voice/whisperEngine';
@@ -54,27 +66,26 @@ function liveVoiceConfig() {
 
 const LANG = 'fr-FR';
 const DICTATION_TIMEOUT_MS = 18000;
-const SILENCE_MS = 2800;
-const NO_SPEECH_TIMEOUT_MS = 10000;
+/** Trailing silence that ends a user utterance (global voice policy). */
+const SILENCE_MS = 6000;
+const NO_SPEECH_TIMEOUT_MS = 12000;
+const WAKE_RESUME_MS = Platform.OS === 'android' ? 800 : 400;
+const MAX_WAKE_RESUME_FAILURES = 3;
 const POST_TTS_GRACE_MS = 800;
 const CONVO_IDLE_EXITS = 2;
-/**
- * How long the platform endpointer waits before calling a turn finished.
- *
- * Deliberately far below `SILENCE_MS`. That 2.8s is the backstop for when the
- * recogniser never endpoints at all, and waiting it out after every sentence is
- * long enough that the mic reads as stuck. The OS endpointer is better at this
- * than a flat timer — it can tell a breath from a full stop — so it gets a
- * tighter budget and the timer only catches what it misses.
- */
-const ENDPOINT_SILENCE_MS = 1200;
-/** Voxtral records to a hard cap, so it gets a tighter budget than the OS
- *  recogniser, which ends by itself the moment the user stops talking. */
+/** Same 6s endpoint for the OS recogniser path. */
+const ENDPOINT_SILENCE_MS = 6000;
+/** Voxtral batch recording uses the same trailing-silence policy. */
 const VOXTRAL_MAX_MS = 15000;
-const VOXTRAL_SILENCE_MS = 1500;
+const VOXTRAL_SILENCE_MS = 6000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function logVoice(event, detail = '') {
+  const suffix = detail ? ` ${detail}` : '';
+  console.log(`[voice] ${event}${suffix}`);
 }
 
 class NaviVoiceService {
@@ -107,9 +118,15 @@ class NaviVoiceService {
     this._bgEnabled = true;
     this._conversation = null;
     this._suppressWakeResume = false;
+    this._guidedMicHold = 0;
     this._wakeResumeTimer = null;
     this._turnId = 0;
     this._listenAbortId = 0;
+    this._wakeResumeFailures = 0;
+    this._lastListenFailure = null;
+    this._onWakeUnavailable = null;
+    this._activationBusy = false;
+    this._wakeMissLog = { text: '', at: 0 };
 
     rnVoiceEngine.setSpeakingGate(() => this.isSpeaking);
     whisperEngine.setSpeakingGate(() => this.isSpeaking);
@@ -184,6 +201,15 @@ class NaviVoiceService {
     return this._engine;
   }
 
+  /** Last failed listen reason: unavailable | permission_denied | empty | start_failed */
+  get lastListenFailure() {
+    return this._lastListenFailure;
+  }
+
+  clearListenFailure() {
+    this._lastListenFailure = null;
+  }
+
   setSpeechConfig({ rate, pitch } = {}) {
     if (typeof rate === 'number') VOICE_CONFIG.rate = rate;
     if (typeof pitch === 'number') VOICE_CONFIG.pitch = pitch;
@@ -200,11 +226,23 @@ class NaviVoiceService {
     this._voiceSpeakStart();
 
     return new Promise((resolve) => {
+      let settled = false;
       const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (safety) clearTimeout(safety);
         this.isSpeaking = false;
         this._voiceSpeakEnd();
         resolve();
       };
+
+      // Android TTS sometimes never fires onDone — that left isSpeaking=true and
+      // blocked wake forever after a wake hit.
+      const approxMs = Math.min(30000, 2500 + String(text).length * 80);
+      const safety = setTimeout(() => {
+        logVoice('speak', 'safety_timeout');
+        Speech.stop().finally(finish);
+      }, approxMs);
 
       Speech.speak(text, {
         ...liveVoiceConfig(),
@@ -255,24 +293,121 @@ class NaviVoiceService {
   }
 
   welcomeGreeting() {
-    return this.speak(
-      "Salut ! Moi c'est Navi, ton assistant personnel. " +
-        "Dis « Hey Navi » ou « C'est parti » pour commencer, " +
-        "ou « connexion » pour aller directement au compte."
-    );
+    // Unsolicited TTS removed — wait for « Navi » or mic + consent.
+    return Promise.resolve();
   }
 
-  authGreeting(mode) {
-    if (mode === 'login') {
-      return this.speak(
-        "Content de te revoir ! Dis « Hey Navi » pour te connecter à la voix, " +
-          "ou tape ton email et ton mot de passe."
+  authGreeting(_mode) {
+    return Promise.resolve();
+  }
+
+  /**
+   * Single entry for wake phrase or microphone tap.
+   *
+   * Asks for voice consent when preference is not `accepted`, persists the
+   * answer, then calls `onAccepted` with the optional command seed.
+   *
+   * @param {{ seedUtterance?: string, onAccepted?: (seed: string) => (void|Promise<void>) }} opts
+   * @returns {Promise<'accepted'|'declined'|'busy'|'cancelled'>}
+   */
+  async activateVoiceInteraction({ seedUtterance = '', onAccepted = null } = {}) {
+    if (this._activationBusy || this._conversation?.active || this._mode === 'dictation') {
+      logVoice(
+        'activation',
+        `busy hold=${this._activationBusy} convo=${!!this._conversation?.active} mode=${this._mode}`
       );
+      return 'busy';
     }
-    return this.speak(
-      "Bienvenue ! Dis « Hey Navi » et je te guide pour créer ton compte, " +
-        "ou remplis les champs à la main."
-    );
+    this._activationBusy = true;
+    const seed = String(seedUtterance || '').trim();
+    let holdingMic = false;
+
+    try {
+      logVoice('activation', `start consent=${normalizeConsent(getVoicePreferences().voiceConsent)} seed_len=${seed.length}`);
+      const consent = normalizeConsent(getVoicePreferences().voiceConsent);
+
+      if (needsConsentPrompt(consent)) {
+        await this.beginGuidedMicSession();
+        holdingMic = true;
+
+        // Native STT first for consent — Voxtral batch can hang silently with no
+        // logs and holds wake suppressed the whole time.
+        let heard = await this.speakThenListen({
+          say: CONSENT_PROMPT,
+          preferVoxtral: false,
+          retries: 1,
+          quietEmptyRetries: 1,
+          emptyPrompt: CONSENT_RETRY_PROMPT,
+          silenceMs: SILENCE_MS,
+        });
+        logVoice(
+          'activation',
+          `consent_heard ok=${heard.ok} reason=${heard.reason || ''} len=${String(heard.text || '').length}`
+        );
+        if (!heard.ok && heard.reason === 'cancelled') return 'cancelled';
+
+        let accepted =
+          heard.ok && isAffirmativeConsent(heard.text) && !isNegativeConsent(heard.text);
+
+        if (!accepted && heard.ok && !isNegativeConsent(heard.text)) {
+          heard = await this.speakThenListen({
+            say: CONSENT_RETRY_PROMPT,
+            preferVoxtral: false,
+            retries: 0,
+            quietEmptyRetries: 1,
+            emptyPrompt: 'Dites oui ou non.',
+            silenceMs: SILENCE_MS,
+          });
+          if (!heard.ok && heard.reason === 'cancelled') return 'cancelled';
+          accepted =
+            heard.ok && isAffirmativeConsent(heard.text) && !isNegativeConsent(heard.text);
+        }
+
+        if (!accepted) {
+          await saveVoicePreferences({ voiceConsent: CONSENT_DECLINED });
+          await this.speak(CONSENT_DECLINED_MESSAGE);
+          logVoice('activation', 'declined');
+          return 'declined';
+        }
+        await saveVoicePreferences({ voiceConsent: CONSENT_ACCEPTED });
+        // Release consent hold before the accepted session owns the mic.
+        this.endGuidedMicSession();
+        holdingMic = false;
+      }
+
+      if (typeof onAccepted === 'function') {
+        logVoice('activation', 'accepted → onAccepted');
+        await onAccepted(seed);
+      }
+      logVoice('activation', 'done accepted');
+      return 'accepted';
+    } catch (err) {
+      logVoice('activation', `error ${err?.message || err}`);
+      return 'cancelled';
+    } finally {
+      if (holdingMic) this.endGuidedMicSession();
+      this._activationBusy = false;
+      // If nothing else owns the mic, restore wake (covers busy/error paths).
+      if (
+        this._wakeWanted &&
+        !this._guidedMicHold &&
+        !this._conversation?.active &&
+        this._mode !== 'dictation' &&
+        this._mode !== 'wake'
+      ) {
+        this._scheduleWakeResume();
+      }
+    }
+  }
+
+  getVoiceConsent() {
+    return normalizeConsent(getVoicePreferences().voiceConsent);
+  }
+
+  async setVoiceConsent(value) {
+    const next = normalizeConsent(value);
+    await saveVoicePreferences({ voiceConsent: next });
+    return next;
   }
 
   authFieldFocus(field) {
@@ -355,9 +490,13 @@ class NaviVoiceService {
       const current = await ExpoSpeechRecognitionModule.getPermissionsAsync();
       if (current?.granted) return true;
       const asked = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
-      return !!asked?.granted;
+      if (asked?.granted) return true;
+      logVoice('permission', 'speech=denied');
+      this._lastListenFailure = 'permission_denied';
+      return false;
     } catch (err) {
-      console.warn('Speech recognition permission error:', err?.message || err);
+      console.warn('[voice] speech recognition permission error:', err?.message || err);
+      this._lastListenFailure = 'permission_denied';
       return false;
     }
   }
@@ -394,16 +533,58 @@ class NaviVoiceService {
   _scheduleWakeResume() {
     if (this._suppressWakeResume || this._conversation?.active) return;
     if (!this._wakeWanted) return;
-    // One pending resume at a time. Cancelling a turn walks through both
-    // `settle` and `cancelDictation`, and two overlapping restarts leave Android
-    // reporting a busy recogniser that then wakes for nothing.
     if (this._wakeResumeTimer) clearTimeout(this._wakeResumeTimer);
     this._wakeResumeTimer = setTimeout(() => {
       this._wakeResumeTimer = null;
       if (this._wakeWanted && !this._mode && !this._conversation?.active) {
-        this.startWakeWordListener(this._wakeCallback);
+        this.startWakeWordListener(this._wakeCallback, {
+          acceptDirectAuth: this._wakeAcceptDirectAuth,
+          onUnavailable: this._onWakeUnavailable,
+        }).then((ok) => {
+          if (ok) {
+            this._wakeResumeFailures = 0;
+          } else {
+            this._wakeResumeFailures += 1;
+            if (this._wakeResumeFailures >= MAX_WAKE_RESUME_FAILURES) {
+              logVoice('wake', 'resume_gave_up');
+              this._onWakeUnavailable?.();
+            }
+          }
+        });
       }
-    }, 400);
+    }, WAKE_RESUME_MS);
+  }
+
+  /**
+   * Hold wake listening while auth (or similar) runs speakThenListen turns.
+   * Ref-counted so nested guides and stop() stay safe.
+   */
+  async beginGuidedMicSession() {
+    this._guidedMicHold = (this._guidedMicHold || 0) + 1;
+    if (this._guidedMicHold === 1) {
+      this._suppressWakeResume = true;
+      await this._pauseWakeEngines();
+    }
+  }
+
+  endGuidedMicSession() {
+    if (!this._guidedMicHold) return;
+    this._guidedMicHold -= 1;
+    if (this._guidedMicHold > 0) return;
+    this._suppressWakeResume = false;
+    if (this._wakeWanted && !this._conversation?.active) {
+      this._scheduleWakeResume();
+    }
+  }
+
+  _logWakeMiss(transcript) {
+    const t = String(transcript || '').trim();
+    if (!t) return;
+    if (t.split(/\s+/).length > 6) return;
+    const now = Date.now();
+    if (this._wakeMissLog.text === t && now - this._wakeMissLog.at < 2000) return;
+    this._wakeMissLog = { text: t, at: now };
+    logVoice('wake miss', `transcript=${t.slice(0, 80)}`);
   }
 
   // ── Wake Word Listener ───────────────────
@@ -414,6 +595,9 @@ class NaviVoiceService {
     if (typeof options.acceptDirectAuth === 'boolean') {
       this._wakeAcceptDirectAuth = options.acceptDirectAuth;
     }
+    if (typeof options.onUnavailable === 'function') {
+      this._onWakeUnavailable = options.onUnavailable;
+    }
     const wakeOpts = { acceptDirectAuth: !!this._wakeAcceptDirectAuth };
 
     if (this._mode === 'dictation' || this._conversation?.active) return false;
@@ -421,6 +605,8 @@ class NaviVoiceService {
     const wrap = (cmd, meta) => {
       this._mode = null;
       this._engine = null;
+      const heard = String(meta?.transcript || cmd || '').trim();
+      if (heard) logVoice('wake hit', `engine=${meta?.engine || 'unknown'} transcript=${heard.slice(0, 80)}`);
       onDetected?.(cmd, meta);
     };
 
@@ -432,14 +618,27 @@ class NaviVoiceService {
           ExpoSpeechRecognitionModule.addListener('result', (event) => {
             if (this.isSpeaking || this._conversation?.active) return;
             const transcript = event?.results?.[0]?.transcript || '';
-            if (!shouldTriggerWake(transcript, wakeOpts)) return;
+            if (!shouldTriggerWake(transcript, wakeOpts)) {
+              this._logWakeMiss(transcript);
+              return;
+            }
 
+            logVoice('wake hit', `engine=expo transcript=${String(transcript).trim().slice(0, 80)}`);
             const callback = this._wakeCallback;
+            // Tear down wake BEFORE activation so dictation can own the mic, and
+            // clear mode so activation is not blocked / wake is not "half live".
             this._teardownExpo();
-            callback?.(commandFromWakeTranscript(transcript, wakeOpts), {
-              transcript,
-              engine: 'expo',
-            });
+            this._mode = null;
+            this._engine = null;
+            try {
+              callback?.(commandFromWakeTranscript(transcript, wakeOpts), {
+                transcript,
+                engine: 'expo',
+              });
+            } catch (err) {
+              logVoice('wake hit', `callback_error ${err?.message || err}`);
+              if (this._wakeWanted) this._scheduleWakeResume();
+            }
           })
         );
 
@@ -471,10 +670,12 @@ class NaviVoiceService {
         });
         this._mode = 'wake';
         this._engine = 'expo';
+        this._wakeResumeFailures = 0;
+        logVoice('wake start', 'engine=expo ok=true');
         await this._syncBackground();
         return true;
       } catch (err) {
-        console.warn('Expo wake start failed:', err?.message || err);
+        logVoice('wake start', `engine=expo ok=false err=${err?.message || err}`);
         this._teardownExpo();
       }
     }
@@ -485,9 +686,12 @@ class NaviVoiceService {
       if (ok) {
         this._engine = 'rn-voice';
         this._mode = 'wake';
+        this._wakeResumeFailures = 0;
+        logVoice('wake start', 'engine=rn-voice ok=true');
         await this._syncBackground();
         return true;
       }
+      logVoice('wake start', 'engine=rn-voice ok=false');
     }
 
     // 3) Whisper only when models are already ready (avoid dead wake during download)
@@ -496,12 +700,16 @@ class NaviVoiceService {
       if (ok) {
         this._engine = 'whisper';
         this._mode = 'wake';
+        this._wakeResumeFailures = 0;
+        logVoice('wake start', 'engine=whisper ok=true');
         await this._syncBackground();
         return true;
       }
+      logVoice('wake start', 'engine=whisper ok=false');
     }
 
-    console.log('Wake-word recognition disabled (no native STT module).');
+    logVoice('wake start', 'engine=none ok=false');
+    this._onWakeUnavailable?.();
     return false;
   }
 
@@ -583,10 +791,14 @@ class NaviVoiceService {
       const wasListening = this._mode === 'dictation';
       this._mode = null;
       this._engine = null;
-      // Must fire HERE: clearing `_mode` before `finish()` used to skip
-      // onListenEnd, so the UI stayed on « J'écoute » forever.
       if (wasListening) this._voiceListenEnd();
-      onFinal?.(String(text || '').trim());
+      const trimmed = String(text || '').trim();
+      if (!trimmed && session.heardSpeech) {
+        logVoice('dictation end', 'reason=empty_after_speech');
+      } else if (trimmed) {
+        logVoice('dictation end', `reason=ok transcript_len=${trimmed.length}`);
+      }
+      onFinal?.(trimmed);
     };
     session.settle = settle;
 
@@ -639,14 +851,19 @@ class NaviVoiceService {
           if (transcript) {
             session.transcript = transcript;
             markSpeech();
+            onPartial?.(transcript);
+            // End the turn immediately on « c'est tout » / « arrête » so the
+            // user does not wait out the full silence window.
+            const { kind } = classifyUtterance(transcript);
+            if (kind === 'end_session' || kind === 'end_turn') {
+              logVoice('dictation end', `reason=phrase_${kind}`);
+              settle(session.transcript);
+              return;
+            }
+            armSilence();
           }
           if (event?.isFinal && session.heardSpeech) {
             settle(session.transcript);
-            return;
-          }
-          if (transcript) {
-            onPartial?.(transcript);
-            armSilence();
           }
         })
       );
@@ -670,35 +887,35 @@ class NaviVoiceService {
       );
 
       session.noSpeech = setTimeout(() => {
-        if (!session.heardSpeech) settle('');
+        if (!session.heardSpeech) {
+          logVoice('dictation end', 'reason=no-speech transcript_len=0');
+          settle('');
+        }
       }, noSpeech);
-      session.timer = setTimeout(() => settle(session.transcript), hardCap);
+      session.timer = setTimeout(() => {
+        logVoice('dictation end', `reason=timeout transcript_len=${session.transcript.length}`);
+        settle(session.transcript);
+      }, hardCap);
 
       ExpoSpeechRecognitionModule.start({
         lang: LANG,
         interimResults: true,
-        // `false` is what makes the recogniser end the session itself when the
-        // user stops talking — the auto-stop. Our timers below are the backstop
-        // for when the platform endpointer never fires.
         continuous: false,
-        // Password / secrets: no punctuation so "1, 2, 3" does not break PINs.
+        contextualStrings: WAKE_CONTEXTUAL_STRINGS,
         addsPunctuation: !onDevice && !secret,
         requiresOnDeviceRecognition: !!onDevice,
-        // Android's default endpointer cuts in well under a second, which turns
-        // a normal pause mid-sentence into a submitted half-question. The
-        // minimum length stops it declaring "no speech" before the user has had
-        // a chance to start.
         androidIntentOptions: {
           EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS: endpointSilence,
           EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS: Math.round(
             endpointSilence / 2
           ),
-          EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS: 1000,
+          EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS: 1500,
         },
       });
       this._mode = 'dictation';
       this._voiceListenStart();
       this._engine = 'expo';
+      logVoice('dictation start', 'engine=expo permission=granted');
       return true;
     } catch (err) {
       console.warn('Dictation error:', err?.message || err);
@@ -720,7 +937,14 @@ class NaviVoiceService {
    * @returns {Promise<'delivered'|'cancelled'|'skipped'|'unavailable'>} `skipped`
    *   means it ran and heard nothing; `unavailable` means it never ran at all.
    */
-  async _tryVoxtralDictation({ finish, silenceMs, noSpeechTimeoutMs, dictationTimeoutMs } = {}) {
+  async _tryVoxtralDictation({
+    finish,
+    silenceMs,
+    noSpeechTimeoutMs,
+    dictationTimeoutMs,
+    voxtralPurpose,
+    voxtralBias,
+  } = {}) {
     let control = null;
     let text = '';
     try {
@@ -741,7 +965,8 @@ class NaviVoiceService {
 
       text = await voxtralDictate({
         control,
-        purpose: 'utterance',
+        purpose: voxtralPurpose || 'utterance',
+        bias: voxtralBias,
         maxMs: Math.min(Number(dictationTimeoutMs) || DICTATION_TIMEOUT_MS, VOXTRAL_MAX_MS),
         silenceMs: Number(silenceMs) || VOXTRAL_SILENCE_MS,
         noSpeechMs: Number(noSpeechTimeoutMs) || NO_SPEECH_TIMEOUT_MS,
@@ -778,11 +1003,14 @@ class NaviVoiceService {
     onDevice = false,
     secret = false,
     preferVoxtral = false,
+    voxtralPurpose,
+    voxtralBias,
     silenceMs,
     noSpeechTimeoutMs,
     dictationTimeoutMs,
   } = {}) {
     if (this._mode === 'dictation') return false;
+    this._lastListenFailure = null;
     await this.stop();
     await this._pauseWakeEngines();
 
@@ -805,15 +1033,21 @@ class NaviVoiceService {
       void engine;
     };
 
-    const budget = { silenceMs, noSpeechTimeoutMs, dictationTimeoutMs };
+    const timing = { silenceMs, noSpeechTimeoutMs, dictationTimeoutMs };
+    const voxtralOpts = { ...timing, voxtralPurpose, voxtralBias };
+
+    const useVoxtral = preferVoxtral && !secret && !onDevice;
 
     // Voxtral batch for non-secret turns only — never password audio.
-    if (preferVoxtral && !secret && !onDevice) {
+    if (useVoxtral) {
       // Batch has no "starting" event to wait for; the mic is live as soon as
       // the recorder is prepared, which is inside the call below.
       onStart?.();
-      const outcome = await this._tryVoxtralDictation({ finish, ...budget });
-      if (outcome === 'delivered') return true;
+      const outcome = await this._tryVoxtralDictation({ finish, ...voxtralOpts });
+      if (outcome === 'delivered') {
+        logVoice('dictation', `engine=voxtral purpose=${voxtralPurpose || 'utterance'}`);
+        return true;
+      }
       // A cancelled turn must not fall through: reopening the mic one line after
       // the user pressed stop is the single most confusing thing voice can do.
       if (outcome === 'cancelled') return false;
@@ -828,7 +1062,7 @@ class NaviVoiceService {
         onStart,
         onDevice,
         secret,
-        ...budget,
+        ...timing,
       });
       if (ok) return true;
     }
@@ -837,33 +1071,34 @@ class NaviVoiceService {
       this._mode = 'dictation';
       this._voiceListenStart();
       this._engine = 'rn-voice';
+      logVoice('dictation start', 'engine=rn-voice');
       const ok = await rnVoiceEngine.startDictation({
         onPartial,
         onFinal: (text) => finish(text, 'rn-voice'),
         onError: (code) => {
           this._mode = null;
           this._engine = null;
+          this._lastListenFailure = code || 'start_failed';
           onError?.(code);
         },
         onStart,
-        ...budget,
+        ...timing,
       });
       if (ok) return true;
       this._mode = null;
       this._engine = null;
     }
 
-    // Last resort — Expo Go and anywhere else without a native recogniser. Worse
-    // to talk to, but it is the difference between degraded voice and none.
-    if (!preferVoxtral && !secret && !onDevice) {
+    // Last resort — Expo Go and anywhere else without a native recogniser.
+    if (!secret && !onDevice) {
       onStart?.();
-      const outcome = await this._tryVoxtralDictation({ finish, ...budget });
+      const outcome = await this._tryVoxtralDictation({ finish, ...voxtralOpts });
       if (outcome === 'delivered') return true;
-      // Ran but heard nothing: an empty turn, not a broken mic. Reporting
-      // 'unavailable' here would tell the user to go install the app.
       if (outcome === 'cancelled' || outcome === 'skipped') return false;
     }
 
+    logVoice('dictation start', 'engine=none permission=denied_or_unavailable');
+    this._lastListenFailure = 'unavailable';
     onError?.('unavailable');
     return false;
   }
@@ -945,6 +1180,8 @@ class NaviVoiceService {
     onDevice = false,
     secret = false,
     preferVoxtral = false,
+    voxtralPurpose,
+    voxtralBias,
     silenceMs,
     noSpeechTimeoutMs,
     dictationTimeoutMs,
@@ -954,15 +1191,31 @@ class NaviVoiceService {
         onDevice,
         secret,
         preferVoxtral,
+        voxtralPurpose,
+        voxtralBias,
         silenceMs,
         noSpeechTimeoutMs,
         dictationTimeoutMs,
         onPartial: onPartial || undefined,
         onStart: onStart || undefined,
-        onFinal: (text) => resolve(String(text || '').trim()),
-        onError: () => resolve(''),
+        onFinal: (text) => {
+          const trimmed = String(text || '').trim();
+          if (!trimmed && !this._lastListenFailure) {
+            this._lastListenFailure = 'empty';
+          }
+          resolve(trimmed);
+        },
+        onError: (code) => {
+          this._lastListenFailure = code || 'start_failed';
+          resolve('');
+        },
       }).then((started) => {
-        if (!started) resolve('');
+        if (!started) {
+          if (!this._lastListenFailure) {
+            this._lastListenFailure = 'unavailable';
+          }
+          resolve('');
+        }
       });
     });
   }
@@ -977,6 +1230,8 @@ class NaviVoiceService {
     onDevice = false,
     secret = false,
     preferVoxtral = false,
+    voxtralPurpose,
+    voxtralBias,
     onPartial = null,
     onStart = null,
     emptyPrompt = "Je n'ai rien entendu. Réessayez.",
@@ -1014,12 +1269,22 @@ class NaviVoiceService {
           onDevice,
           secret,
           preferVoxtral,
+          voxtralPurpose,
+          voxtralBias,
           silenceMs,
           noSpeechTimeoutMs,
           dictationTimeoutMs,
         });
         if (aborted()) return { text: '', ok: false, reason: 'cancelled' };
-        if (heard) return { text: heard, ok: true };
+        if (heard) {
+          this.clearListenFailure();
+          return { text: heard, ok: true };
+        }
+
+        const failure = this._lastListenFailure;
+        if (failure === 'unavailable' || failure === 'permission_denied') {
+          return { text: '', ok: false, reason: failure };
+        }
 
         if (quietLeft > 0) {
           quietLeft -= 1;
@@ -1080,6 +1345,8 @@ class NaviVoiceService {
       listening: false,
       paused: false,
       skipEmpty: false,
+      deferHostPrompt: false,
+      unavailableSpoken: false,
       onUtterance,
       onPartial,
       onListeningChange,
@@ -1095,14 +1362,15 @@ class NaviVoiceService {
       } else if (announce) {
         await this.speak('Oui ?');
       } else {
-        // Bare wake / mic: let the host prompt (e.g. « Oui ? ») then we listen.
-        await onUtterance('');
+        this._conversation.deferHostPrompt = true;
       }
     } catch (err) {
       console.warn('[voice] conversation open failed:', err?.message || err);
     }
-    await this._waitUntilNotSpeaking();
-    await sleep(POST_TTS_GRACE_MS);
+    if (!this._conversation.deferHostPrompt) {
+      await this._waitUntilNotSpeaking();
+      await sleep(POST_TTS_GRACE_MS);
+    }
 
     this._runConversationLoop();
     return true;
@@ -1145,6 +1413,7 @@ class NaviVoiceService {
 
   async _runConversationLoop() {
     let emptyStreak = 0;
+    let openingPromptDone = false;
     while (this._conversation?.active) {
       const conv = this._conversation;
       while (conv.paused && this._conversation?.active) {
@@ -1152,13 +1421,18 @@ class NaviVoiceService {
       }
       if (!this._conversation?.active) break;
 
-      // Streaming only, deliberately. The conversation loop is the one place
-      // where the user is looking at the screen waiting to see themselves heard,
-      // and batch STT shows nothing at all until the upload comes back — the mic
-      // reads as dead for the whole utterance. `correctUtterance` in the root
-      // layout already repairs what the OS recogniser mishears.
+      if (conv.deferHostPrompt && !openingPromptDone) {
+        openingPromptDone = true;
+        conv.deferHostPrompt = false;
+        await this.speak('Oui ? Que voulez-vous faire ?');
+        await sleep(POST_TTS_GRACE_MS);
+      }
+
       const text = await this._listenOneTurn({
         onPartial: conv.onPartial || undefined,
+        // Native STT first — Voxtral batch hung silently and never reached chat.
+        preferVoxtral: false,
+        silenceMs: SILENCE_MS,
         onStart: () => {
           if (!this._conversation?.active) return;
           conv.listening = true;
@@ -1172,6 +1446,20 @@ class NaviVoiceService {
       conv.onListeningChange?.(false);
 
       if (!text) {
+        const failure = this._lastListenFailure;
+        if (
+          (failure === 'unavailable' || failure === 'permission_denied') &&
+          !conv.unavailableSpoken
+        ) {
+          conv.unavailableSpoken = true;
+          await this.speak(
+            failure === 'permission_denied'
+              ? "Navi a besoin du micro et de la reconnaissance vocale. Va dans les réglages de l'app."
+              : "La dictée vocale nécessite l'application installée, pas Expo Go. Installe le build de développement."
+          );
+          await this.exitConversation({ resumeWake: true });
+          break;
+        }
         if (conv.skipEmpty || conv.paused) {
           conv.skipEmpty = false;
           continue;
@@ -1186,6 +1474,8 @@ class NaviVoiceService {
       }
 
       emptyStreak = 0;
+      this.clearListenFailure();
+      logVoice('convo', `heard len=${text.length} text=${text.slice(0, 80)}`);
 
       // THREE KINDS, NOT TWO. This used to ask `isStopPhrase`, which answered
       // yes for « arrête », « arrête la vidéo » AND « cherche un hôtel, c'est
@@ -1199,16 +1489,24 @@ class NaviVoiceService {
         break;
       }
 
-      // « …, c'est tout » — the user has finished speaking, not finished with
-      // us. Send what they said; `command` is the utterance with the trailing
-      // phrase removed, and is empty when that was the whole thing.
+      // Bare « c'est tout » with nothing to send — user is done talking; leave
+      // conversation so the mic does not keep spinning forever.
+      if (kind === 'end_turn' && !command) {
+        await this.speak("D'accord.");
+        await this.exitConversation({ resumeWake: true });
+        break;
+      }
+
+      // « …, c'est tout » — send what they said (phrase stripped).
       const utterance = kind === 'end_turn' ? command : text;
       if (!utterance) continue;
 
       try {
+        logVoice('convo', `dispatch len=${utterance.length}`);
         await conv.onUtterance(utterance);
       } catch (err) {
         console.warn('[voice] utterance handler failed:', err?.message || err);
+        logVoice('convo', `dispatch_error ${err?.message || err}`);
       }
 
       if (!this._conversation?.active) break;

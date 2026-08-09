@@ -26,7 +26,7 @@ import { Animated, Easing, Pressable, StyleSheet, Text, View } from 'react-nativ
 import { LinearGradient } from 'expo-linear-gradient';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import NaviOrb from './NaviOrb';
 
 const BAR_COUNT = 24;
@@ -86,6 +86,8 @@ function WaveBar({ index, animate, colors }) {
 export default function NaviListeningOverlay({ visible, transcript = '', onCancel, hint }) {
   const { tokens } = useNaviTheme();
   const { colors, surfaces, gradients, reduceMotion, font } = tokens;
+  const naviType = useMemo(() => buildNaviType(tokens.fonts), [tokens.fonts]);
+  const s = useMemo(() => makeStyles(tokens), [tokens]);
 
   const caret = useRef(new Animated.Value(1)).current;
 
@@ -114,15 +116,15 @@ export default function NaviListeningOverlay({ visible, transcript = '', onCance
       accessibilityRole="button"
       accessibilityLabel="Navi écoute. Appuyez n’importe où pour arrêter."
       accessibilityLiveRegion="polite"
-      style={[styles.overlay, { backgroundColor: surfaces.scrimLight }]}
+      style={[s.overlay, { backgroundColor: surfaces.scrimLight }]}
     >
       <NaviOrb size={190} mode="listening" />
 
-      <View style={styles.transcriptWrap}>
+      <View style={s.transcriptWrap}>
         <Text
           style={[
-            NaviType.displayLg,
-            styles.transcript,
+            naviType.displayLg,
+            s.transcript,
             { color: colors.textPrimary, fontSize: font(23), lineHeight: font(29) },
           ]}
         >
@@ -134,32 +136,35 @@ export default function NaviListeningOverlay({ visible, transcript = '', onCance
       </View>
 
       {/* Decorative: the transcript above already says what is happening. */}
-      <View style={styles.wave} pointerEvents="none" importantForAccessibility="no-hide-descendants">
+      <View style={s.wave} pointerEvents="none" importantForAccessibility="no-hide-descendants">
         {bars.map((i) => (
           <WaveBar key={i} index={i} animate={!reduceMotion} colors={gradients.action} />
         ))}
       </View>
 
-      <Text style={[styles.stop, { color: colors.textMuted, fontSize: font(12.5) }]}>
+      <Text style={[s.stop, { color: colors.textMuted, fontSize: font(12.5) }]}>
         Appuie n’importe où pour arrêter
       </Text>
     </Pressable>
   );
 }
 
-const styles = StyleSheet.create({
-  overlay: {
-    ...StyleSheet.absoluteFillObject,
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 30,
-    paddingHorizontal: 30,
-    paddingVertical: 40,
-    // Above the tab bar and every screen, below nothing.
-    zIndex: 10001,
-  },
-  transcriptWrap: { minHeight: 88, justifyContent: 'center' },
-  transcript: { textAlign: 'center' },
-  wave: { flexDirection: 'row', alignItems: 'flex-end', gap: 4, height: 42 },
-  stop: { fontFamily: NaviFonts.bold },
-});
+function makeStyles(t) {
+  const { fonts: f } = t;
+  return StyleSheet.create({
+    overlay: {
+      ...StyleSheet.absoluteFillObject,
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 30,
+      paddingHorizontal: 30,
+      paddingVertical: 40,
+      // Above the tab bar and every screen, below nothing.
+      zIndex: 10001,
+    },
+    transcriptWrap: { minHeight: 88, justifyContent: 'center' },
+    transcript: { textAlign: 'center' },
+    wave: { flexDirection: 'row', alignItems: 'flex-end', gap: 4, height: 42 },
+    stop: { fontFamily: f.bold },
+  });
+}

@@ -9,7 +9,7 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useMemo, useState } from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { expandGroupedError } from '@/services/calculations/errorGrouping';
 
 /**
@@ -118,7 +118,8 @@ export default function NaviGroupedErrorBubble({ message, onExpand }) {
  * the icon carry that.
  */
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font } = t;
+  const { colors: c, surfaces: sf, font, fonts: f } = t;
+  const naviType = buildNaviType(f);
   return StyleSheet.create({
     container: {
       backgroundColor: sf.glass,
@@ -153,11 +154,11 @@ function makeStyles(t) {
       gap: 4,
     },
     count: {
-      ...NaviType.eyebrow,
+      ...naviType.eyebrow,
       color: c.error,
     },
     preview: {
-      fontFamily: NaviFonts.semibold,
+      fontFamily: f.semibold,
       fontSize: font(14),
       color: c.textPrimary,
       lineHeight: font(20),
@@ -182,7 +183,7 @@ function makeStyles(t) {
     },
     errorText: {
       flex: 1,
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(13),
       color: c.textSecondary,
       lineHeight: font(19),

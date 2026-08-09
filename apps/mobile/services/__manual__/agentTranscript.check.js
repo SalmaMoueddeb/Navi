@@ -128,7 +128,10 @@ check('a cold failure still says so, and still names the missing step', () => {
 check('done names the result when there is one', () => {
   const text = transcriptFor('done', { site: 'en.wikipedia.org', findings: WIKI_FINDINGS });
   assert.ok(text.includes('History of Rome'));
-  assert.ok(text.endsWith('Que voulez-vous faire ensuite ?'), 'still hands the turn back');
+  assert.ok(
+    text.includes('explique une partie de cette page'),
+    'offers explain after the digest'
+  );
 });
 
 check('all steps done means nothing is reported as outstanding', () => {

@@ -98,13 +98,9 @@ check('a missing action never produces an empty line', () => {
 
 // --- the counter -----------------------------------------------------------
 
-check('the step counter shows only while steps are being taken', () => {
-  // « Problème 11/14 ». A count of steps means nothing once they have stopped.
-  assert.strictEqual(shouldShowSteps('running'), true);
-  assert.strictEqual(shouldShowSteps('paused'), true);
-
-  for (const terminal of ['error', 'stuck', 'budget', 'done', 'blocked', 'refused']) {
-    assert.strictEqual(shouldShowSteps(terminal), false, terminal);
+check('the step counter is hidden (digest replaces step counts)', () => {
+  for (const status of ['running', 'paused', 'error', 'stuck', 'budget', 'done', 'blocked', 'refused']) {
+    assert.strictEqual(shouldShowSteps(status), false, status);
   }
 });
 

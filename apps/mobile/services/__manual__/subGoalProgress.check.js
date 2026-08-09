@@ -122,7 +122,7 @@ check('an untagged heuristic action still advances `search`', () => {
     analysis: analysisOf('results'),
     history: [
       { type: 'type', ok: true, source: 'shopping_heuristic' },
-      { type: 'click', ok: true, source: 'shopping_heuristic' },
+      { type: 'click', ok: true, source: 'shopping_heuristic', searchSubmit: true },
     ],
   });
   assert.strictEqual(subGoals[1].done, true);
@@ -256,6 +256,58 @@ check('a filter that changed nothing does not count', () => {
   assert.strictEqual(subGoals[0].done, false);
 });
 
+check('a click after type on a non-search control does not count as submit', () => {
+  assert.strictEqual(
+    searchWasSubmitted([
+      { type: 'type', ok: true },
+      { type: 'click', ok: true },
+    ]),
+    false
+  );
+});
+
+check('existing query params alone do not complete search', () => {
+  const started = [{ ...WIKI_GOALS[0], done: true }, WIKI_GOALS[1], WIKI_GOALS[2]];
+  const url = 'https://shop.example/catalog?season=summer';
+  const { subGoals } = updateSubGoals(started, {
+    beforeUrl: url,
+    afterUrl: url,
+    targetSite: 'shop.example',
+    history: [{ type: 'click', ok: true }],
+    analysis: null,
+  });
+  assert.strictEqual(subGoals[1].done, false);
+});
+
+check('SPA search: heavy DOM refill completes search without URL change', () => {
+  const started = [{ ...WIKI_GOALS[0], done: true }, WIKI_GOALS[1], WIKI_GOALS[2]];
+  const { subGoals } = updateSubGoals(started, {
+    beforeUrl: 'https://www.youtube.com/',
+    afterUrl: 'https://www.youtube.com/',
+    targetSite: 'youtube.com',
+    history: [
+      { type: 'type', ok: true },
+      { type: 'click', ok: true, searchSubmit: true },
+    ],
+    analysis: null,
+    beforeElementCount: 15,
+    afterElementCount: 80,
+  });
+  assert.strictEqual(subGoals[1].done, true);
+});
+
+check('youtube results URL completes search', () => {
+  const goals = [{ order: 1, action: 'search', what: 'fnaf', done: false }];
+  assert.strictEqual(
+    isStepComplete(goals[0], {
+      beforeUrl: 'https://www.youtube.com/',
+      afterUrl: 'https://www.youtube.com/results?search_query=fnaf',
+      history: [{ type: 'submit', ok: true }],
+    }),
+    true
+  );
+});
+
 // --- helpers and hostile input ---------------------------------------------
 
 check('www and subdomains count as the target site', () => {
@@ -275,10 +327,13 @@ check('www and subdomains count as the target site', () => {
   assert.strictEqual(other.subGoals[0].done, false, 'a lookalike host is not the site');
 });
 
-check('a search is submitted by submit, or by a click after typing', () => {
+check('a search is submitted by submit, or by a search-control click after typing', () => {
   assert.strictEqual(searchWasSubmitted([{ type: 'submit', ok: true }]), true);
   assert.strictEqual(
-    searchWasSubmitted([{ type: 'type', ok: true }, { type: 'click', ok: true }]),
+    searchWasSubmitted([
+      { type: 'type', ok: true },
+      { type: 'click', ok: true, searchSubmit: true },
+    ]),
     true
   );
   // A click BEFORE anything was typed is a menu, a banner, a cookie wall.

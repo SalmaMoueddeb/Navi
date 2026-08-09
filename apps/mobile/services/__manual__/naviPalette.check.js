@@ -86,6 +86,24 @@ const SURFACES = ['background', 'surface', 'surfaceAlt'];
 {
   const { gameTheme } = require('../../components/mini-games/theme');
 
+  /**
+   * Flatten an `rgba(r,g,b,a)` layer over an opaque hex backdrop.
+   *
+   * THIS IS THE WHOLE REASON THE GLASS TOKENS EXIST. A translucent surface has
+   * no colour of its own, so `contrastRatio` cannot be handed one — and that is
+   * exactly the hole the header of the mini-games palette describes, where text
+   * was muted with `opacity: 0.5` and no check could see it. Compositing first
+   * turns the surface back into something checkable.
+   */
+  function composite(rgba, backdropHex) {
+    const parts = /rgba?\(([^)]+)\)/.exec(rgba);
+    assert.ok(parts, `composite() expected an rgba() string, got ${rgba}`);
+    const [r, g, b, a = 1] = parts[1].split(',').map((n) => Number(n.trim()));
+    const back = [1, 3, 5].map((i) => parseInt(backdropHex.substr(i, 2), 16));
+    const mixed = [r, g, b].map((c, i) => Math.round(c * a + back[i] * (1 - a)));
+    return `#${mixed.map((c) => c.toString(16).padStart(2, '0')).join('')}`;
+  }
+
   ['light', 'dark'].forEach((scheme) => {
     const game = gameTheme(scheme);
 
@@ -103,6 +121,37 @@ const SURFACES = ['background', 'surface', 'surfaceAlt'];
     // foreground has to be checked against it rather than against `bg`.
     const onSpace = contrastRatio(game.onSpace, game.space);
     assert.ok(onSpace >= AA_TEXT, `mini-games ${scheme}: onSpace is ${onSpace.toFixed(2)}:1`);
+
+    // Same rule for the welcome badge: `accent` is an opaque chip, so the only
+    // thing its label's legibility depends on is `onAccent` against it. The
+    // light scheme's mint would swallow light text and the dark scheme's chip
+    // would swallow dark text, which is exactly why the pair swaps by scheme
+    // rather than the fill alone being darkened.
+    const onAccent = contrastRatio(game.onAccent, game.accent);
+    assert.ok(onAccent >= AA_TEXT, `mini-games ${scheme}: onAccent is ${onAccent.toFixed(2)}:1`);
+
+    // The visual challenge's shape colours, against the glass panel they are
+    // actually drawn on rather than against `bg`. `glass` is translucent, so
+    // the real backdrop is the composite — checking against `bg` would flatter
+    // the light scheme and fail the dark one for the wrong reason.
+    //
+    // The two tiers answer to different bars ON PURPOSE: a shape is a graphical
+    // object (3:1), the same colour naming that shape inside the sentence is
+    // small text (4.5:1). Collapsing them to one value is what put a 3.20:1
+    // green in the mockup.
+    const glassSurface = composite(game.glass, game.bg);
+    Object.entries(game.shapes).forEach(([tone, pair]) => {
+      const fill = contrastRatio(pair.fill, glassSurface);
+      assert.ok(
+        fill >= AA_LARGE,
+        `mini-games ${scheme}: shapes.${tone}.fill is ${fill.toFixed(2)}:1 on glass, needs ${AA_LARGE}:1`
+      );
+      const text = contrastRatio(pair.text, glassSurface);
+      assert.ok(
+        text >= AA_TEXT,
+        `mini-games ${scheme}: shapes.${tone}.text is ${text.toFixed(2)}:1 on glass, needs ${AA_TEXT}:1`
+      );
+    });
 
     // Borders and the gradient stops that carry state must clear the UI bar.
     ['border', 'c2', 'c3'].forEach((key) => {
@@ -141,6 +190,46 @@ Object.entries(STATUS_TONES).forEach(([name, tone]) => {
   assert.strictEqual(t.fontScale, 1);
   assert.strictEqual(t.minTouchTarget, BASE_TOUCH_TARGET, '44pt is the base, not an adaptation');
   assert.strictEqual(t.reduceMotion, false);
+  assert.strictEqual(t.fontFamily, 'system');
+  assert.strictEqual(t.fonts.regular, 'Manrope_400Regular');
+}
+
+// Low reading_comfort → dyslexia stack app-wide.
+{
+  const t = deriveAdaptiveTokens({
+    capabilities: [{ name: 'reading_comfort', value: 0.3 }],
+  });
+  assert.strictEqual(t.fontFamily, 'dyslexia');
+  assert.strictEqual(t.fonts.regular, 'OpenDyslexic_Regular');
+  assert.strictEqual(t.fonts.displayBold, 'OpenDyslexic_Bold');
+}
+
+// Session chip override beats profile.
+{
+  const t = deriveAdaptiveTokens({
+    capabilities: [{ name: 'reading_comfort', value: 0.2 }],
+    contentFontFamily: 'system',
+  });
+  assert.strictEqual(t.fontFamily, 'system');
+  assert.strictEqual(t.fonts.regular, 'Manrope_400Regular');
+}
+
+// Compte Police "lisible" / "dyslexie" map onto Atkinson / OpenDyslexic.
+{
+  const lisible = deriveAdaptiveTokens({ preferences: { fontFamily: 'lisible' } });
+  assert.strictEqual(lisible.fontFamily, 'atkinson');
+  assert.strictEqual(lisible.readingFontPreference, 'lisible');
+  assert.strictEqual(lisible.fonts.regular, 'AtkinsonHyperlegible_Regular');
+  const dys = deriveAdaptiveTokens({ preferences: { fontFamily: 'dyslexie' } });
+  assert.strictEqual(dys.fontFamily, 'dyslexia');
+  assert.strictEqual(dys.textSize, 'normal');
+}
+
+// textSize is forwarded for Adapter reading floors.
+{
+  const t = deriveAdaptiveTokens({ preferences: { textSize: 'large' } });
+  assert.strictEqual(t.textSize, 'large');
+  assert.ok(t.fontScale >= 1.2);
 }
 
 // An explicit preference beats an accepted adaptation. This is the rule the
@@ -151,6 +240,44 @@ Object.entries(STATUS_TONES).forEach(([name, tone]) => {
     adaptation: { fontScale: 1.5 },
   });
   assert.strictEqual(t.fontScale, 0.9, 'the user asked for small text and must get small text');
+}
+
+// THE DEFAULT IS NOT A CHOICE.
+//
+// `DEFAULT_PREFERENCES.textSize` is 'normal', and every profile is merged over
+// those defaults — so `prefs.textSize` is ALWAYS set, and 'normal' scores 1.
+// Reading that as "the user asked for 1×" discarded the measured adaptation for
+// every account that had simply never opened the size setting. The adapted page
+// stayed at 1× while the profile said the reader needs 1.45, which is the
+// "il faut agrandir" this came from.
+//
+// 'normal' means "nothing said". A deliberate choice is 'small', 'large' or
+// 'xlarge', and those still behave exactly as before.
+{
+  const t = deriveAdaptiveTokens({
+    preferences: { textSize: 'normal' },
+    adaptation: { fontScale: 1.45 },
+  });
+  assert.ok(
+    Math.abs(t.fontScale - 1.45) < 1e-9,
+    'the default size must not suppress the measured profile'
+  );
+}
+
+// Both say "at least this big" about the same reader, so the larger applies —
+// they are not independent multipliers to be compounded.
+{
+  const t = deriveAdaptiveTokens({
+    preferences: { textSize: 'large' },
+    adaptation: { fontScale: 1.45 },
+  });
+  assert.ok(Math.abs(t.fontScale - 1.45) < 1e-9, 'profile 1.45 beats preference 1.2');
+
+  const other = deriveAdaptiveTokens({
+    preferences: { textSize: 'xlarge' },
+    adaptation: { fontScale: 1.2 },
+  });
+  assert.ok(Math.abs(other.fontScale - 1.45) < 1e-9, 'preference 1.45 beats profile 1.2');
 }
 
 // With no preference set, the adaptation applies.

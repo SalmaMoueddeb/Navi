@@ -5,39 +5,95 @@
  * On welcome/auth: one-shot wake + dictation so host guides (speakThenListen) own the mic.
  */
 
-import { NaviFonts } from '@/constants/naviFonts';
+import { useVoiceStatus } from '@/hooks/useVoiceStatus';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
-import {
-  isComposerOpen,
-  subscribeComposerPresence,
-} from '@/services/naviComposerPresence';
 import { markVoicePreferred } from '@/services/naviVoiceSession';
-import { getVoicePreferences } from '@/services/voice/voicePreferences';
+import { messageForDictationError } from '@/services/voice/voiceMicHandler';
 import { Ionicons } from '@expo/vector-icons';
-import { LinearGradient } from 'expo-linear-gradient';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   Dimensions,
-  Easing,
   PanResponder,
-  Platform,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import naviVoice from './NaviVoice';
 import NaviListeningOverlay from './ui/NaviListeningOverlay';
+import NaviOrb from './ui/NaviOrb';
+import { naviMicSlot, naviTabBarHeight } from './ui/NaviTabBar';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const ECHO_MS = 2200;
+
+/**
+ * The bubble's diameter, floored at 56 and never below the profile's touch
+ * target. The component and its stylesheet both need it — the orb is sized in
+ * the render, the frame in `makeStyles` — so it is derived once here rather
+ * than computed twice and left to drift.
+ */
+/**
+ * ONE NUMBER, DEFINED BY THE BAR. The bubble has to be exactly the size of the
+ * gap the tab bar reserves for it, or it either rattles around inside its
+ * parking space or overhangs the tabs beside it. `naviMicSlot` is that number,
+ * so growing the dock grows the bubble and there is nothing to keep in sync.
+ */
+const bubbleSize = (tokens) => naviMicSlot(tokens);
+
+/**
+ * Chat-head geometry, in points.
+ *
+ * `HOME_SNAP_RADIUS` is deliberately large: home is a target at the very bottom
+ * of the screen, which is where thumbs are least accurate, and the cost of
+ * over-snapping (the bubble docks when you nearly wanted it docked) is far
+ * lower than the cost of under-snapping (you cannot put it back).
+ */
+const HOME_SNAP_RADIUS = 110;
+const EDGE_MARGIN = 10;
+const TOP_LIMIT = 60;
+const BOTTOM_LIMIT = 24;
+
+/**
+ * How much of the bottom edge the mic keeps clear on a screen with no tab bar.
+ *
+ * Welcome, the mini-games and auth all stack their calls to action along the
+ * bottom — « Commencer l'aventure » over « Plus tard », which measures about
+ * 146pt with its padding. Parked at its docked height the mic sat squarely on
+ * top of them: the two buttons the whole onboarding depends on, covered by a
+ * draggable orb, on the first screen a new user ever sees.
+ */
+const CTA_CLEARANCE = 150;
+
+/**
+ * The glyph over the sphere, per state — matching the docked mic in
+ * `ui/NaviTabBar`. There is deliberately no red stop badge: it covered the orb
+ * at exactly the moment the orb has the most to say, and put a second, louder
+ * colour over the brand gradient. A tap still stops the session, and the
+ * button's accessibility label says so in words.
+ */
+const GLYPH = {
+  idle: 'mic',
+  listening: 'mic',
+  thinking: 'ellipsis-horizontal',
+  speaking: 'volume-high',
+};
 
 export default function NaviFloatingMic({
   onVoiceResult,
   style,
   /** When true (main app), keep listening across turns. */
   enableConversation = true,
+  /**
+   * Whether the tab bar exists on this screen.
+   *
+   * True in the app: the bubble parks in the gap the bar reserves for it.
+   * False on welcome, the mini-games and auth, which have no bar and stack
+   * their buttons along the bottom — there it parks above them instead.
+   */
+  dockToTabBar = false,
   /**
    * Run the engine, draw nothing.
    *
@@ -61,11 +117,21 @@ export default function NaviFloatingMic({
   const [heard, setHeard] = useState('');
   const [notice, setNotice] = useState(null);
   const [showHint, setShowHint] = useState(true);
-  const [composerOpen, setComposerOpen] = useState(isComposerOpen);
   const { tokens } = useNaviTheme();
+  const insets = useSafeAreaInsets();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
-  const pulseAnim = useRef(new Animated.Value(1)).current;
+  const size = bubbleSize(tokens);
   const hintAnim = useRef(new Animated.Value(1)).current;
+
+  // THE FOUR STATES, from the one bus that knows all of them.
+  //
+  // This component's own state only ever knew two — the mic is open, or it is
+  // not — so `thinking` (Navi has heard you and is answering) and `speaking`
+  // looked exactly like idle on the bubble. That is the moment a user decides
+  // they were not heard and says it again. `useVoiceStatus` is the same
+  // subscription the status chip and the docked mic read, so all three now
+  // agree rather than each inventing a state from what it happens to know.
+  const voiceStatus = useVoiceStatus();
   const echoTimer = useRef(null);
   const enableConversationRef = useRef(enableConversation);
   enableConversationRef.current = enableConversation;
@@ -73,9 +139,80 @@ export default function NaviFloatingMic({
   const onVoiceResultRef = useRef(onVoiceResult);
   onVoiceResultRef.current = onVoiceResult;
 
-  const startY = Platform.OS === 'ios' ? SCREEN_HEIGHT - 100 : SCREEN_HEIGHT - 90;
-  const startX = SCREEN_WIDTH / 2 - 28;
-  const pan = useRef(new Animated.ValueXY({ x: startX, y: startY })).current;
+  /**
+   * HOME IS THE HOLE IN THE TAB BAR.
+   *
+   * The bar reserves a gap in its middle (`naviMicSlot`) and draws nothing in
+   * it; this is what fills it. Resting here rather than floating over the
+   * content means the mic has a place on every screen, and the tabs are laid
+   * out around it rather than under it.
+   *
+   * Centred on the bar's height rather than perched on its top edge — the
+   * dock used to sit half above the glass, which read as balancing on it.
+   */
+  const home = useMemo(() => {
+    const safeBottom = Math.max(insets.bottom, 14);
+    const x = SCREEN_WIDTH / 2 - size / 2;
+
+    if (!dockToTabBar) {
+      // No bar to sit in — sit ABOVE whatever the screen has put at its bottom
+      // edge instead of on top of it.
+      return { x, y: SCREEN_HEIGHT - safeBottom - CTA_CLEARANCE - size - 12 };
+    }
+
+    const barHeight = naviTabBarHeight(tokens);
+    return { x, y: SCREEN_HEIGHT - safeBottom - barHeight / 2 - size / 2 };
+  }, [insets.bottom, tokens, size, dockToTabBar]);
+
+  const pan = useRef(new Animated.ValueXY(home)).current;
+  // Whether the bubble has been dragged off home — the snap-back target only
+  // makes sense to offer, or to animate to, once it has actually left.
+  const displaced = useRef(false);
+
+  // The PanResponder is built once and closes over its first render's values,
+  // so anything it reads at gesture time lives in a ref. `home` and `size` both
+  // move when the profile changes its touch target or the keyboard changes the
+  // insets, and a stale home would snap the bubble to where the bar used to be.
+  const homeRef = useRef(home);
+  const sizeRef = useRef(size);
+  homeRef.current = home;
+  sizeRef.current = size;
+
+  /**
+   * Keeping the bubble where it belongs as the app moves around it.
+   *
+   * TWO DIFFERENT RULES, and the distinction is the point:
+   *
+   * A parked bubble follows its home when the home itself shifts — the safe
+   * area changes, the profile grows the touch target. It must NOT follow while
+   * displaced: that position is the user's choice and moving it would undo a
+   * deliberate action.
+   *
+   * CHANGING SHELL OVERRIDES BOTH. Crossing between the app and a screen with
+   * no tab bar (onboarding, the games, auth) moves the mic's home from the bar
+   * to above the calls to action, and a position dragged out on one of those
+   * screens means nothing on the other — left alone, a bubble parked over the
+   * mini-games' buttons would still be sitting there once you were in the app.
+   * So it springs back to its default place on every crossing.
+   */
+  const wasDocked = useRef(dockToTabBar);
+  useEffect(() => {
+    const shellChanged = wasDocked.current !== dockToTabBar;
+    wasDocked.current = dockToTabBar;
+
+    if (shellChanged) {
+      displaced.current = false;
+      Animated.spring(pan, {
+        toValue: home,
+        useNativeDriver: false,
+        friction: 6,
+        tension: 50,
+      }).start();
+      return;
+    }
+
+    if (!displaced.current) pan.setValue(home);
+  }, [home, dockToTabBar, pan]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -86,36 +223,6 @@ export default function NaviFloatingMic({
     return () => clearTimeout(timer);
   }, [hintAnim]);
 
-  useEffect(() => {
-    if (isListening) {
-      const loop = Animated.loop(
-        Animated.sequence([
-          Animated.timing(pulseAnim, {
-            toValue: 1.3,
-            duration: 600,
-            easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
-          }),
-          Animated.timing(pulseAnim, {
-            toValue: 1,
-            duration: 600,
-            easing: Easing.inOut(Easing.ease),
-            useNativeDriver: true,
-          }),
-        ])
-      );
-      loop.start();
-      return () => loop.stop();
-    }
-    pulseAnim.setValue(1);
-    return undefined;
-  }, [isListening, pulseAnim]);
-
-  useEffect(() => {
-    setComposerOpen(isComposerOpen());
-    return subscribeComposerPresence(setComposerOpen);
-  }, []);
-
   const flash = useCallback((message) => {
     setNotice(message);
     if (echoTimer.current) clearTimeout(echoTimer.current);
@@ -123,14 +230,20 @@ export default function NaviFloatingMic({
   }, []);
 
   const deliverOnce = useCallback(
-    (text, { allowEmpty = false } = {}) => {
+    (text, { allowEmpty = false, errorCode = null } = {}) => {
       setIsListening(false);
       setMicReady(false);
       const trimmed = (text || '').trim();
+      const failure = errorCode || naviVoice.lastListenFailure;
       if (!trimmed && !allowEmpty) {
         setHeard('');
-        // Quiet: conversation / speakThenListen already retries; only flash on tap path.
+        if (failure === 'unavailable' || failure === 'permission_denied') {
+          flash(messageForDictationError(failure));
+          naviVoice.clearListenFailure();
+          return;
+        }
         flash('Je n’ai rien entendu.');
+        naviVoice.clearListenFailure();
         return;
       }
       if (trimmed) {
@@ -178,32 +291,54 @@ export default function NaviFloatingMic({
         await onVoiceResultRef.current?.(trimmed);
       },
     });
-  }, []);
+  }, [flash]);
+
+  const activateThen = useCallback(
+    async (seed, onAccepted) => {
+      setNotice(null);
+      setIsListening(true);
+      setMicReady(false);
+      try {
+        const result = await naviVoice.activateVoiceInteraction({
+          seedUtterance: seed,
+          onAccepted: async (acceptedSeed) => {
+            setMicReady(true);
+            await onAccepted(acceptedSeed);
+          },
+        });
+        if (result !== 'accepted') {
+          setIsListening(false);
+          setMicReady(false);
+          if (result === 'busy') {
+            flash('Navi est occupée — réessayez');
+          }
+        }
+      } catch (err) {
+        console.warn('[voice] activateThen failed:', err?.message || err);
+        setIsListening(false);
+        setMicReady(false);
+        flash('Erreur voix — réessayez');
+      }
+    },
+    [flash]
+  );
 
   const oneShotListen = useCallback(async () => {
     markVoicePreferred();
     setHeard('');
     setNotice(null);
-    // Overlay up straight away — a tap needs an acknowledgement, and the scrim
-    // is what makes the session cancellable — but `micReady` keeps it honest
-    // about whether the mic is open yet.
     setMicReady(false);
     setIsListening(true);
     const started = await naviVoice.startDictation({
       onPartial: setHeard,
       onStart: () => setMicReady(true),
-      onFinal: (text) => deliverOnce(text),
+      onFinal: (text) => deliverOnce(text, { errorCode: naviVoice.lastListenFailure }),
       onError: (code) => {
         setIsListening(false);
         setMicReady(false);
         setHeard('');
-        flash(
-          code === 'unavailable'
-            ? 'La dictée demande une version installée de l’app.'
-            : code === 'permission_denied'
-              ? 'Navi a besoin du micro pour t’écouter.'
-              : 'Je n’ai pas réussi à écouter. Réessaie.'
-        );
+        flash(messageForDictationError(code));
+        naviVoice.clearListenFailure();
       },
     });
     if (!started) setIsListening(false);
@@ -217,20 +352,27 @@ export default function NaviFloatingMic({
       const ok = await naviVoice.startWakeWordListener(
         (command) => {
           const seed = String(command || '').trim();
-          const auto = getVoicePreferences().autoConversation !== false;
-          if (enableConversationRef.current && auto) {
-            openConversation({ seedUtterance: seed });
-            return;
-          }
-          if (enableConversationRef.current && !auto) {
-            // Pref off: one-shot deliver into chat, no keep-listening loop.
-            deliverOnce(seed, { allowEmpty: true });
-            return;
-          }
-          // Pre-auth: hand off to host (auth guide / welcome).
-          deliverOnce(seed, { allowEmpty: true });
+          // Fire-and-forget async: the native wake callback must not block.
+          void (async () => {
+            try {
+              if (enableConversationRef.current) {
+                await activateThen(seed, (acceptedSeed) =>
+                  openConversation({ seedUtterance: acceptedSeed })
+                );
+                return;
+              }
+              await activateThen(seed, (acceptedSeed) =>
+                deliverOnce(acceptedSeed, { allowEmpty: true })
+              );
+            } catch (err) {
+              console.warn('[voice] wake handler failed:', err?.message || err);
+            }
+          })();
         },
-        { acceptDirectAuth }
+        {
+          acceptDirectAuth,
+          onUnavailable: () => flash('Wake indisponible — appuie sur le micro'),
+        }
       );
       if (!ok && !cancelled) {
         flash('Wake indisponible — appuie sur le micro');
@@ -244,7 +386,7 @@ export default function NaviFloatingMic({
       naviVoice.cancelDictation();
       if (echoTimer.current) clearTimeout(echoTimer.current);
     };
-  }, [openConversation, deliverOnce, flash, enableConversation]);
+  }, [openConversation, deliverOnce, flash, enableConversation, activateThen]);
 
   // Leaving the app step closes conversation so auth/welcome regain one-shot mic.
   useEffect(() => {
@@ -266,21 +408,18 @@ export default function NaviFloatingMic({
   }, [flash]);
 
   const handlePress = useCallback(async () => {
-    // While the mic is live this has exactly one meaning: stop. The conversation
-    // check has to come first — during a listening turn `isListening` is also
-    // true, and ending only that turn let the loop reopen the mic half a second
-    // later, which reads as the tap having done nothing at all.
     if (naviVoice.inConversation || naviVoice.isListening) {
       await stopEverything();
       return;
     }
     if (enableConversationRef.current) {
-      // Empty seed → host speaks « Oui ? », then conversation listens.
-      await openConversation({ seedUtterance: '' });
+      await activateThen('', (seed) => openConversation({ seedUtterance: seed }));
       return;
     }
-    await oneShotListen();
-  }, [openConversation, oneShotListen, stopEverything]);
+    await activateThen('', async () => {
+      await oneShotListen();
+    });
+  }, [openConversation, oneShotListen, stopEverything, activateThen]);
 
   const pressRef = useRef(handlePress);
   pressRef.current = handlePress;
@@ -303,20 +442,54 @@ export default function NaviFloatingMic({
       }),
       onPanResponderRelease: (e, gesture) => {
         pan.flattenOffset();
+
+        // Barely moved — that was a tap, not a drag.
         if (Math.abs(gesture.dx) < 5 && Math.abs(gesture.dy) < 5) {
           pressRef.current();
-        } else {
-          const isLeft = pan.x._value < SCREEN_WIDTH / 2 - 28;
-          Animated.spring(pan, {
-            toValue: {
-              x: isLeft ? 10 : SCREEN_WIDTH - 66,
-              y: Math.max(50, Math.min(pan.y._value, SCREEN_HEIGHT - 120)),
-            },
-            useNativeDriver: false,
-            friction: 5,
-            tension: 40,
-          }).start();
+          return;
         }
+
+        const h = homeRef.current;
+        const dropX = pan.x._value;
+        const dropY = pan.y._value;
+
+        // DROPPED NEAR HOME → GOES HOME, exactly.
+        //
+        // This is how the bubble comes back: drag it down onto the gap in the
+        // tab bar and let go. No second gesture to teach and nothing to
+        // discover — the place it returns to is the place it came from, and
+        // aiming roughly at it is enough. The radius is generous because the
+        // target is at the very bottom of the screen, where thumbs are least
+        // precise.
+        if (Math.hypot(dropX - h.x, dropY - h.y) < HOME_SNAP_RADIUS) {
+          displaced.current = false;
+          Animated.spring(pan, {
+            toValue: h,
+            useNativeDriver: false,
+            friction: 6,
+            tension: 50,
+          }).start();
+          return;
+        }
+
+        // Otherwise it clings to whichever side it was released nearest, the
+        // way a chat head does, and is clamped so it can never be stranded
+        // under the status bar or below the bottom edge.
+        displaced.current = true;
+        const bubble = sizeRef.current;
+        const isLeft = dropX + bubble / 2 < SCREEN_WIDTH / 2;
+        Animated.spring(pan, {
+          toValue: {
+            x: isLeft ? EDGE_MARGIN : SCREEN_WIDTH - bubble - EDGE_MARGIN,
+            y: Math.max(
+              TOP_LIMIT,
+              Math.min(dropY, SCREEN_HEIGHT - bubble - BOTTOM_LIMIT)
+            ),
+          },
+          useNativeDriver: false,
+          friction: 5,
+          tension: 40,
+        }).start();
       },
     })
   ).current;
@@ -324,7 +497,32 @@ export default function NaviFloatingMic({
   const bubble = notice || heard;
   const active = isListening || inConversation;
 
-  if (composerOpen && !active) return null;
+  /**
+   * Which of the orb's four motions the bubble wears.
+   *
+   * The bus is the source of truth for `thinking` and `speaking` — this
+   * component has no way of knowing either. It is NOT the source of truth for
+   * the gap between a tap and the recogniser actually opening: `isListening`
+   * goes true optimistically there, and the bus, correctly, stays silent. The
+   * orb spends that gap `thinking`, which is the honest reading — the engine is
+   * working, it is not yet hearing — and it is the same thing the hint says in
+   * words with « Un instant… ». Claiming to listen early is how the first word
+   * of a sentence goes missing and the app looks deaf.
+   */
+  const orbMode = useMemo(() => {
+    if (isListening && !micReady) return 'thinking';
+    if (voiceStatus !== 'idle') return voiceStatus;
+    return isListening ? 'listening' : 'idle';
+  }, [voiceStatus, isListening, micReady]);
+
+  // THE MIC NO LONGER HIDES ITSELF.
+  //
+  // It used to disappear whenever a screen declared a composer open, because
+  // the chat dock over the Navigation tab had its own "Parler à Navi" button
+  // and two identical mics eight millimetres apart is worse than one. The dock
+  // has no mic now, so the rule had exactly one effect left: the mic vanished
+  // the moment you opened a page — on the one tab where you are most likely to
+  // want to ask for something.
 
   // Hooks above have already run — the engine, the wake listener and the
   // conversation loop are all live. Only the drawing is skipped.
@@ -368,37 +566,50 @@ export default function NaviFloatingMic({
           </Animated.View>
         ) : null}
 
-        {isListening && <Animated.View style={[s.pulse, { transform: [{ scale: pulseAnim }] }]} />}
         <View
           style={s.btn}
           accessibilityRole="button"
           accessibilityLabel={
             isListening
               ? 'Navi écoute — appuyez pour arrêter'
-              : inConversation
-                ? 'Arrêter la conversation vocale'
-                : 'Parler à Navi'
+              : voiceStatus === 'speaking'
+                ? 'Navi parle — appuyez pour arrêter'
+                : voiceStatus === 'thinking'
+                  ? 'Navi réfléchit — appuyez pour arrêter'
+                  : inConversation
+                    ? 'Arrêter la conversation vocale'
+                    : 'Parler à Navi'
           }
-          accessibilityState={{ busy: isListening }}
+          accessibilityState={{ busy: active }}
         >
-          {/* Idle it is the brand gradient; live it goes solid `error`, because
-              "stop" has to be unmistakable and the gradient reads as inviting.
-              The icon changes with it, so the state is never colour alone. */}
-          {active ? (
-            <View style={[s.btnFill, { backgroundColor: tokens.colors.error }]}>
-              <Ionicons name="stop" size={22} color={tokens.colors.textOnPrimary} />
-            </View>
-          ) : (
-            <LinearGradient
-              colors={tokens.gradients.action}
-              locations={tokens.gradients.actionLocations}
-              start={{ x: 0, y: 0 }}
-              end={{ x: 1, y: 1 }}
-              style={s.btnFill}
-            >
-              <Ionicons name="mic" size={24} color={tokens.colors.textOnPrimary} />
-            </LinearGradient>
-          )}
+          {/* THE BUBBLE IS THE ORB, in all four states.
+              It used to be a flat gradient disc with one 600ms scale pulse
+              bolted on for `listening`, which is the one thing the orb spec
+              forbids twice over — the sphere never carries a motion that isn't
+              its own, and hue never signals state. Now the state is carried by
+              the orb's own motion: the 6s breathe at rest, the three ping rings
+              when the mic is open, the aurora while Navi works, the paired
+              waves while it talks. It also stops being a second, divergent
+              interpretation of voice state, since it reads the same bus as
+              every other surface.
+
+              Its own cast shadow grounds it, so the wrapper no longer carries
+              one — two would read as a dark ring, which the spec rules out
+              explicitly for busy backgrounds. */}
+          <NaviOrb size={size} mode={orbMode} />
+
+          {/* The glyph, over the sphere. Motion carries the state, but this is a
+              CONTROL and not just a status light: while the mic is live a tap
+              means stop and nothing else, so "stop" gets the `error` disc and
+              its own shape. Colour is never alone in saying it — the icon, the
+              label above and the orb's motion all say it too. */}
+          <View style={s.glyph} pointerEvents="none">
+            <Ionicons
+              name={GLYPH[orbMode] || GLYPH.idle}
+              size={22}
+              color={tokens.colors.textOnPrimary}
+            />
+          </View>
         </View>
       </Animated.View>
     </>
@@ -406,8 +617,11 @@ export default function NaviFloatingMic({
 }
 
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font, minTouchTarget } = t;
-  const size = Math.max(56, minTouchTarget);
+  // `fonts` comes from the theme now rather than the static `NaviFonts` map, so
+  // a profile that swaps in OpenDyslexic reaches the bubble's hint text too.
+  // `surfaces` is gone with the wrapper shadow — the orb casts its own.
+  const { colors: c, font, fonts: f } = t;
+  const size = bubbleSize(t);
 
   return StyleSheet.create({
     container: {
@@ -430,7 +644,7 @@ function makeStyles(t) {
       minWidth: 170,
       alignItems: 'center',
     },
-    hintText: { color: c.background, fontSize: font(12), fontFamily: NaviFonts.semibold },
+    hintText: { color: c.background, fontSize: font(12), fontFamily: f.semibold },
     transcriptBubble: {
       top: undefined,
       bottom: size + 10,
@@ -440,7 +654,7 @@ function makeStyles(t) {
     transcriptText: {
       color: c.background,
       fontSize: font(13),
-      fontFamily: NaviFonts.medium,
+      fontFamily: f.medium,
       lineHeight: font(18),
       textAlign: 'center',
     },
@@ -457,31 +671,18 @@ function makeStyles(t) {
       borderRightColor: 'transparent',
       borderTopColor: c.textPrimary,
     },
-    pulse: {
-      position: 'absolute',
-      width: size + 4,
-      height: size + 4,
-      borderRadius: (size + 4) / 2,
-      backgroundColor: c.glowPurple,
-    },
     btn: {
       width: size,
       height: size,
-      borderRadius: size / 2,
-      // The shadow sits on the wrapper because the fill below clips to its own
-      // radius, and a clipped layer casts no iOS shadow.
-      shadowColor: sf.shadow,
-      shadowOpacity: 0.5,
-      shadowRadius: 14,
-      shadowOffset: { width: 0, height: 8 },
-      elevation: 8,
-    },
-    btnFill: {
-      width: size,
-      height: size,
-      borderRadius: size / 2,
-      justifyContent: 'center',
       alignItems: 'center',
+      justifyContent: 'center',
+    },
+    // The glyph floats over the sphere rather than inside it: the orb clips its
+    // own children to a circle, and the listening rings need to leave the box.
+    glyph: {
+      ...StyleSheet.absoluteFillObject,
+      alignItems: 'center',
+      justifyContent: 'center',
     },
   });
 }

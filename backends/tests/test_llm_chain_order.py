@@ -58,7 +58,9 @@ def tiers(monkeypatch):
             model = kwargs.get("model") or ""
             if "flash" in model:
                 return t.run("openrouter_flash")
-            return t.run("openrouter_kimi")
+            if "kimi" in model:
+                return t.run("openrouter_kimi")
+            return t.run("openrouter")
 
     def make(provider):
         mod = type(sys)(f"{provider}_client")
@@ -68,7 +70,7 @@ def tiers(monkeypatch):
         return mod
 
     monkeypatch.setitem(sys.modules, "openrouter_client", FakeOpenRouter())
-    for provider in ("ollama", "nvidia"):
+    for provider in ("gemini", "groq", "ollama", "nvidia"):
         monkeypatch.setitem(sys.modules, f"{provider}_client", make(provider))
     monkeypatch.setattr(
         llm_chain, "_default_mistral", lambda *_a, **_k: t.run("mistral")
@@ -78,6 +80,10 @@ def tiers(monkeypatch):
 
 def call(tiers_obj, **kwargs):
     return llm_chain.complete_json("sys", "user", agent="agent8", tag="[t]", **kwargs)
+
+
+def call_adapter(tiers_obj, **kwargs):
+    return llm_chain.complete_json("sys", "user", agent="agent6", tag="[t]", **kwargs)
 
 
 def test_the_planner_stops_at_flash(tiers):
@@ -107,33 +113,24 @@ def test_flash_then_kimi(tiers):
     assert tiers.calls == ["openrouter_flash", "openrouter_kimi"]
 
 
-def test_adapter_same_openrouter_head(tiers):
-    assert llm_chain.ADAPTATION_ORDER[:2] == (
-        "openrouter_flash",
-        "openrouter_kimi",
-    )
-    assert "gemini" not in llm_chain.DEFAULT_ORDER
+def test_adaptation_order_is_agent6_chain():
+    # Groq leads Agent 6 (no Gemini key common); OpenRouter then Gemini.
+    assert llm_chain.ADAPTATION_ORDER == ("groq", "openrouter", "gemini")
+    assert "groq" in llm_chain.ADAPTATION_ORDER
     assert "groq" not in llm_chain.DEFAULT_ORDER
-    assert "groq" not in llm_chain.ADAPTATION_ORDER
 
 
-def test_THE_ADAPTER_ORDER_puts_ollama_last(tiers):
-    tiers.fail("openrouter_flash", "openrouter_kimi", "mistral", "nvidia")
-    _, provider = call(tiers, order=llm_chain.ADAPTATION_ORDER)
-    assert tiers.calls == [
-        "openrouter_flash",
-        "openrouter_kimi",
-        "mistral",
-        "nvidia",
-        "ollama",
-    ]
-    assert provider == "ollama"
+def test_THE_ADAPTER_ORDER_cascades_to_openrouter(tiers):
+    tiers.fail("groq")
+    _, provider = call_adapter(tiers, order=llm_chain.ADAPTATION_ORDER)
+    assert tiers.calls[0] == "groq"
+    assert provider in ("openrouter", "openrouter_flash", "gemini")
 
 
-def test_adapter_reaches_mistral_after_openrouter(tiers):
-    tiers.fail("openrouter_flash", "openrouter_kimi")
-    _, provider = call(tiers, order=llm_chain.ADAPTATION_ORDER)
-    assert provider == "mistral"
+def test_adapter_starts_with_groq(tiers):
+    _, provider = call_adapter(tiers, order=llm_chain.ADAPTATION_ORDER)
+    assert provider == "groq"
+    assert tiers.calls == ["groq"]
 
 
 def test_planner_order_has_no_duplicates(tiers):
@@ -169,3 +166,9 @@ def test_every_tier_down_returns_none(tiers):
 
 def test_mistral_model_for_adapter_is_large():
     assert "large" in llm_chain._mistral_model_for("agent6")
+
+
+def test_order_for_agents():
+    assert llm_chain.order_for("agent5") == ("openrouter", "gemini", "mistral")
+    assert llm_chain.order_for("agent6") == ("groq", "openrouter", "gemini")
+    assert llm_chain.order_for("agent8") == ("openrouter", "gemini", "mistral")

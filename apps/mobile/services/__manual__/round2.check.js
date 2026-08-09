@@ -32,8 +32,8 @@ check('cap ranks then slices under the limit', () => {
     { ref: '1', tag: 'a', href: '/x', label: 'Footer cookie' },
     { ref: '2', tag: 'input', type: 'search', role: 'searchbox', label: 'Recherche', inViewport: true },
   ];
-  const capped = capElementsForPlan(elements);
-  assert.strictEqual(capped.length, 2);
+  const capped = capElementsForPlan(elements, 1);
+  assert.strictEqual(capped.length, 1);
   assert.strictEqual(String(capped[0].ref), '2');
   assert.ok(MAX_ELEMENTS_TO_SEND >= 60);
 });

@@ -31,8 +31,10 @@ const {
   isOversizedOverlay,
   CONSENT_SELECTORS,
   AD_SELECTORS,
+  STICKY_PROMO_SELECTORS,
   OVERSIZE_STICKY_PCT,
 } = require('../calculations/pageClutter');
+const { undoableSelectors } = require('../calculations/adaptationScore');
 
 let checks = 0;
 function check(label, fn) {
@@ -280,5 +282,26 @@ check('garbage never throws and never hides anything', () => {
   }
 });
 
+check('Fnac sticky promo is known clutter', () => {
+  assert.ok(STICKY_PROMO_SELECTORS.includes('.f-sticky__promo'));
+  assert.strictEqual(isKnownClutter('.f-sticky__promo'), true);
+  const { selectors } = deterministicClutter([
+    { selector: '.f-sticky__promo', position: 'fixed', areaPct: 105 },
+  ]);
+  assert.ok(selectors.includes('.f-sticky__promo'));
+});
+
+check('sticky promo hides are never auto-undoable', () => {
+  const known = knownClutterSelectors();
+  const undoable = undoableSelectors(
+    ['.f-sticky__promo', '.sidebar-promo'],
+    known
+  );
+  assert.ok(!undoable.includes('.f-sticky__promo'));
+  assert.deepStrictEqual(undoable, ['.sidebar-promo']);
+});
+
 console.log(`\n${checks} checks passed.`);
-console.log(`(${CONSENT_SELECTORS.length} consent, ${AD_SELECTORS.length} ad selectors)`);
+console.log(
+  `(${CONSENT_SELECTORS.length} consent, ${AD_SELECTORS.length} ad, ${STICKY_PROMO_SELECTORS.length} sticky promo selectors)`
+);

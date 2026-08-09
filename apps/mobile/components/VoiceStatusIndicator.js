@@ -25,7 +25,10 @@
 
 import { StyleSheet } from 'react-native';
 
-import { NaviFonts } from '@/constants/naviFonts';
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { useVoiceStatus } from '@/hooks/useVoiceStatus';
+import { buildAppFonts } from '@/services/calculations/appFonts';
+import NaviOrb from './ui/NaviOrb';
 
 /**
  * The four states, in the mockup's language.
@@ -70,7 +73,8 @@ export default function VoiceStatusIndicator(/* { compact = false } */) {
 }
 
 function makeStyles(tokens, compact) {
-  const { font } = tokens;
+  const { font, fonts: rawFonts } = tokens;
+  const f = rawFonts || buildAppFonts('system');
 
   return StyleSheet.create({
     container: compact
@@ -99,7 +103,7 @@ function makeStyles(tokens, compact) {
         },
     label: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 },
     text: {
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(14),
       flexShrink: 1,
     },

@@ -11,7 +11,11 @@ const vm = require('vm');
 
 const source = fs
   .readFileSync(path.join(__dirname, '../../components/webview/naviAdaptationScripts.js'), 'utf8')
-  .replace(/^export\s+/gm, '');
+  .replace(/^export\s+/gm, '')
+  .replace(
+    /import \{ FONT_STACKS \} from '@\/constants\/accessibleFonts';\s*/m,
+    ''
+  );
 
 // The module under test requires the palette (reading colours) and pageClutter.
 // Giving the sandbox a `require` mirrors production — Metro resolves both — and
@@ -23,7 +27,23 @@ const harnessRequire = (id) =>
 const box = { module: {}, exports: {}, console, require: harnessRequire };
 vm.createContext(box);
 vm.runInContext(
-  `${source}\n;module.exports = { buildAdaptationScript, clearAdaptationJs, ADAPTATION_STYLE_ID, READING_FLOOR_SCALE, resolveReadingSettings, countAdaptationRules };`,
+  `const FONT_STACKS = {
+    system: 'inherit',
+    dyslexia: '"OpenDyslexic", "Comic Sans MS", Arial, sans-serif',
+    atkinson: '"Atkinson Hyperlegible", Arial, sans-serif',
+  };
+  ${source}
+;module.exports = {
+  buildAdaptationScript,
+  clearAdaptationJs,
+  ADAPTATION_STYLE_ID,
+  READING_FLOOR_SCALE,
+  READING_FLOOR_LARGE,
+  READING_FLOOR_XLARGE,
+  readingFloorFromProfile,
+  resolveReadingSettings,
+  countAdaptationRules,
+};`,
   box
 );
 const {
@@ -31,6 +51,9 @@ const {
   clearAdaptationJs,
   ADAPTATION_STYLE_ID,
   READING_FLOOR_SCALE,
+  READING_FLOOR_LARGE,
+  READING_FLOOR_XLARGE,
+  readingFloorFromProfile,
   resolveReadingSettings,
   countAdaptationRules,
 } = box.module.exports;
@@ -201,8 +224,7 @@ check('neutral profile still gets a visible reading floor', () => {
   assert.ok(css.includes('#1A1A1A'), 'dark text');
   assert.ok(css.includes('letter-spacing'), 'letter spacing on reading column');
   assert.ok(css.includes('max-width: 38rem'), 'reading column');
-  // Must not restyle every link / every paragraph on the page.
-  assert.ok(!css.includes('a, a:visited'), 'no global link restyle');
+  assert.ok(css.includes('a, a:visited'), 'global link restyle for visibility');
   assert.ok(!css.includes('p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th, label {'), 'no global text restyle');
   // Body must not carry line-height / letter-spacing (that overflows chrome).
   assert.ok(!/body[^\{]*\{[^}]*line-height/i.test(css), 'no body line-height');
@@ -211,9 +233,12 @@ check('neutral profile still gets a visible reading floor', () => {
 check('reading inject scopes text to the main column', () => {
   const script = buildAdaptationScript({}, { fontScale: 1 });
   assert.ok(script.includes('pickReadingRoots'), 'outermost column picker');
-  assert.ok(script.includes("var TEXT_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote'"));
+  assert.ok(script.includes('var TEXT_SEL = '), 'TEXT_SEL declared');
+  assert.ok(script.includes('span, small, td, th, dd, dt, label, figcaption, address, time'), 'expanded text tags');
+  assert.ok(script.includes('MUTED_SEL'), 'muted class selector');
+  assert.ok(script.includes('[class*="muted"]'), 'muted class ink');
   assert.ok(script.includes('col.querySelectorAll(TEXT_SEL)'), 'text restyle is column-scoped');
-  assert.ok(!script.includes(", span, a'"), 'must not pad span/a');
+  assert.ok(!script.includes(", span, a'"), 'must not pad span/a together');
   assert.ok(script.includes("querySelectorAll('button, input, select, textarea, [role=\"button\"]')"));
   assert.ok(!script.includes("querySelectorAll('a, button"), 'must not min-height every anchor');
   assert.ok(script.includes("overflow', 'visible'"), 'unlock clipping on reading blocks');
@@ -228,7 +253,8 @@ check('THE IMPOSITION: a neutral profile keeps the page in its own typeface', ()
   const { css } = runInFakeDom(
     buildAdaptationScript({}, { fontScale: 1 }, { fontFamily: 'system' })
   );
-  assert.ok(!css.includes('Comic Sans MS'), 'the font stack must not be imposed');
+  assert.ok(!css.includes('OpenDyslexic'), 'the font stack must not be imposed');
+  assert.ok(!css.includes('Atkinson Hyperlegible'), 'Atkinson only when profile asks');
   // The rest of the reading floor is untouched — it is the FONT that is a
   // preference, not larger text or a calm background.
   assert.ok(css.includes('#F7F3E9') && css.includes('line-height'));
@@ -238,7 +264,99 @@ check('a profile that reads with difficulty does get the dyslexia stack', () => 
   const { css } = runInFakeDom(
     buildAdaptationScript({}, { fontScale: 1 }, { fontFamily: 'dyslexia' })
   );
-  assert.ok(css.includes('Comic Sans MS'), 'the font must still be available');
+  assert.ok(css.includes('OpenDyslexic'), 'the dyslexia stack must still be available');
+});
+
+check('Compte Grand / large scale activates Atkinson in Adapter', () => {
+  const { css: bySize } = runInFakeDom(
+    buildAdaptationScript({}, { fontScale: 1, textSize: 'large' }, { fontFamily: 'system' })
+  );
+  assert.ok(bySize.includes('Atkinson Hyperlegible'), 'large textSize → Atkinson');
+  const { css: byScale } = runInFakeDom(
+    buildAdaptationScript({}, { fontScale: 1.25 }, { fontFamily: 'system' })
+  );
+  assert.ok(byScale.includes('Atkinson Hyperlegible'), 'fontScale ≥ 1.25 → Atkinson');
+  const byFloorScript = buildAdaptationScript(
+    {},
+    { fontScale: 1.15, textSize: 'normal' },
+    { fontFamily: 'system' }
+  );
+  assert.ok(byFloorScript.includes('Atkinson Hyperlegible'), 'reading floor 1.15 → Atkinson');
+});
+
+check('profile floors raise above the base 1.15', () => {
+  assert.strictEqual(readingFloorFromProfile({}), READING_FLOOR_SCALE);
+  assert.strictEqual(readingFloorFromProfile({ textSize: 'large' }), READING_FLOOR_LARGE);
+  assert.strictEqual(readingFloorFromProfile({ textSize: 'xlarge' }), READING_FLOOR_XLARGE);
+  assert.strictEqual(readingFloorFromProfile({ fontScale: 1.25 }), READING_FLOOR_LARGE);
+  assert.strictEqual(readingFloorFromProfile({ fontScale: 1.45 }), READING_FLOOR_XLARGE);
+  assert.strictEqual(
+    resolveReadingSettings({ fontScale: 1, textSize: 'large' }, {}).fontScale,
+    READING_FLOOR_LARGE
+  );
+  assert.strictEqual(
+    resolveReadingSettings({ fontScale: 1, textSize: 'xlarge' }, {}).fontScale,
+    READING_FLOOR_XLARGE
+  );
+  // Dense-site maxFontScale must not crush below the profile floor.
+  assert.strictEqual(
+    resolveReadingSettings(
+      { fontScale: 1.3, textSize: 'large' },
+      { maxFontScale: 1.15 }
+    ).fontScale,
+    READING_FLOOR_LARGE
+  );
+});
+
+check('muted selectors force ink colour in generated CSS', () => {
+  const { css } = runInFakeDom(buildAdaptationScript({}, { fontScale: 1 }));
+  assert.ok(css.includes('[class*="muted"]'), 'muted class in CSS');
+  assert.ok(css.includes('[class*="gray"]') || css.includes('[class*="grey"]'), 'gray class');
+  assert.ok(css.includes('#1A1A1A'), 'ink colour');
+});
+
+check('injected script includes WCAG faint-text pass (naviNeedsInk)', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(script.includes('naviNeedsInk'), 'contrast helper injected');
+  assert.ok(script.includes('faintCandidates'), 'page-wide faint scan');
+  assert.ok(script.includes('repainted'), 'repaint counter');
+});
+
+check('injected script pauses video/audio and marquee', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(script.includes('__naviHold'), 'play listener hold');
+  assert.ok(script.includes('player.pause()'), 'pause players');
+  assert.ok(script.includes('marquees[mq].stop()'), 'stop marquee');
+});
+
+check('clearAdaptationJs removes media hold listeners', () => {
+  const undo = clearAdaptationJs();
+  assert.ok(undo.includes('removeEventListener(\'play\', player.__naviHold)'));
+  assert.ok(undo.includes('delete player.__naviHold'));
+});
+
+check('faint pass handles leaf wrappers and fnac footer', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(script.includes('nodeVisibleText'), 'leaf text helper');
+  assert.ok(script.includes('naviBgIsDark'), 'dark surface detection');
+  assert.ok(script.includes('#FnacFooter'), 'fnac footer selector');
+  assert.ok(script.includes('footer[role="contentinfo"]'), 'contentinfo footer');
+  assert.ok(script.includes("setImportant(footer, 'background', bg)"), 'dark footer → cream');
+});
+
+check('siteRules drive carousel, faint, and footer inject', () => {
+  const script = buildAdaptationScript(
+    {
+      siteRules: {
+        carouselTracks: ['.site-carousel'],
+        footerDark: '#FnacFooter',
+        faintSelectors: ['address'],
+      },
+    },
+    { fontScale: 1 }
+  );
+  assert.ok(script.includes('.site-carousel'));
+  assert.ok(script.includes('repaintFaintNode'));
 });
 
 check('linearise is opt-in: an unmeasured profile keeps the page layout', () => {
@@ -295,11 +413,12 @@ check('payload carries known clutter for SPA re-hide', () => {
   assert.ok(script.includes('spa_rehide') || script.includes('spaRehide'), 'rehide log');
 });
 
-check('resolveReadingSettings floors + always motion-off + speak', () => {
+check('resolveReadingSettings floors + always motion-off + speak opt-in', () => {
   const r = resolveReadingSettings({ fontScale: 1 }, {});
   assert.strictEqual(r.fontScale, READING_FLOOR_SCALE);
   assert.strictEqual(r.reduceMotion, true, 'Adapter kills animations');
-  assert.strictEqual(r.speak, true, 'Adapter enables voice');
+  assert.strictEqual(r.speak, false, 'speak is opt-in');
+  assert.strictEqual(resolveReadingSettings({ fontScale: 1 }, { speak: true }).speak, true);
   assert.ok(countAdaptationRules({}, { fontScale: 1 }) >= 6);
 });
 
@@ -501,6 +620,12 @@ check('THE SILENT HOLE: reading area is summed over text blocks', () => {
   assert.ok(
     !/roots\[i\]\.getClientRects\(\)/.test(script),
     'the roots own rect must no longer be what is measured'
+  );
+  assert.ok(
+    /getComputedStyle\(nodes\[b\]\)\.position/.test(script) &&
+      script.includes("pos === 'fixed'") &&
+      script.includes("pos === 'sticky'"),
+    'fixed/sticky blocks are excluded from keptRatio baseline'
   );
 });
 

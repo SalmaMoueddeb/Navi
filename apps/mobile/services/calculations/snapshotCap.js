@@ -22,7 +22,7 @@
  * silently re-truncated at a lower limit — which is what it used to be.)
  */
 
-const MAX_ELEMENTS_TO_SEND = 80;
+const MAX_ELEMENTS_TO_SEND = 100;
 
 /**
  * @param {Array<object>|null|undefined} elements

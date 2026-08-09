@@ -37,7 +37,7 @@ check('after search, prompt mentions the query', () => {
   const prompt = ctx.getContextForPrompt();
   assert.ok(prompt.includes('smartphone'));
   assert.ok(prompt.includes('2 produits'));
-  assert.ok(prompt.includes('NE fais PAS'));
+  assert.ok(prompt.includes('NOUVEAU site'));
 });
 
 check('payload is wire-shaped', () => {

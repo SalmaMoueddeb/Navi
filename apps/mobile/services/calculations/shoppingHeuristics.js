@@ -254,12 +254,22 @@ function suggestShoppingAction({
   }
 
   // 2) Search bootstrap — type the authorised query, then submit.
+  //
   // Directory tasks (Wikipedia, search_general, search_professional) keep an
   // empty header searchbox on result/article pages; device-side re-bootstrap
-  // would send the user back to search. Leave those entirely to the planner.
-  if (directoryShaped && !shoppingShaped) {
-    return null;
-  }
+  // would send the user back to search. So they never TYPE here.
+  //
+  // THEY MAY STILL SUBMIT, and that distinction is the fnac.com fix. That run
+  // arrived as `search_general` — a shop, classified as a directory — so this
+  // returned null outright and left the whole flow to the planner, which then
+  // proposed `type` into an already-filled box four times running, each time
+  // claiming a value it is never shown was wrong.
+  //
+  // What separates the two cases is not the task name, it is the page in front
+  // of us: Wikipedia's header box on an article is EMPTY, and fnac's is FILLED
+  // with the query the agent just typed. `field.filled` is that observation, so
+  // the guard below keys on it rather than on how Agent 5 labelled the request.
+  const typeBootstrapAllowed = !(directoryShaped && !shoppingShaped);
 
   if (query && steps < 6 && !searchSubmitted) {
     const boundRef = boundRefForValue(bindings, query);
@@ -281,6 +291,7 @@ function suggestShoppingAction({
       queryTyped || historyHasTypeQuery(history, query) || !!(field && field.filled);
 
     if (field && !alreadyTyped) {
+      if (!typeBootstrapAllowed) return null;
       return {
         type: 'type',
         ref: String(field.ref),
@@ -289,6 +300,14 @@ function suggestShoppingAction({
         confidence: 0.9,
         source: 'shopping_heuristic',
       };
+    }
+
+    // A directory task may only submit a box that is filled RIGHT NOW. On a
+    // Wikipedia article the header box is empty and `alreadyTyped` is true only
+    // because the history remembers the original search — submitting there would
+    // re-run it. `field.filled` is what tells the two apart.
+    if (field && alreadyTyped && !typeBootstrapAllowed && !field.filled) {
+      return null;
     }
 
     if (field && alreadyTyped) {
@@ -330,12 +349,25 @@ function normalizeShoppingFollowUp(text) {
  * Whether a successful action means "search was launched" — planner or heuristic.
  * Used so Wikipedia/directory sessions do not re-bootstrap after a result opens.
  */
-function marksSearchSubmitted(action, result) {
+function marksSearchSubmitted(action, result, snapshot = null) {
   if (!result?.ok || !action) return false;
   if (action.type === 'submit') return true;
   if (action.type !== 'click') return false;
   const why = String(action.why || '');
-  return /lancer la recherche|soumettre|submit|rechercher|search/i.test(why);
+  if (/lancer la recherche|soumettre|submit|rechercher|search/i.test(why)) return true;
+  const target = (snapshot?.elements || []).find(
+    (el) => String(el?.ref) === String(action.ref)
+  );
+  if (!target) return false;
+  const haystack = `${target.label || ''} ${target.name || ''} ${target.type || ''}`;
+  return /recherch|search\b|lancer\s+la\s+recherche/i.test(haystack) || target.type === 'submit';
+}
+
+/**
+ * Shared search-progress signal for the agent loop and sub-goal tracker.
+ */
+function markSearchProgress(action, result, snapshot = null) {
+  return marksSearchSubmitted(action, result, snapshot);
 }
 
 module.exports = {
@@ -347,4 +379,5 @@ module.exports = {
   normalizeShoppingFollowUp,
   isFacetControl,
   marksSearchSubmitted,
+  markSearchProgress,
 };

@@ -134,18 +134,20 @@ def test_the_planner_has_its_own_model_setting():
 
     import browser_planner
 
-    source = inspect.getsource(browser_planner.plan_next_action)
+    source = inspect.getsource(browser_planner)
     assert "config.AGENT8_MODEL" in source
-    assert "config.AGENT5_MODEL" not in source
+    assert "config.AGENT5_MODEL" not in inspect.getsource(
+        browser_planner.plan_next_action
+    )
 
 
 def test_the_planner_defaults_to_a_small_model():
-    """
-    It returns one JSON action from a closed vocabulary, once per step. If this
-    is ever raised back to a large model it should be a measured decision — the
-    default is the cheap one.
-    """
-    assert "small" in config.AGENT8_MODEL, config.AGENT8_MODEL
+    """Default in source is mistral-small-latest when AGENT8_MODEL is unset."""
+    import inspect
+
+    source = inspect.getsource(config)
+    assert '"mistral-small-latest"' in source
+    assert "AGENT8_MODEL" in source
 
 
 def test_the_planner_model_is_overridable(monkeypatch):

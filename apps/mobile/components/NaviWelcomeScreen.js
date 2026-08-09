@@ -6,7 +6,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import GradientButton from './ui/GradientButton';
 import NaviOrb from './ui/NaviOrb';
 import NaviScreenBackground from './ui/NaviScreenBackground';
@@ -52,7 +52,7 @@ export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
     }
 
     const timer = setTimeout(() => {
-      naviVoice.welcomeGreeting();
+      // No unsolicited greeting — wait for « Navi » or the mic.
     }, reduceMotion ? 300 : 1200);
 
     return () => {
@@ -145,7 +145,8 @@ export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
 }
 
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font, minTouchTarget: tap } = t;
+  const { colors: c, surfaces: sf, font, minTouchTarget: tap, fonts: f } = t;
+  const naviType = buildNaviType(f);
 
   return StyleSheet.create({
     container: { flex: 1 },
@@ -167,27 +168,27 @@ function makeStyles(t) {
     dotActive: { width: 26, backgroundColor: c.accent },
 
     title: {
-      ...NaviType.displayXL,
+      ...naviType.displayXL,
       fontSize: font(34), lineHeight: font(36),
       color: c.textPrimary, marginTop: 18, textAlign: 'center',
     },
     subtitle: {
-      fontFamily: NaviFonts.regular, fontSize: font(15),
+      fontFamily: f.regular, fontSize: font(15),
       color: c.textSecondary, textAlign: 'center',
       lineHeight: font(23), marginTop: 14,
     },
     features: { marginTop: 30, gap: 13 },
     featureRow: { flexDirection: 'row', alignItems: 'center', gap: 11 },
-    featureText: { fontFamily: NaviFonts.semibold, fontSize: font(14.5), color: c.textSecondary },
+    featureText: { fontFamily: f.semibold, fontSize: font(14.5), color: c.textSecondary },
 
     bottomSection: { paddingHorizontal: 26, paddingBottom: Platform.OS === 'ios' ? 44 : 30 },
     skip: { marginTop: 10, minHeight: tap, justifyContent: 'center' },
     skipText: {
-      fontFamily: NaviFonts.bold, fontSize: font(13),
+      fontFamily: f.bold, fontSize: font(13),
       color: c.textSecondary, textAlign: 'center', textDecorationLine: 'underline',
     },
     terms: {
-      fontFamily: NaviFonts.regular, fontSize: font(12),
+      fontFamily: f.regular, fontSize: font(12),
       color: c.textMuted, textAlign: 'center', marginTop: 12,
     },
   });

@@ -180,6 +180,42 @@ function evaluateActionResult(action, result, beforeSnapshot, afterSnapshot) {
   // The in-page executor's own verdict, which knows things a snapshot diff
   // cannot — whether typed text survived the framework's next render.
   if (result.changed === false) {
+    const type = action?.type;
+    // Typed text reverted: trust the executor even if a spinner moved the DOM.
+    if (type === 'type') {
+      return {
+        impact: 'none',
+        changes,
+        recovery: { needsStrategy: true, reason: 'silent_action' },
+      };
+    }
+    // Clicks/submits on SPAs (YouTube search): URL unchanged but results rendered.
+    if (
+      (type === 'click' || type === 'submit') &&
+      (changes.elementDelta > SIGNIFICANT_ELEMENT_DELTA ||
+        changes.url ||
+        changes.title)
+    ) {
+      return {
+        impact: changes.url ? 'major' : 'significant',
+        changes,
+        recovery: null,
+      };
+    }
+    return {
+      impact: 'none',
+      changes,
+      recovery: { needsStrategy: true, reason: 'silent_action' },
+    };
+  }
+
+  // Use the executor's effect classification when available (ActionOutcome contract).
+  // effect: navigation | dom_change | value_change | visual_change | no_effect
+  const executorEffect = result?.effect || null;
+
+  if (executorEffect === 'no_effect' && !changes.url && !changes.title) {
+    // The executor says nothing happened AND the snapshot confirms it.
+    // This is the "click → ok but NO EFFECT" bug path, now explicitly caught.
     return {
       impact: 'none',
       changes,
@@ -189,10 +225,13 @@ function evaluateActionResult(action, result, beforeSnapshot, afterSnapshot) {
 
   let impact = 'none';
   if (changes.url) impact = 'major';
+  else if (executorEffect === 'navigation') impact = 'major';
   else if (changes.elementDelta > SIGNIFICANT_ELEMENT_DELTA) impact = 'significant';
+  else if (executorEffect === 'dom_change' || executorEffect === 'value_change') impact = 'minor';
   else if (changes.filledDelta > 0) impact = 'minor';
   else if (changes.scrolled > MEANINGFUL_SCROLL_PX) impact = 'minor';
   else if (changes.title) impact = 'minor';
+  else if (executorEffect === 'visual_change') impact = 'minor';
 
   if (impact === 'none') {
     return {

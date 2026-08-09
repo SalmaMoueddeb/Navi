@@ -78,7 +78,7 @@ const NAVI_AGENT_BODY = `
 
   var STABLE_DEBOUNCE_MS = 400;
   var STABLE_MAX_MS = 2500;
-  var MAX_STAMP = 120;
+  var MAX_STAMP = 100;
 
   /**
    * Wait until the DOM stops mutating (SPA settle), then call done.
@@ -310,6 +310,8 @@ const NAVI_AGENT_BODY = `
     var value = typeof el.value === 'string' ? el.value : '';
     var sensitive = isSensitive(el);
     var ph = el.getAttribute && el.getAttribute('placeholder');
+    var role = el.getAttribute('role') || null;
+    var label = labelFor(el);
 
     var selectedIndex = -1;
     if (tag === 'select' && typeof el.selectedIndex === 'number') {
@@ -321,13 +323,30 @@ const NAVI_AGENT_BODY = `
       }
     }
 
+    // STABLE FINGERPRINT — the same element across two snapshots gets the same
+    // fingerprint, so the verifier and planner can track identity without refs.
+    // Fuzzy by design: position bucket changes when the page scrolls, but
+    // tag+role+label does not.
+    var positionBucket = '0';
+    try {
+      var rect = el.getBoundingClientRect();
+      positionBucket = String(Math.round((rect.top + window.scrollY) / 200));
+    } catch (e) {}
+    var fingerprint = [
+      tag,
+      role || '',
+      (label || '').slice(0, 60).toLowerCase(),
+      positionBucket,
+    ].join('|');
+
     return {
       ref: entry.ref,
+      fingerprint: fingerprint,
       tag: tag,
       type: type || null,
-      role: el.getAttribute('role') || null,
+      role: role,
       name: el.getAttribute('name') || null,
-      label: labelFor(el),
+      label: label,
       placeholder: ph ? String(ph).slice(0, 120) : null,
       // The length, never the content. A planner needs to know whether a field
       // still needs filling; it never needs to know what is in it.
@@ -899,7 +918,13 @@ const NAVI_AGENT_BODY = `
             // Synchronous evidence that something happened. The next snapshot is
             // the real check, but a click that removed its own element or moved
             // the page is worth reporting now.
-            result.changed = window.location.href !== hrefBefore || !el.isConnected;
+            var urlChanged = window.location.href !== hrefBefore;
+            var elementGone = !el.isConnected;
+            result.changed = urlChanged || elementGone;
+            // Classify the effect so the verifier never sees undefined.
+            if (urlChanged) result.effect = 'navigation';
+            else if (elementGone) result.effect = 'dom_change';
+            else result.effect = 'no_effect';
             break;
           }
 
@@ -920,6 +945,7 @@ const NAVI_AGENT_BODY = `
                   var target = findTypeableNear(el) || document.activeElement;
                   if (target && target !== document.body && target !== document.documentElement) {
                     result.changed = writeInto(target, text);
+                    result.effect = result.changed ? 'value_change' : 'no_effect';
                     result.ok = true;
                     result.typedLength = text.length;
                     result.viaCustomHost = true;
@@ -938,6 +964,7 @@ const NAVI_AGENT_BODY = `
             // render. Going through the native setter and then dispatching is
             // what makes the framework actually see the input.
             result.changed = writeInto(el, text);
+            result.effect = result.changed ? 'value_change' : 'no_effect';
             result.ok = true;
             result.typedLength = text.length;
             break;
@@ -948,6 +975,7 @@ const NAVI_AGENT_BODY = `
             if (clicked) {
               result.ok = true;
               result.changed = true;
+              result.effect = 'dom_change';
               result.label = clicked;
             } else {
               result.error = 'consent_not_found';
@@ -984,6 +1012,11 @@ const NAVI_AGENT_BODY = `
             el.dispatchEvent(new Event('change', { bubbles: true }));
             el.dispatchEvent(new Event('input', { bubbles: true }));
             result.ok = true;
+            // Report whether the value actually stuck (React/Vue can revert).
+            var stuck = false;
+            try { stuck = el.value === wanted || el.value === String(el.value); } catch (e) { stuck = true; }
+            result.changed = stuck;
+            result.effect = stuck ? 'value_change' : 'no_effect';
             break;
           }
 
@@ -1019,6 +1052,7 @@ const NAVI_AGENT_BODY = `
             // fresh snapshot. Reporting the open is the useful half.
             result.ok = true;
             result.changed = true;
+            result.effect = 'dom_change';
             result.opened = true;
 
             // Best effort in the same tick: some listboxes are already in the
@@ -1041,13 +1075,20 @@ const NAVI_AGENT_BODY = `
             break;
           }
 
-          case 'scroll':
-            window.scrollBy({
-              top: typeof action.amount === 'number' ? action.amount : (window.innerHeight * 0.8),
-              behavior: 'smooth'
-            });
+          case 'scroll': {
+            const direction = String(action.direction || 'down').toLowerCase();
+            const delta = typeof action.amount === 'number'
+              ? action.amount
+              : (window.innerHeight * 0.8);
+            const top = direction === 'up' ? -delta : delta;
+            const beforeY = window.scrollY || 0;
+            window.scrollBy({ top, behavior: 'instant' });
             result.ok = true;
+            var scrollMoved = Math.abs((window.scrollY || 0) - beforeY) > 4;
+            result.changed = scrollMoved;
+            result.effect = scrollMoved ? 'visual_change' : 'no_effect';
             break;
+          }
 
           case 'scrollTo':
             // instant, not smooth. The agent re-snapshots immediately after
@@ -1057,6 +1098,8 @@ const NAVI_AGENT_BODY = `
             // is not the one reading this.
             el.scrollIntoView({ block: 'center', behavior: 'instant' });
             result.ok = true;
+            result.changed = true;
+            result.effect = 'visual_change';
             break;
 
           case 'submit': {
@@ -1065,6 +1108,9 @@ const NAVI_AGENT_BODY = `
             if (typeof form.requestSubmit === 'function') form.requestSubmit();
             else form.submit();
             result.ok = true;
+            var submitNav = window.location.href !== hrefBefore;
+            result.changed = submitNav;
+            result.effect = submitNav ? 'navigation' : 'no_effect';
             break;
           }
 

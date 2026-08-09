@@ -9,15 +9,17 @@
  * that does not exist for the user this screen is for.
  */
 
+import { useMemo } from 'react';
 import { Pressable, StyleSheet, Text } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { NaviRadii } from '@/constants/naviDesignSystem';
-import { NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 
 export default function NaviChip({ label, onPress, selected = false, style, accessibilityHint }) {
   const { tokens } = useNaviTheme();
   const { colors, surfaces, minTouchTarget, font } = tokens;
+  const naviType = useMemo(() => buildNaviType(tokens.fonts), [tokens.fonts]);
 
   return (
     <Pressable
@@ -44,10 +46,10 @@ export default function NaviChip({ label, onPress, selected = false, style, acce
       <Text
         numberOfLines={1}
         style={[
-          NaviType.caption,
+          naviType.caption,
           {
-            fontSize: font(NaviType.caption.fontSize),
-            lineHeight: font(NaviType.caption.fontSize) * 1.35,
+            fontSize: font(naviType.caption.fontSize),
+            lineHeight: font(naviType.caption.fontSize) * 1.35,
             color: selected ? colors.accent : colors.textSecondary,
           },
         ]}

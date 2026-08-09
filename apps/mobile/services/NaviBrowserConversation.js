@@ -143,7 +143,7 @@ export async function submitUserTurn(
     try {
       const { correctUtterance } = require('@/services/voice/correctUtterance');
       const { agentDebug } = require('@/services/calculations/naviAgentDebug');
-      const pageUrl = String(host.getCurrentUrl?.() || '').slice(0, 120);
+      const pageUrl = String(host?.getCurrentUrl?.() || '').slice(0, 120);
       const correction = await correctUtterance(trimmed, {
         context: pageUrl ? { page_url: pageUrl } : { step: 'app' },
         timeoutMs: 4000,
@@ -213,8 +213,10 @@ export async function submitUserTurn(
           reply =
             outcome.message ||
             'Adaptez d’abord la page, puis redemandez une explication simple.';
-        } else {
+        } else if (!outcome?.skipChatReply) {
           reply = outcome?.message || 'Voici une explication plus simple.';
+        } else {
+          return { route: 'explain_voice' };
         }
       } catch {
         reply = 'Je n’ai pas pu reformuler cette page pour le moment.';

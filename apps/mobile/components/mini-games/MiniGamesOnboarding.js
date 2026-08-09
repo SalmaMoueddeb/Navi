@@ -1,24 +1,31 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { MaterialIcons } from '@expo/vector-icons';
 import { useEffect, useRef, useState } from 'react';
 import { AppState, StyleSheet, Text, View } from 'react-native';
 import { aggregateSession, buildGameEnvelope, exportLocally, sendResults } from '@/services/MiniGamesResultsService';
 import { createMiniGamesSessionStore } from '@/services/MiniGamesSessionStore';
-import { MINI_GAMES } from '@/services/miniGamesConfig';
+import { CHALLENGES, MINI_GAMES } from '@/services/miniGamesConfig';
 import { generateUuidV4 } from '@/services/uuid';
 import FollowPathGame from './FollowPathGame';
-import { IntroArt, PrimaryButton, ScreenBackground, SecondaryButton } from './GameChrome';
-import PatternDetectiveGame from './PatternDetectiveGame';
-import ReadingChallengeGame from './ReadingChallengeGame';
-import TiltLabyrinthGame from './TiltLabyrinthGame';
+import { GlassCard, Medallion, PrimaryButton, ScreenBackground, SecondaryButton } from './GameChrome';
+import GlassBalanceGame from './GlassBalanceGame';
+import VisualChallengeGame from './VisualChallengeGame';
 import { COLORS } from './theme';
 
 const sessionStore = createMiniGamesSessionStore(AsyncStorage);
 
-const GAME_COMPONENTS = {
+/**
+ * One component per CHALLENGE, not per game.
+ *
+ * `VisualChallengeGame` is the reason this indirection exists: it is a single
+ * activity on screen that produces two envelopes. Every challenge component
+ * therefore reports with `onFinish(resultsByGameId)` — a map, even when it has
+ * only one key — so the orchestrator never has to know which shape to expect.
+ */
+const CHALLENGE_COMPONENTS = {
   'follow-path': FollowPathGame,
-  'reading-challenge': ReadingChallengeGame,
-  'pattern-detective': PatternDetectiveGame,
-  'tilt-labyrinth': TiltLabyrinthGame,
+  'glass-balance': GlassBalanceGame,
+  visual: VisualChallengeGame,
 };
 
 export default function MiniGamesOnboarding({ userId, onSessionFinished }) {
@@ -29,7 +36,9 @@ export default function MiniGamesOnboarding({ userId, onSessionFinished }) {
   const aggregateRef = useRef(null);
   const [phase, setPhase] = useState('welcome'); // welcome | playing | done
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [games, setGames] = useState(() => MINI_GAMES.map(() => null));
+  // Keyed by gameId rather than positional, because one challenge fills more
+  // than one slot and a challenge index no longer maps onto an envelope index.
+  const [results, setResults] = useState({});
 
   // Only persist once the user has actually started, so declining at the welcome
   // screen never leaves a phantom session behind for startup recovery to find.
@@ -39,31 +48,32 @@ export default function MiniGamesOnboarding({ userId, onSessionFinished }) {
       sessionId: sessionIdRef.current,
       userId: userIdRef.current,
       startedAt: startedAtRef.current,
-      games,
+      games: MINI_GAMES.map((meta) => results[meta.id] || null),
     });
-  }, [games, phase]);
+  }, [results, phase]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       const leaving = nextState === 'background' || nextState === 'inactive';
       if (!leaving) return;
-      if (phase === 'playing' && games.some((g) => g === null) && !finishedRef.current) {
-        finalizeSession(games).then((aggregate) => onSessionFinished(aggregate));
+      const incomplete = MINI_GAMES.some((meta) => !results[meta.id]);
+      if (phase === 'playing' && incomplete && !finishedRef.current) {
+        finalizeSession(results).then((aggregate) => onSessionFinished(aggregate));
       } else if (phase === 'done' && aggregateRef.current) {
         // Backgrounding the thank-you screen counts as acknowledging it.
         onSessionFinished(aggregateRef.current);
       }
     });
     return () => sub.remove();
-  }, [games, phase]);
+  }, [results, phase]);
 
-  async function finalizeSession(currentGames) {
+  async function finalizeSession(currentResults) {
     if (finishedRef.current) return aggregateRef.current;
     finishedRef.current = true;
 
-    const filledGames = currentGames.map((g, i) => {
-      if (g) return g;
-      const meta = MINI_GAMES[i];
+    const filledGames = MINI_GAMES.map((meta) => {
+      const existing = currentResults[meta.id];
+      if (existing) return existing;
       return buildGameEnvelope(meta.id, meta.name, { completed: false, skipped: true, duration: 0, data: {} });
     });
 
@@ -76,94 +86,178 @@ export default function MiniGamesOnboarding({ userId, onSessionFinished }) {
     });
 
     if (__DEV__) exportLocally(aggregate);
-    await sendResults(aggregate);
-    await sessionStore.clear();
+    // NOTHING HERE MAY STRAND THE PLAYER. The caller advances the UI in this
+    // function's `.then`, so a rejection anywhere in it leaves the last game's
+    // screen frozen with no way forward and no error — the session is finished
+    // and the app simply never says so. `sendResults` swallows its own failures
+    // already; the local clear did not, and an AsyncStorage error there is
+    // entirely possible on a full or restricted device.
+    //
+    // Both are best-effort by nature: the queue retries the send on its own,
+    // and a stale stored session is re-sent rather than lost. Neither is worth
+    // a dead end.
+    try {
+      await sendResults(aggregate);
+      await sessionStore.clear();
+    } catch (e) {
+      console.debug('Navi mini-games finalize error:', e?.message);
+    }
     aggregateRef.current = aggregate;
     return aggregate;
   }
 
   async function declineAll() {
-    const aggregate = await finalizeSession(MINI_GAMES.map(() => null));
+    const aggregate = await finalizeSession({});
     onSessionFinished(aggregate);
   }
 
-  function handleGameFinish(index, result) {
-    const meta = MINI_GAMES[index];
-    const envelope = buildGameEnvelope(meta.id, meta.name, result);
-    const nextGames = games.map((g, i) => (i === index ? envelope : g));
-    setGames(nextGames);
-    if (nextGames.every(Boolean)) {
-      // Send as soon as the last game lands, so closing the thank-you screen
-      // early can never lose the session.
-      finalizeSession(nextGames).then(() => setPhase('done'));
-    } else {
-      setCurrentIndex(index + 1);
+  function handleChallengeFinish(index, resultsByGameId) {
+    const challenge = CHALLENGES[index];
+    const next = { ...results };
+    for (const gameId of challenge.games) {
+      const meta = MINI_GAMES.find((g) => g.id === gameId);
+      const result = resultsByGameId[gameId] || { completed: false, skipped: true, duration: 0, data: {} };
+      next[gameId] = buildGameEnvelope(meta.id, meta.name, result);
     }
+    setResults(next);
+
+    if (index + 1 < CHALLENGES.length) {
+      setCurrentIndex(index + 1);
+      return;
+    }
+    // Send as soon as the last challenge lands, so closing the closing screen
+    // early can never lose the session. `finalizeSession` is written not to
+    // reject, and the `catch` is the belt to that braces: the closing screen
+    // must appear whatever the storage layer did.
+    finalizeSession(next)
+      .catch(() => null)
+      .then(() => setPhase('done'));
   }
 
   if (phase === 'welcome') {
     return (
       <ScreenBackground>
         <View style={s.pageWrap}>
-          <IntroArt source={require('../../assets/images/gameicon.svg')} kind="svg" size={150} />
-          <Text style={s.title}>Quelques mini-jeux pour commencer</Text>
-          <Text style={s.body}>
-            {MINI_GAMES.length} petits jeux rapides, environ deux minutes en tout. Ils aident Navi à adapter
-            l’application à ta façon de lire, de toucher l’écran et de tenir ton téléphone.
-          </Text>
-          <Text style={s.bodyMuted}>Tu peux passer un jeu à tout moment, ou tous les passer maintenant.</Text>
-          <View style={s.actions}>
-            <PrimaryButton onPress={() => setPhase('playing')}>Commencer</PrimaryButton>
-            <SecondaryButton onPress={declineAll}>Passer les jeux</SecondaryButton>
+          <View style={s.medallionWrap}>
+            <Medallion icon="psychology" size={128} radius={48} iconSize={56} />
+            <View style={s.badge}>
+              <MaterialIcons name="bolt" size={14} color={COLORS.onAccent} />
+              <Text style={s.badgeText}>1 min</Text>
+            </View>
           </View>
+          <Text style={s.heroTitle}>Bienvenue dans l’univers Navi</Text>
+          <Text style={s.heroBody}>
+            Trois petites expériences pour adapter Navi à ta façon de toucher l’écran, de tenir ton téléphone et de
+            lire.
+          </Text>
+        </View>
+        <View style={s.actions}>
+          <PrimaryButton onPress={() => setPhase('playing')} icon="play-arrow" stretch>
+            Commencer l’aventure
+          </PrimaryButton>
+          <SecondaryButton onPress={declineAll} stretch>
+            Plus tard
+          </SecondaryButton>
         </View>
       </ScreenBackground>
     );
   }
 
   if (phase === 'done') {
-    const played = games.filter((g) => g?.completed).length;
+    const played = CHALLENGES.filter((c) => c.games.every((id) => results[id]?.completed)).length;
+    // The design's closing screen congratulates the player on finishing all
+    // three. It only says that when it is true: telling someone who skipped
+    // everything that they completed it is the kind of small lie that makes a
+    // user distrust everything else on the screen.
+    const headline =
+      played === CHALLENGES.length
+        ? 'Tu as terminé les trois défis.'
+        : played === 0
+          ? 'Tu as passé les défis, pas de souci.'
+          : `Tu as terminé ${played} défi${played > 1 ? 's' : ''} sur ${CHALLENGES.length}.`;
+    const body =
+      played === 0
+        ? 'Navi démarre avec ses réglages par défaut. Tu peux faire ces défis plus tard depuis ton compte, quand tu veux.'
+        : 'Grâce à tes réponses, Navi est désormais mieux configuré pour s’adapter à ta façon de lire, de toucher l’écran et de tenir ton téléphone.';
+
     return (
       <ScreenBackground>
         <View style={s.pageWrap}>
-          <IntroArt source={require('../../assets/images/gameicon.svg')} kind="svg" size={140} />
-          <Text style={s.title}>Merci !</Text>
-          <Text style={s.body}>
-            {played === MINI_GAMES.length
-              ? 'Tu as terminé les quatre jeux. Navi va s’appuyer là-dessus pour adapter l’application à toi.'
-              : `Tu as terminé ${played} jeu${played > 1 ? 'x' : ''} sur ${MINI_GAMES.length}. C’est déjà utile — Navi s’adaptera avec ce qu’il a.`}
-          </Text>
-          <Text style={s.bodyMuted}>Tu pourras refaire ces jeux plus tard depuis ton compte.</Text>
-          <View style={s.actions}>
-            <PrimaryButton onPress={() => onSessionFinished(aggregateRef.current)}>Continuer vers Navi</PrimaryButton>
+          <View style={s.trophyWrap}>
+            <View style={s.trophyDisc}>
+              <MaterialIcons name="emoji-events" size={50} color={COLORS.c2} />
+            </View>
+            <MaterialIcons name="star" size={20} color={COLORS.c2} style={[s.sparkle, { top: -14, left: -24 }]} />
+            <MaterialIcons name="star" size={20} color={COLORS.c4} style={[s.sparkle, { top: 16, right: -26 }]} />
+            <MaterialIcons name="star" size={18} color={COLORS.c3} style={[s.sparkle, { bottom: -6, left: -8 }]} />
           </View>
+          <GlassCard style={s.doneCard}>
+            <Text style={s.doneTitle}>Félicitations !</Text>
+            <Text style={s.doneSubtitle}>{headline}</Text>
+            <Text style={s.doneBody}>{body}</Text>
+          </GlassCard>
+        </View>
+        <View style={s.actions}>
+          <PrimaryButton onPress={() => onSessionFinished(aggregateRef.current)} icon="chevron-right" stretch>
+            Accéder à Navi
+          </PrimaryButton>
         </View>
       </ScreenBackground>
     );
   }
 
-  const meta = MINI_GAMES[currentIndex];
-  const GameComponent = GAME_COMPONENTS[meta.id];
+  const challenge = CHALLENGES[currentIndex];
+  const ChallengeComponent = CHALLENGE_COMPONENTS[challenge.id];
 
   return (
-    <View style={s.container}>
-      <View style={s.progress}>
-        <Text style={s.progressText}>
-          {currentIndex + 1} sur {MINI_GAMES.length}
-        </Text>
-      </View>
-      <GameComponent key={meta.id} onFinish={(result) => handleGameFinish(currentIndex, result)} />
-    </View>
+    <ChallengeComponent
+      key={challenge.id}
+      onFinish={(resultsByGameId) => handleChallengeFinish(currentIndex, resultsByGameId)}
+    />
   );
 }
 
 const s = StyleSheet.create({
-  container: { flex: 1 },
-  progress: { position: 'absolute', top: 0, left: 0, right: 0, alignItems: 'center', paddingTop: 6, zIndex: 10 },
-  progressText: { fontSize: 11, fontWeight: '700', color: COLORS.inkMuted },
-  pageWrap: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 28, gap: 14 },
-  title: { fontSize: 22, fontWeight: '800', color: COLORS.ink, textAlign: 'center', marginTop: 4 },
-  body: { fontSize: 14, color: COLORS.inkBody, textAlign: 'center', lineHeight: 21 },
-  bodyMuted: { fontSize: 12.5, color: COLORS.inkMuted, textAlign: 'center', lineHeight: 18 },
-  actions: { marginTop: 10, gap: 10, alignSelf: 'stretch' },
+  pageWrap: { flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24, gap: 14 },
+
+  medallionWrap: { marginBottom: 18 },
+  badge: {
+    position: 'absolute',
+    top: -10,
+    right: -14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: COLORS.accent,
+    borderWidth: 1,
+    borderColor: COLORS.glassBorder,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    transform: [{ rotate: '6deg' }],
+  },
+  badgeText: { fontSize: 11, fontWeight: '700', color: COLORS.onAccent },
+
+  heroTitle: { fontSize: 30, lineHeight: 35, fontWeight: '800', color: COLORS.c2, textAlign: 'center', maxWidth: 300 },
+  heroBody: { fontSize: 16, lineHeight: 24, fontWeight: '500', color: COLORS.inkBody, textAlign: 'center', maxWidth: 290 },
+
+  trophyWrap: { marginBottom: 10 },
+  trophyDisc: {
+    width: 110,
+    height: 110,
+    borderRadius: 55,
+    backgroundColor: COLORS.veil,
+    borderWidth: 1,
+    borderColor: COLORS.glassBorder,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sparkle: { position: 'absolute', opacity: 0.85 },
+
+  doneCard: { padding: 24, gap: 12, alignItems: 'center' },
+  doneTitle: { fontSize: 30, fontWeight: '700', color: COLORS.c2, letterSpacing: -0.5 },
+  doneSubtitle: { fontSize: 18, fontWeight: '600', color: COLORS.ink, textAlign: 'center' },
+  doneBody: { fontSize: 14, lineHeight: 21, color: COLORS.inkBody, textAlign: 'center' },
+
+  actions: { paddingHorizontal: 24, paddingBottom: 24, paddingTop: 12, gap: 12 },
 });

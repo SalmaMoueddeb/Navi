@@ -88,7 +88,14 @@ function remainingClause(subGoals) {
 
 export function transcriptFor(
   status,
-  { site = '', message = '', hadProgress = false, findings = null, subGoals = null } = {}
+  {
+    site = '',
+    message = '',
+    hadProgress = false,
+    findings = null,
+    subGoals = null,
+    digest = '',
+  } = {}
 ) {
   const onSite = site ? ` sur ${site}` : '';
   const detail = message ? ` ${message}` : '';
@@ -96,13 +103,12 @@ export function transcriptFor(
   const remaining = remainingClause(subGoals);
 
   switch (status) {
-    case 'done':
-      // ENDS ON A QUESTION, DELIBERATELY. The agent is semi-autonomous: it
-      // finishes a goal on its own and then hands the conversation back. A flat
-      // "j'ai terminé" reads as the end of the session and leaves the user
-      // guessing whether they may say anything else — which is exactly the
-      // moment `NaviBrowserConversation` is waiting to route a follow-up.
-      return `C'est fait. J'ai terminé${onSite}.${found} Que voulez-vous faire ensuite ?`;
+    case 'done': {
+      const body = String(digest || '').trim()
+        ? `${String(digest).trim()}\n\nVoulez-vous que je vous explique une partie de cette page ?`
+        : `C'est fait. J'ai terminé${onSite}.${found} Voulez-vous que je vous explique une partie de cette page ?`;
+      return body;
+    }
     case 'awaiting_user':
       // NOT an invitation, and that is the point. This is the pre-payment stop:
       // the remaining step is a button only the user should press, on the page

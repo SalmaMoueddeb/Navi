@@ -388,6 +388,9 @@ function ThinkingAurora({ sphere, orb, scale, enabled, uid }) {
   const spin = useRef(new Animated.Value(0)).current;
   const canvas = sphere * 1.56;
   const blur = 9 * scale;
+  // The spec's `conic-gradient(from 180deg …)`. Defaulted so a theme that omits
+  // it still draws the spec's orientation rather than starting at 3 o'clock.
+  const auroraFrom = orb.auroraFrom ?? 180;
 
   useEffect(() => {
     if (!enabled) return undefined;
@@ -413,9 +416,13 @@ function ThinkingAurora({ sphere, orb, scale, enabled, uid }) {
 
     return Array.from({ length: AURORA_SEGMENTS }, (_, i) => {
       const conicMid = (i + 0.5) * step;
-      // CSS conic 0° points up and runs clockwise; SVG 0° points right. The
-      // spec's `from 180deg` rotates the start to 6 o'clock: -90 + 180 = +90.
-      const mid = conicMid + 90;
+      // CSS conic 0° points up and runs clockwise; SVG 0° points right, hence
+      // the −90. The spec's `from 180deg` then rotates the start to 6 o'clock,
+      // and it is READ FROM THE PALETTE rather than folded into a literal +90:
+      // `auroraFrom` was declared in both themes and used by nothing, so the
+      // one value the spec calls out by name was the one value that could not
+      // actually be changed.
+      const mid = conicMid - 90 + auroraFrom;
       const a0 = ((mid - half) * Math.PI) / 180;
       const a1 = ((mid + half) * Math.PI) / 180;
       return {
@@ -426,7 +433,7 @@ function ThinkingAurora({ sphere, orb, scale, enabled, uid }) {
           `A ${r} ${r} 0 0 1 ${r + r * Math.cos(a1)} ${r + r * Math.sin(a1)} Z`,
       };
     });
-  }, [canvas, orb.aurora]);
+  }, [canvas, orb.aurora, auroraFrom]);
 
   if (!enabled) return null;
 
@@ -472,7 +479,20 @@ function ThinkingAurora({ sphere, orb, scale, enabled, uid }) {
 
 // ── the orb ──────────────────────────────────────────────────────────────────
 
-export default function NaviOrb({ size = 160, mode = 'idle', style, accessibilityLabel }) {
+/**
+ * `float` exists for ONE situation: an orb whose position is the information.
+ *
+ * The idle bob is a 9px drift on a 9s cycle, and everywhere else in the app it
+ * is exactly right — the orb is anchored, and the drift is what stops it
+ * reading as a sticker. But "Suis le chemin" uses the orb as the dot the player
+ * drags along a line, and there the orb's own vertical drift is a few pixels of
+ * lag between the finger and the thing that is supposed to be under it, in a
+ * game that exists to measure precisely that relationship. Pass `float={false}`
+ * only when something else already owns the orb's position.
+ *
+ * Everything else — the breathe, the glow, the sculpting — is untouched.
+ */
+export default function NaviOrb({ size = 160, mode = 'idle', style, accessibilityLabel, float: floats = true }) {
   const { tokens } = useNaviTheme();
   const { surfaces, reduceMotion } = tokens;
   const orb = surfaces.orb;
@@ -486,7 +506,7 @@ export default function NaviOrb({ size = 160, mode = 'idle', style, accessibilit
 
   // The float runs on a constant 4.5s half-cycle, so this effect never
   // re-subscribes on a state change and the orb holds its vertical position.
-  const float = usePingPong(animate, 4500);
+  const float = usePingPong(animate && floats, 4500);
   const breath = usePingPong(animate, motion.half, true);
 
   // react-native-svg resolves `url(#id)` against a document-wide table, so two

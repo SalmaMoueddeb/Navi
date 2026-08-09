@@ -40,6 +40,28 @@ function visibleArea(rects) {
   return total;
 }
 
+/** Fixed/sticky overlays are not flow content — exclude from reading baseline. */
+function countsTowardReadingArea(position) {
+  const pos = String(position || '').toLowerCase();
+  return pos !== 'fixed' && pos !== 'sticky';
+}
+
+/**
+ * Visible area of text blocks that participate in the reading column.
+ * Mirrors `readingArea()` in the injected script.
+ */
+function readingFlowArea(blocks) {
+  if (!Array.isArray(blocks)) return 0;
+  let total = 0;
+  for (const block of blocks) {
+    if (!countsTowardReadingArea(block?.position)) continue;
+    const w = Number(block?.width) || 0;
+    const h = Number(block?.height) || 0;
+    if (w > 0 && h > 0) total += w * h;
+  }
+  return total;
+}
+
 /**
  * @param {Array<{width:number,height:number}>} before rects of the TEXT BLOCKS
  *   inside the reading roots — paragraphs, list items, headings — and NOT the
@@ -143,12 +165,24 @@ function suggestReaderFromSignals({ overlapPairs = 0, keptRatio = null } = {}) {
   };
 }
 
+/** Permanent hides after auto-undo must exclude rolled-back selectors. */
+function hidesAfterAutoUndo(hides, autoUndone) {
+  const list = Array.isArray(hides) ? hides : [];
+  const undone = Array.isArray(autoUndone) ? autoUndone : [];
+  if (!undone.length) return list.slice();
+  const block = new Set(undone.map(String));
+  return list.filter((sel) => sel && !block.has(String(sel)));
+}
+
 module.exports = {
   MIN_KEPT_RATIO,
   OVERLAP_SUGGEST_THRESHOLD,
   scoreAdaptation,
   undoableSelectors,
   visibleArea,
+  countsTowardReadingArea,
+  readingFlowArea,
   countOverlapPairs,
   suggestReaderFromSignals,
+  hidesAfterAutoUndo,
 };

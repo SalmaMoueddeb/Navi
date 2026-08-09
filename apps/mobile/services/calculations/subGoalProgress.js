@@ -64,29 +64,27 @@ function sameOrigin(url, site) {
 }
 
 /** A URL that is a search / results page rather than a piece of content. */
-const SEARCH_URL_RE = /[?&](q|query|search|s|k|text|recherche)=|\/search|\/recherche|special:search/i;
+const SEARCH_URL_RE =
+  /[?&](q|query|search|s|k|text|recherche|search_query)=|\/search\/result|\/search|\/recherche|special:search|\/results\b/i;
 
 function looksLikeSearchUrl(url) {
   return SEARCH_URL_RE.test(String(url || ''));
 }
 
+const { marksSearchSubmitted } = require('./shoppingHeuristics');
+
 /**
  * Did the history successfully submit a search?
  *
- * Deliberately loose about HOW: a `submit`, a click on a search button, or a
- * `type` followed by anything that moved the page all count. Requiring a
- * specific action type is how the shopping heuristic's untagged actions would
- * fall through the crack.
+ * Requires an explicit submit or a click on a search control — not any click
+ * after typing, which falsely completed search on pages that already had query
+ * params in the URL.
  */
 function searchWasSubmitted(history) {
   const entries = Array.isArray(history) ? history : [];
-  let typed = false;
   for (const entry of entries) {
     if (!entry || entry.ok !== true) continue;
-    if (entry.type === 'type') typed = true;
-    if (entry.type === 'submit') return true;
-    // A click after typing is the search button, on every site that has one.
-    if (entry.type === 'click' && typed) return true;
+    if (entry.type === 'submit' || entry.searchSubmit === true) return true;
   }
   return false;
 }
@@ -127,12 +125,22 @@ function isStepComplete(goal, context) {
 
     case 'search': {
       if (!submitted) return false;
-      // The page has to have responded to it. `changed` alone would accept a
-      // failed submit that re-rendered the same form.
-      const moved = pagePath(beforeUrl) !== pagePath(afterUrl) || queryPart(afterUrl);
+      if (looksLikeSearchUrl(afterUrl)) return true;
+      const pathMoved = pagePath(beforeUrl) !== pagePath(afterUrl);
+      const queryMoved = queryPart(beforeUrl) !== queryPart(afterUrl);
+      const moved = pathMoved || queryMoved;
       if (state) return state === 'results' || state === 'article';
-      // No Agent 6: a search URL is the best evidence left. Not `true`.
-      return !!moved && looksLikeSearchUrl(afterUrl);
+      // SPA results (YouTube, etc.): DOM refills heavily without a URL change.
+      const beforeCount = Number(context.beforeElementCount);
+      const afterCount = Number(context.afterElementCount);
+      if (
+        Number.isFinite(beforeCount) &&
+        Number.isFinite(afterCount) &&
+        afterCount - beforeCount >= 10
+      ) {
+        return true;
+      }
+      return !!moved;
     }
 
     case 'open_result': {
@@ -148,8 +156,7 @@ function isStepComplete(goal, context) {
 
     case 'filter':
     case 'sort': {
-      // Narrowing changes the query string or the number of things on screen;
-      // it usually does not change the path.
+      if (state === 'results' || state === 'article') return true;
       if (queryPart(beforeUrl) !== queryPart(afterUrl)) return true;
       const before = Number(context.beforeElementCount);
       const after = Number(context.afterElementCount);

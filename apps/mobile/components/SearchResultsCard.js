@@ -14,7 +14,7 @@ import {
 } from 'react-native';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { NaviFonts, NaviType } from '@/constants/naviFonts';
+import { buildNaviType } from '@/constants/naviFonts';
 import { NaviRadii } from '@/constants/naviDesignSystem';
 
 function formatPrice(price) {
@@ -131,7 +131,8 @@ export default function SearchResultsCard({
  * as a card inside an identical card.
  */
 function makeStyles(t) {
-  const { colors: c, surfaces: sf, font } = t;
+  const { colors: c, surfaces: sf, font, fonts: f } = t;
+  const naviType = buildNaviType(f);
   return StyleSheet.create({
     container: {
       marginTop: 12,
@@ -150,7 +151,7 @@ function makeStyles(t) {
       gap: 8,
     },
     title: {
-      ...NaviType.eyebrow,
+      ...naviType.eyebrow,
       flex: 1,
       color: c.accent,
     },
@@ -164,7 +165,7 @@ function makeStyles(t) {
       backgroundColor: sf.glass,
     },
     filterText: {
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(12),
       color: c.accent,
     },
@@ -188,7 +189,7 @@ function makeStyles(t) {
     },
     info: { flex: 1, gap: 2 },
     name: {
-      fontFamily: NaviFonts.semibold,
+      fontFamily: f.semibold,
       fontSize: font(13.5),
       color: c.textPrimary,
       lineHeight: font(18),
@@ -200,12 +201,12 @@ function makeStyles(t) {
       gap: 6,
     },
     price: {
-      fontFamily: NaviFonts.extrabold,
+      fontFamily: f.extrabold,
       fontSize: font(15),
       color: c.accent,
     },
     oldPrice: {
-      fontFamily: NaviFonts.regular,
+      fontFamily: f.regular,
       fontSize: font(12),
       color: c.textMuted,
       textDecorationLine: 'line-through',
@@ -217,7 +218,7 @@ function makeStyles(t) {
       borderRadius: NaviRadii.pill,
     },
     discountText: {
-      fontFamily: NaviFonts.extrabold,
+      fontFamily: f.extrabold,
       fontSize: font(11),
       color: c.success,
     },
@@ -228,7 +229,7 @@ function makeStyles(t) {
       marginTop: 2,
     },
     rating: {
-      fontFamily: NaviFonts.semibold,
+      fontFamily: f.semibold,
       fontSize: font(12),
       color: c.textMuted,
     },
@@ -237,7 +238,7 @@ function makeStyles(t) {
       paddingVertical: 10,
     },
     moreText: {
-      fontFamily: NaviFonts.bold,
+      fontFamily: f.bold,
       fontSize: font(13),
       color: c.accent,
     },

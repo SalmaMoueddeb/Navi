@@ -15,19 +15,49 @@
 export const ADAPTATION_STYLE_ID = 'navi-adaptation';
 
 /**
- * Minimum scale whenever the user asks to adapt a page.
+ * The @font-face node, kept apart from the adaptation node on purpose.
+ *
+ * The embedded font is ~150 KB of base64 and the adaptation script is rebuilt
+ * and re-injected on every A+ / A− press. Putting the two in one node would
+ * re-send that payload on each keystroke of the size control.
+ */
+export const FONT_FACE_STYLE_ID = 'navi-font-face';
+
+/**
+ * Base minimum scale whenever the user asks to adapt a page.
  * Kept modest (was 1.35): denser sites use fixed-height chrome, and a hard
  * 135% root font-size overflows navs/cards into overlapping text.
+ * Profile Compte / DB can raise this via {@link readingFloorFromProfile}.
  */
 export const READING_FLOOR_SCALE = 1.15;
 
-const DYSLEXIA_FONT_STACK =
-  '"Comic Sans MS", "Chalkboard SE", "Atkinson Hyperlegible", Arial, sans-serif';
+/** Raised floors when Compte asks for Grand / Très grand (or DB fontScale). */
+export const READING_FLOOR_LARGE = 1.25;
+export const READING_FLOOR_XLARGE = 1.35;
+
+import { FONT_STACKS } from '@/constants/accessibleFonts';
+
+const LEGACY_DYSLEXIA_FONT_STACK = FONT_STACKS.dyslexia;
 
 /** Resolve contrast from theme tokens (`highContrast`) or legacy `contrast`. */
 export function contrastFromTokens(tokens = {}) {
   if (tokens.highContrast === true || tokens.contrast === 'high') return 'high';
   return 'standard';
+}
+
+/**
+ * Reading-mode floor from Compte `textSize` and accepted `adaptation.fontScale`.
+ * A dense-site cap must not win against an explicit Grand / Très grand ask.
+ */
+export function readingFloorFromProfile(tokens = {}) {
+  const textSize = String(tokens.textSize || '').toLowerCase();
+  const scale = Math.max(
+    Number(tokens.fontScale) || 0,
+    Number(tokens.adaptationFontScale) || 0
+  );
+  if (textSize === 'xlarge' || scale >= 1.45) return READING_FLOOR_XLARGE;
+  if (textSize === 'large' || scale >= 1.25) return READING_FLOOR_LARGE;
+  return READING_FLOOR_SCALE;
 }
 
 /**
@@ -48,15 +78,28 @@ export function resolveReadingSettings(tokens = {}, presentation = {}) {
   const readingMode = tokens.readingMode !== false;
   const tokenScale = Number(tokens.fontScale) || 1;
   const presScale = Number(presentation.fontScale) || 1;
+  const profileFloor = readingFloorFromProfile(tokens);
   const fontScale = readingMode
-    ? Math.max(tokenScale, presScale, READING_FLOOR_SCALE)
+    ? Math.max(tokenScale, presScale, profileFloor)
     : Math.max(tokenScale, presScale);
+  const maxScale = Number(presentation.maxFontScale);
+  // Never let a dense-site cap crush below the profile floor the user asked for.
+  const effectiveMax =
+    Number.isFinite(maxScale) && maxScale > 0
+      ? readingMode
+        ? Math.max(maxScale, profileFloor)
+        : maxScale
+      : maxScale;
+  const cappedScale =
+    Number.isFinite(effectiveMax) && effectiveMax > 0
+      ? Math.min(fontScale, effectiveMax)
+      : fontScale;
   const lineHeight =
     Number(presentation.lineHeight) ||
-    (fontScale >= 1.45 ? 1.85 : fontScale >= 1.25 ? 1.7 : 1.6);
+    (cappedScale >= 1.45 ? 1.85 : cappedScale >= 1.25 ? 1.7 : 1.6);
   const simplify = presentation.simplify || 'offer';
   return {
-    fontScale,
+    fontScale: cappedScale,
     lineHeight,
     simplify,
     readingMode,
@@ -69,8 +112,12 @@ export function resolveReadingSettings(tokens = {}, presentation = {}) {
       : contrastFromTokens(tokens),
     // Adapter = calm page: kill motion even if the OS flag is off.
     reduceMotion: readingMode ? true : !!tokens.reduceMotion,
-    // Voice is part of Adapter — RN speaks after inject when this is true.
-    speak: readingMode ? true : !!presentation.speak,
+    // Respect explicit opt-out (Adapter sets speak: false). Post-inject TTS only
+    // when the caller asked for it; focus-mode tap-to-read uses speakOnFocus.
+    speak: presentation.speak === true,
+    speakOnFocus:
+      presentation.speakOnFocus === true ||
+      (presentation.speak !== false && presentation.focusMode && presentation.focusMode !== 'none'),
   };
 }
 
@@ -107,7 +154,8 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     (reading.readingMode &&
       (reading.simplify === 'default' || reading.simplify === 'offer'))
   );
-  const increasedSpacing = !!(
+  const denseSite = !!presentation.denseSite;
+  const increasedSpacing = !denseSite && !!(
     reading.readingMode ||
     layout.increasedSpacing ||
     reading.fontScale >= 1.2
@@ -145,6 +193,24 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     READING = require('../../constants/naviPalette').READING;
   }
 
+  // The contrast test, as source, so the page runs the very functions
+  // `textContrast.check.js` exercises rather than a hand-copied twin.
+  let TEXT_CONTRAST_JS;
+  try {
+    TEXT_CONTRAST_JS = require('@/services/calculations/textContrast').TEXT_CONTRAST_JS;
+  } catch {
+    TEXT_CONTRAST_JS = require('../../services/calculations/textContrast').TEXT_CONTRAST_JS;
+  }
+
+  // Same arrangement for the focus unit: `focusTargets.check.js` exercises these
+  // functions, and these are the functions the page runs.
+  let FOCUS_TARGETS_JS;
+  try {
+    FOCUS_TARGETS_JS = require('@/services/calculations/focusTargets').FOCUS_TARGETS_JS;
+  } catch {
+    FOCUS_TARGETS_JS = require('../../services/calculations/focusTargets').FOCUS_TARGETS_JS;
+  }
+
   let known = [];
   try {
     // Lazy require so the __manual__ vm harness (no Metro aliases) still loads.
@@ -153,6 +219,52 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
   } catch {
     known = [];
   }
+
+  // Carousel recognition. The decisions are the tested module's; only the DOM
+  // walking below is new code, the same split pageClutter uses.
+  let carousel = { TRACK_SELECTORS: [], CONTROL_SELECTORS: [], TRACK_HINTS: [], SLIDE_HINTS: [] };
+  let CAROUSEL_FREEZE_JS = '';
+  try {
+    carousel = require('../../services/calculations/carouselFreeze');
+    CAROUSEL_FREEZE_JS = carousel.CAROUSEL_FREEZE_JS || '';
+  } catch {
+    /* leave the empty shape: no selectors means no freeze pass */
+  }
+
+  let mergeCarouselTracks;
+  let slideHintsFromSelectors;
+  try {
+    ({ mergeCarouselTracks, slideHintsFromSelectors } = require('../../services/calculations/siteRulesMerge'));
+  } catch {
+    mergeCarouselTracks = (defaults, rules) => [
+      ...new Set([...(defaults || []), ...((rules && rules.carouselTracks) || [])]),
+    ];
+    slideHintsFromSelectors = (sels, base) => [...new Set([...(base || [])])];
+  }
+
+  const siteRules =
+    adaptation && adaptation.siteRules && typeof adaptation.siteRules === 'object'
+      ? adaptation.siteRules
+      : {};
+  const carouselTracks = mergeCarouselTracks(carousel.TRACK_SELECTORS || [], siteRules);
+  const carouselSlideHints = slideHintsFromSelectors(
+    siteRules.carouselSlides || [],
+    carousel.SLIDE_HINTS || []
+  );
+
+  // Adapter: prefer an accessible stack when Compte asks for Grand / Très grand
+  // (or the DB scale already says so), even if the native UI stays on system.
+  let fontKey = ['dyslexia', 'atkinson'].includes(presentation.fontFamily)
+    ? presentation.fontFamily
+    : 'system';
+    if (fontKey === 'system' && reading.readingMode) {
+    const ts = String(tokens.textSize || '').toLowerCase();
+    const scale = Math.max(Number(tokens.fontScale) || 0, Number(presentation.fontScale) || 0);
+    if (ts === 'large' || ts === 'xlarge' || scale >= 1.15) {
+      fontKey = 'atkinson';
+    }
+  }
+  const readingFontStack = FONT_STACKS[fontKey] || FONT_STACKS.system;
 
   const payload = JSON.stringify({
     css: String(adaptation?.cssOverrides || ''),
@@ -173,16 +285,16 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     contrast: reading.contrast,
     reduceMotion: reading.reduceMotion,
     readingMode: reading.readingMode,
-    dyslexiaFont: DYSLEXIA_FONT_STACK,
-    // FONT AS A CHOICE. The dyslexia stack used to be applied to everyone in
-    // reading mode. It is a strong preference, not a universal improvement —
-    // many readers find those letterforms harder — so it now follows the
-    // profile (`presentationFor`) instead of being imposed.
-    useDyslexiaFont: presentation.fontFamily === 'dyslexia',
+    dyslexiaFont: readingFontStack,
+    useDyslexiaFont: fontKey !== 'system',
+    readingFontStack,
+    fontFamily: fontKey,
     // KEEPING THE READER'S PLACE. Dims everything except the block under the
     // reader's finger. Driven by `hesitation_rate` (scroll hesitation = losing
     // your place) or low `reading_comfort`.
     focusMode: presentation.focusMode || 'none',
+    speak: reading.speak,
+    speakOnFocus: reading.speakOnFocus,
     // Someone who zooms cannot use columns: at 200% a two-column layout needs
     // horizontal scrolling for every single line.
     // Opt-IN, not opt-out: `!== false` would linearise every profile that has
@@ -194,12 +306,21 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     // puts it under a measured contrast ratio rather than under memory.
     colours: reading.contrast === 'high' ? READING.highContrast : READING,
     styleId: ADAPTATION_STYLE_ID,
+    siteRules: siteRules,
+    // How to recognise a carousel, from the tested module — never restated here.
+    carousel: {
+      tracks: carouselTracks,
+      controls: carousel.CONTROL_SELECTORS || [],
+      trackHints: carousel.TRACK_HINTS || [],
+      slideHints: carouselSlideHints,
+    },
   });
 
   return `
 (function() {
   try {
     var a = ${payload};
+    ${FOCUS_TARGETS_JS}
     var applied = 0;
     var hidden = 0;
     var cssom = 0;
@@ -367,8 +488,30 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       if (window.__naviFocusInstalled) return;
 
       try {
-        var blocks = document.querySelectorAll('p, li, h1, h2, h3, h4, blockquote, td');
-        if (!blocks.length) return;
+        var textBlocks = [];
+        var roots = [];
+        if (a.siteRules && a.siteRules.focusRoots && a.siteRules.focusRoots.length) {
+          for (var fr = 0; fr < a.siteRules.focusRoots.length; fr++) {
+            try {
+              var fsel = document.querySelectorAll(a.siteRules.focusRoots[fr]);
+              for (var fx = 0; fx < fsel.length; fx++) roots.push(fsel[fx]);
+            } catch (eFr) {}
+          }
+        }
+        if (!roots.length) roots = pickReadingRoots();
+        var combinedSelectors = (typeof FOCUS_BLOCK_SELECTORS !== 'undefined' ? FOCUS_BLOCK_SELECTORS.join(', ') : 'p, li, h1, h2, h3, h4, blockquote, td') + 
+                                ', ' + (typeof FOCUS_INTERACTIVE_SELECTORS !== 'undefined' ? FOCUS_INTERACTIVE_SELECTORS.join(', ') : 'button, a[href], input');
+        
+        if (roots && roots.length) {
+          for (var r = 0; r < roots.length; r++) {
+            var found = roots[r].querySelectorAll(combinedSelectors);
+            for (var f = 0; f < found.length; f++) textBlocks.push(found[f]);
+          }
+        } else {
+          textBlocks = Array.prototype.slice.call(document.querySelectorAll(combinedSelectors));
+        }
+
+        if (!textBlocks.length) return;
         window.__naviFocusInstalled = true;
 
         // 'sentence' is the strong signal (reading is hard, or the reader
@@ -376,9 +519,41 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         // Same mechanism, different strength — not two code paths.
         var dim = a.focusMode === 'sentence' ? '0.35' : '0.6';
 
+        // IS THIS PAGE A LIST OR A PIECE OF PROSE?
+        //
+        // On the Fnac store list one entry is a heading, an opening time and
+        // three address lines, so lifting a "block" lit one line of five and
+        // left the rest of the card dark. On an article the block IS the unit.
+        // The decision is the tested module's; the DOM reading is here.
+        var parents = [];
+        for (var pb = 0; pb < textBlocks.length && pb < 400; pb++) {
+          if (textBlocks[pb].parentElement) parents.push(textBlocks[pb].parentElement);
+        }
+        var granularity = naviFocusGranularity(parents);
+
+        // The units to dim: the cards themselves on a list, the text blocks on
+        // prose. Dimming both would double-dim a card's own paragraphs.
+        var blocks = textBlocks;
+        if (granularity === 'card') {
+          var seen = [];
+          var cards = [];
+          for (var cb = 0; cb < textBlocks.length && cb < 400; cb++) {
+            var unit = naviFocusContainer(textBlocks[cb]);
+            if (!unit || seen.indexOf(unit) !== -1) continue;
+            seen.push(unit);
+            cards.push(unit);
+          }
+          if (cards.length) blocks = cards;
+        }
+
         for (var i = 0; i < blocks.length; i++) {
           setImportant(blocks[i], 'opacity', dim);
-          setImportant(blocks[i], 'transition', 'opacity .15s');
+          // NO TRANSITION WHEN MOTION IS OFF. The ribbon over this page says
+          // "sans animation", and focus was quietly adding a fade of its own —
+          // on the one surface built for a reader who asked for stillness.
+          if (!a.reduceMotion) {
+            setImportant(blocks[i], 'transition', 'opacity .15s');
+          }
         }
 
         var current = null;
@@ -395,27 +570,25 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
             // A tint as well as opacity: opacity alone is invisible to someone
             // who already struggles to tell foreground from background.
             el.style.setProperty('background', a.colours.focusTint, 'important');
+            el.style.setProperty('pointer-events', 'auto', 'important');
           } catch (e3) {}
         }
 
         // Follows the finger. A reader who taps a paragraph has told us where
         // they are more reliably than any heuristic could guess.
         document.addEventListener('click', function(ev) {
-          var el = ev.target;
-          while (el && el !== document.body) {
-            if (/^(P|LI|H1|H2|H3|H4|BLOCKQUOTE|TD)$/.test(el.tagName)) {
+          if (typeof naviGetFocusUnit !== 'function') return;
+          var el = naviGetFocusUnit(ev.target, granularity);
+          if (el && el !== document.body && el !== document.documentElement) {
+            var isFocusable = false;
+            if (granularity === 'card' && typeof looksLikeCard === 'function' && looksLikeCard(el)) isFocusable = true;
+            else if (typeof matchesAny === 'function' && (matchesAny(el, FOCUS_BLOCK_SELECTORS) || matchesAny(el, FOCUS_INTERACTIVE_SELECTORS))) isFocusable = true;
+            
+            if (isFocusable) {
               lift(el);
 
-              // AND SAY IT. The same gesture that keeps the reader's place also
-              // reads the passage aloud, because they are one need: someone who
-              // loses their place in a paragraph is often someone who would
-              // rather hear it. A separate speaker control per paragraph would
-              // mean hundreds of new targets on the page.
-              //
-              // NOT ON A LINK. Tapping an anchor means "go there"; hijacking it
-              // to read the sentence would break navigation, so those fall
-              // through to the page.
-              if (!el.closest || !el.closest('a')) {
+              var isInteractive = typeof matchesAny === 'function' && matchesAny(el, FOCUS_INTERACTIVE_SELECTORS);
+              if (a.speakOnFocus && !isInteractive && (!el.closest || !el.closest('a, button'))) {
                 try {
                   var say = (el.innerText || '').replace(/\\s+/g, ' ').trim();
                   if (say) {
@@ -426,9 +599,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
                   }
                 } catch (e5) {}
               }
-              return;
             }
-            el = el.parentElement;
           }
         }, true);
 
@@ -590,7 +761,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       if (body) {
         setImportant(body, 'background', bg);
         setImportant(body, 'background-color', bg);
-        if (a.useDyslexiaFont) setImportant(body, 'font-family', a.dyslexiaFont);
+        if (a.useDyslexiaFont) setImportant(body, 'font-family', a.readingFontStack || a.dyslexiaFont);
         setImportant(body, 'padding-top', '2.75rem');
         if (high) setImportant(body, 'filter', 'none');
       }
@@ -604,11 +775,28 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       }
 
       ${READING_ROOTS_JS}
+      ${TEXT_CONTRAST_JS}
+      ${CAROUSEL_FREEZE_JS}
+
 
       var columns = pickReadingRoots();
-      var TEXT_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote';
+      if (a.siteRules && a.siteRules.readingColumns && a.siteRules.readingColumns.length) {
+        columns = [];
+        for (var rc = 0; rc < a.siteRules.readingColumns.length; rc++) {
+          try {
+            var rfound = document.querySelectorAll(a.siteRules.readingColumns[rc]);
+            for (var rx = 0; rx < rfound.length; rx++) columns.push(rfound[rx]);
+          } catch (eRc) {}
+        }
+      }
+      if (!columns.length) columns = pickReadingRoots();
+      var TEXT_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, span, small, td, th, dd, dt, label, figcaption, address, time';
+      var MUTED_SEL = '[class*="muted"], [class*="secondary"], [class*="grey"], [class*="gray"], [class*="subtitle"], [class*="caption"], [class*="meta"]';
       for (var ci = 0; ci < columns.length; ci++) {
         var col = columns[ci];
+        // Marks where focus must stop climbing. Without it, a tapped paragraph
+        // inside an <article> would resolve to the article and light the page.
+        try { col.setAttribute('data-navi-reading-root', '1'); } catch (rootErr) {}
         setImportant(col, 'max-width', maxCol);
         setImportant(col, 'margin-left', 'auto');
         setImportant(col, 'margin-right', 'auto');
@@ -617,7 +805,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         setImportant(col, 'background-color', bg);
         setImportant(col, 'color', fg);
         setImportant(col, 'overflow', 'visible');
-        if (a.useDyslexiaFont) setImportant(col, 'font-family', a.dyslexiaFont);
+        if (a.useDyslexiaFont) setImportant(col, 'font-family', a.readingFontStack || a.dyslexiaFont);
         setImportant(col, 'line-height', String(a.lineHeight));
         setImportant(col, 'letter-spacing', '0.02em');
 
@@ -631,16 +819,304 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           setImportant(textNodes[ti], 'height', 'auto');
           if (space) setImportant(textNodes[ti], 'margin-bottom', '0.75em');
         }
+        // Muted / secondary copy often lives on span/div classes outside TEXT_SEL
+        // tags (Fnac addresses). Force ink only inside the reading column.
+        try {
+          var mutedNodes = col.querySelectorAll(MUTED_SEL);
+          for (var mi = 0; mi < mutedNodes.length && mi < 300; mi++) {
+            setImportant(mutedNodes[mi], 'color', fg);
+          }
+        } catch (mutedErr) {}
 
         var links = col.querySelectorAll('a');
         for (var li = 0; li < links.length && li < 200; li++) {
-          setImportant(links[li], 'color', link);
-          setImportant(links[li], 'text-decoration', 'underline');
-          if (high) setImportant(links[li], 'font-weight', '700');
+          /* link colours applied globally via stylesheet below */
         }
       }
+
+      // FAINT TEXT ANYWHERE ON THE PAGE, MEASURED RATHER THAN GUESSED.
+      //
+      // Everything above is scoped to the reading roots, and the class-name list
+      // only ever catches sites someone has already looked at. On the fnac store
+      // finder the addresses are in neither: not under main/article, and not
+      // called muted/grey/secondary. They stayed light grey on cream through the
+      // whole adaptation.
+      //
+      // So: read what each element's colour actually COMPUTES to, and repaint
+      // only what fails WCAG AA against the background it now sits on. Colour
+      // that carries meaning and is readable — the orange "Ouvre", the teal
+      // link — passes the ratio and is left alone, which a blanket recolour
+      // would have flattened.
+      //
+      // AGAINST THE REAL BACKGROUND, NOT THE INTENDED ONE. The reading surface
+      // is painted onto html, body and the reading columns only, so a section
+      // that sets its own — fnac.com's black footer — keeps it. Measuring those
+      // links against the cream said they were fine; on black they were at
+      // 1.5:1. naviBackgroundFor walks up to what is actually behind the text,
+      // and naviPickInk answers the rest: a dark background gets light ink.
+      try {
+        var faintCandidates = document.body
+          ? document.body.querySelectorAll(TEXT_SEL + ', div, a, strong, em, b, i')
+          : [];
+        var repainted = 0;
+        function nodeVisibleText(node) {
+          var own = '';
+          for (var cn = 0; cn < node.childNodes.length; cn++) {
+            if (node.childNodes[cn].nodeType === 3) own += node.childNodes[cn].nodeValue;
+          }
+          own = (own || '').trim();
+          if (own) return own;
+          // Leaf wrappers (div around span) are skipped when a child already
+          // carries the words — the child is in faintCandidates too.
+          try {
+            var visible = (node.textContent || '').trim();
+            if (!visible) return '';
+            if (node.children && node.children.length) {
+              for (var ch = 0; ch < node.children.length; ch++) {
+                var child = node.children[ch];
+                if (child.nodeType === 1 && (child.textContent || '').trim()) return '';
+              }
+            }
+            return visible;
+          } catch (eVis) { return ''; }
+        }
+        function naviBgIsDark(bgCss) {
+          try {
+            var c = parseCssColor(bgCss);
+            if (!c) return false;
+            return relativeLuminance(c) < 0.2;
+          } catch (eDark) { return false; }
+        }
+        function repaintFaintNode(node) {
+          if (!node || node.closest && node.closest('#' + a.styleId)) return false;
+          if (!nodeVisibleText(node)) return false;
+          var computed = null;
+          try { computed = window.getComputedStyle(node); } catch (csErr) { computed = null; }
+          if (!computed) return false;
+          if (computed.visibility === 'hidden' || computed.display === 'none') return false;
+          var localBg = naviBackgroundFor(node, bg);
+          var isLink = node.tagName === 'A';
+          var wanted = isLink
+            ? naviPickInk(localBg, a.colours.link, a.colours.linkOnDark)
+            : naviPickInk(localBg, fg, a.colours.inkOnDark);
+          if (isLink ? wanted !== a.colours.link : naviNeedsInk(computed.color, localBg)) {
+            setImportant(node, 'color', wanted);
+            return true;
+          }
+          return false;
+        }
+        var faintPre = (a.siteRules && a.siteRules.faintSelectors) || [];
+        for (var fp = 0; fp < faintPre.length; fp++) {
+          var faintExtra;
+          try { faintExtra = document.querySelectorAll(faintPre[fp]); } catch (eFp) { continue; }
+          for (var fe = 0; fe < faintExtra.length && fe < 200; fe++) {
+            if (repaintFaintNode(faintExtra[fe])) repainted += 1;
+          }
+        }
+        for (var fi = 0; fi < faintCandidates.length && fi < 1500; fi++) {
+          var node = faintCandidates[fi];
+          if (repaintFaintNode(node)) repainted += 1;
+        }
+        // fnac.com footer: dark band — repaint to reading cream + ink (not only links).
+        try {
+          var footerQuery = (a.siteRules && a.siteRules.footerDark)
+            ? String(a.siteRules.footerDark)
+            : '#FnacFooter, footer[role="contentinfo"], footer';
+          var footerNodes = document.querySelectorAll(footerQuery);
+          for (var ft = 0; ft < footerNodes.length && ft < 8; ft++) {
+            var footer = footerNodes[ft];
+            if (!footer || !footer.querySelectorAll) continue;
+            var footerBg = naviBackgroundFor(footer, bg);
+            if (!naviBgIsDark(footerBg)) continue;
+            setImportant(footer, 'background', bg);
+            setImportant(footer, 'background-color', bg);
+            setImportant(footer, 'color', fg);
+            if (a.useDyslexiaFont) {
+              setImportant(footer, 'font-family', a.readingFontStack || a.dyslexiaFont);
+            }
+            var footerText = footer.querySelectorAll(
+              'a, p, li, span, small, dd, dt, address, div, h1, h2, h3, h4, h5, h6, label'
+            );
+            for (var fx = 0; fx < footerText.length && fx < 200; fx++) {
+              var fnode = footerText[fx];
+              if (!nodeVisibleText(fnode)) continue;
+              var fcomp = null;
+              try { fcomp = window.getComputedStyle(fnode); } catch (eFc) { fcomp = null; }
+              if (!fcomp || fcomp.display === 'none' || fcomp.visibility === 'hidden') continue;
+              var flink = fnode.tagName === 'A';
+              var fwanted = flink
+                ? a.colours.link
+                : fg;
+              setImportant(fnode, 'color', fwanted);
+              if (a.useDyslexiaFont) {
+                setImportant(fnode, 'font-family', a.readingFontStack || a.dyslexiaFont);
+              }
+              repainted += 1;
+            }
+          }
+        } catch (footerErr) {}
+        if (repainted) applied += 1;
+      } catch (faintErr) {}
+
+      // Decorative images outside reading roots — hide, keep content images.
+      try {
+        var imgs = document.querySelectorAll('img');
+        for (var im = 0; im < imgs.length && im < 400; im++) {
+          var img = imgs[im];
+          if (!img || !img.getBoundingClientRect) continue;
+          var rect = img.getBoundingClientRect();
+          var alt = (img.getAttribute('alt') || '').trim();
+          var inRoot = false;
+          for (var ri = 0; ri < columns.length; ri++) {
+            if (columns[ri].contains(img)) { inRoot = true; break; }
+          }
+          var tiny = rect.width > 0 && rect.height > 0 && rect.width < 64 && rect.height < 64;
+          if ((!alt && !inRoot) || tiny) {
+            setImportant(img, 'visibility', 'hidden');
+            setImportant(img, 'max-height', '1px');
+            setImportant(img, 'max-width', '1px');
+            setImportant(img, 'overflow', 'hidden');
+          }
+        }
+      } catch (imgErr) {}
     } else if (a.fontScale && a.fontScale !== 1) {
       setImportant(document.documentElement, 'font-size', Math.round(a.fontScale * 100) + '%');
+    }
+
+    // MOVING PICTURES, WHICH CSS CANNOT STOP.
+    //
+    // The stylesheet already kills animation and transition, and that is what
+    // turns a sliding carousel into a still one. It does nothing at all to a
+    // <video autoplay>: playback is not an animation, and animation-play-state
+    // on a video element is ignored by the compositor. So the calmest page on
+    // the site still had something moving on it.
+    //
+    // Paused rather than hidden: the video is often the content. And re-paused
+    // on the play event, because a site's own script restarts it — the listener
+    // is removed by the undo script, so Retablir gives the page back intact.
+    if (a.reduceMotion) {
+      try {
+        var players = document.querySelectorAll('video, audio');
+        for (var pi = 0; pi < players.length && pi < 40; pi++) {
+          var player = players[pi];
+          try {
+            player.autoplay = false;
+            player.removeAttribute('autoplay');
+            player.removeAttribute('loop');
+            if (!player.paused) player.pause();
+            if (!player.__naviHold) {
+              player.__naviHold = function () {
+                try { this.pause(); } catch (holdErr) {}
+              };
+              player.addEventListener('play', player.__naviHold);
+            }
+          } catch (playerErr) {}
+        }
+        // Marquee is not CSS animation either — it is an element behaviour.
+        var marquees = document.querySelectorAll('marquee');
+        for (var mq = 0; mq < marquees.length && mq < 20; mq++) {
+          try { marquees[mq].stop(); } catch (mqErr) {}
+        }
+      } catch (motionErr) {}
+
+      function freezeCarousels() {
+        try {
+          var trackSel = (a.carousel && a.carousel.tracks) || [];
+          var frozen = 0;
+
+          for (var ts = 0; ts < trackSel.length; ts++) {
+            var found;
+            try { found = document.querySelectorAll(trackSel[ts]); } catch (selErr) { continue; }
+            for (var fx = 0; fx < found.length && fx < 30; fx++) {
+              var track = found[fx];
+              if (!track || track.__naviFrozen) continue;
+              
+              if (typeof isTrack === 'function' && !isTrack(track)) continue;
+
+              var kids = track.children || [];
+              var part = typeof partitionSlides === 'function' ? partitionSlides(kids) : { keep: [kids[0]], hide: Array.prototype.slice.call(kids, 1) };
+              if (part.keep.length === 0 && part.hide.length === 0) continue;
+
+              track.__naviFrozen = true;
+              setImportant(track, 'transform', 'none');
+              setImportant(track, 'transition', 'none');
+              setImportant(track, 'animation', 'none');
+              for (var sd = 0; sd < part.hide.length; sd++) {
+                if (part.hide[sd]) setImportant(part.hide[sd], 'display', 'none');
+              }
+              frozen += 1;
+            }
+          }
+
+          // Single-node rotators (hero banners changing img src)
+          var heroSel = '[class*="hero"], [class*="banner"], [class*="slideshow"]';
+          if (a.siteRules && a.siteRules.singleRotators && a.siteRules.singleRotators.length) {
+            heroSel = a.siteRules.singleRotators.join(', ');
+          }
+          var heroes = [];
+          try { heroes = document.querySelectorAll(heroSel); } catch (e) {}
+          var singleFrozen = 0;
+          for (var h = 0; h < heroes.length && singleFrozen < 5; h++) {
+            var hero = heroes[h];
+            if (hero.__naviFrozen) continue;
+            if (hero.tagName === 'IMG') {
+              hero.__naviFrozen = true;
+              hero.__naviOrigSrc = hero.src;
+              if (window.MutationObserver) {
+                var obsImg = new MutationObserver(function(muts) {
+                  for (var m = 0; m < muts.length; m++) {
+                    if (muts[m].type === 'attributes' && muts[m].attributeName === 'src') {
+                      var t = muts[m].target;
+                      if (t.src !== t.__naviOrigSrc) t.src = t.__naviOrigSrc;
+                    }
+                  }
+                });
+                obsImg.observe(hero, { attributes: true, attributeFilter: ['src'] });
+                hero.__naviObserver = obsImg;
+              }
+              singleFrozen += 1;
+              continue;
+            }
+            var imgs = hero.querySelectorAll('img');
+            var visibleImgs = [];
+            for (var i = 0; i < imgs.length; i++) {
+              var rect = imgs[i].getBoundingClientRect();
+              if (rect.width > 0 && rect.height > 0) visibleImgs.push(imgs[i]);
+            }
+            if (visibleImgs.length === 1) {
+              var img = visibleImgs[0];
+              hero.__naviFrozen = true;
+              img.__naviOrigSrc = img.src;
+              if (window.MutationObserver) {
+                var obs = new MutationObserver(function(muts) {
+                  for (var m = 0; m < muts.length; m++) {
+                    if (muts[m].type === 'attributes' && muts[m].attributeName === 'src') {
+                      var t = muts[m].target;
+                      if (t.src !== t.__naviOrigSrc) {
+                        t.src = t.__naviOrigSrc;
+                      }
+                    }
+                  }
+                });
+                obs.observe(img, { attributes: true, attributeFilter: ['src'] });
+                img.__naviObserver = obs;
+              }
+              singleFrozen += 1;
+            }
+          }
+
+          // Dots and arrows now point at nothing.
+          var controlSel = (a.carousel && a.carousel.controls) || [];
+          if (frozen || singleFrozen) {
+            for (var cs = 0; cs < controlSel.length; cs++) {
+              try { hideSel(controlSel[cs]); } catch (ctlErr) {}
+            }
+          }
+        } catch (carouselErr) {}
+      }
+
+      // Initial run
+      freezeCarousels();
     }
 
     // ONCE, HERE — not from the mutation observer.
@@ -699,6 +1175,12 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           // "content lost" and have its adaptation rolled back for nothing.
           var nodes = blocks.length ? blocks : [roots[i]];
           for (var b = 0; b < nodes.length; b++) {
+            // Fixed/sticky overlays cover the page; they are not readable column
+            // content. Counting them made keptRatio drop when hiding Fnac promos.
+            try {
+              var pos = window.getComputedStyle(nodes[b]).position;
+              if (pos === 'fixed' || pos === 'sticky') continue;
+            } catch (ePos) {}
             var rects = nodes[b].getClientRects();
             for (var r = 0; r < rects.length; r++) {
               var w = rects[r].width || 0;
@@ -733,7 +1215,8 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
 
     // No baseline, no verdict: a page with no reading root has nothing to lose,
     // and calling that "content lost" would undo good adaptations everywhere.
-    if (keptRatio !== null && keptRatio < 0.6 && modelApplied.length) {
+    // Dense e-commerce sites (Fnac, Mytek) routinely hide 50%+ of text (carousels, footers).
+    if (keptRatio !== null && keptRatio < 0.45 && modelApplied.length) {
       // ONE AT A TIME, STOPPING WHEN THE PAGE RECOVERS. Undoing all of them
       // would throw away the model's good choices along with the bad one, which
       // is how a safety net turns into "the feature does nothing".
@@ -746,7 +1229,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           }
           autoUndone.push(sel);
         } catch (e) {}
-        if (readingArea() / areaBefore >= 0.6) break;
+        if (readingArea() / areaBefore >= 0.45) break;
       }
       keptRatio = readingArea() / areaBefore;
       window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
@@ -755,6 +1238,13 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         undone: autoUndone,
         keptRatio: Math.round(keptRatio * 100) / 100
       }));
+    }
+
+    // Rolled-back selectors must not return via permanent CSS or SPA re-hide.
+    if (autoUndone.length) {
+      var undoneSet = {};
+      for (var uu = 0; uu < autoUndone.length; uu++) undoneSet[autoUndone[uu]] = true;
+      safeHides = safeHides.filter(function(sel) { return !undoneSet[sel]; });
     }
 
     try {
@@ -766,6 +1256,45 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           (a.useDyslexiaFont ? 'font-family: ' + a.dyslexiaFont + ' !important; ' : '') +
           'padding-top: 2.75rem !important; }'
         );
+        // THE WHOLE PAGE, NOT ONLY body AND THE READING COLUMN.
+        //
+        // font-family inherits, so setting it on body ought to be enough — and
+        // it is not: every site declares its own family on headings, buttons,
+        // navigation and cards, and a declaration on a descendant beats an
+        // inherited value. The chosen reading font reached the article text and
+        // nothing else, which reads as "the font barely changed".
+        //
+        // Inputs and textareas are included deliberately: they do NOT inherit
+        // the page font by default, and a form the reader cannot read is the
+        // one place this matters most.
+        if (a.useDyslexiaFont) {
+          // NAMED ELEMENTS, NOT A UNIVERSAL SELECTOR. Repainting every element
+          // would also hit icon fonts, and those render a glyph from a private
+          // code point or a ligature — swap the family and "search" appears
+          // where the magnifier was. The exclusions below catch the naming
+          // conventions that cover almost all of them, but listing the text
+          // elements is what makes a miss harmless rather than disfiguring.
+          //
+          // Inputs and buttons are listed explicitly because form controls do
+          // NOT inherit the page font by default, and a form the reader cannot
+          // read is where this matters most.
+          var fontTargets = [
+            'p', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'span', 'a', 'div',
+            'td', 'th', 'dd', 'dt', 'label', 'blockquote', 'figcaption',
+            'small', 'strong', 'em', 'b', 'address', 'time', 'summary',
+            'button', 'input', 'textarea', 'select', 'option'
+          ];
+          var notIcon =
+            ':not([class*="icon"]):not([class*="Icon"]):not([class*="fa-"])' +
+            ':not([class*="glyph"]):not([class*="material-symbols"])';
+          var fontSel = [];
+          for (var ft = 0; ft < fontTargets.length; ft++) {
+            fontSel.push(fontTargets[ft] + notIcon);
+          }
+          cssChunks.push(
+            fontSel.join(', ') + ' { font-family: ' + a.dyslexiaFont + ' !important; }'
+          );
+        }
         // Scoped to reading landmarks — never global p/li (those live in navs).
         var colSel = 'main, [role="main"]';
         cssChunks.push(
@@ -784,18 +1313,29 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           'padding: ' + (space ? '1.1rem 1.25rem' : '0.85rem 1rem') + ' !important; ' +
           'background: ' + bg + ' !important; color: ' + fg + ' !important; overflow: visible !important; }'
         );
-        var inCol = 'main p, main li, main h1, main h2, main h3, main h4, main h5, main h6, main blockquote, ' +
-          '[role="main"] p, [role="main"] li, [role="main"] h1, [role="main"] h2, [role="main"] h3, ' +
-          '[role="main"] h4, [role="main"] h5, [role="main"] h6, [role="main"] blockquote, ' +
-          'article:not(main article):not([role="main"] article):not(article article) p, ' +
-          'article:not(main article):not([role="main"] article):not(article article) li, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h1, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h2, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h3, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h4, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h5, ' +
-          'article:not(main article):not([role="main"] article):not(article article) h6, ' +
-          'article:not(main article):not([role="main"] article):not(article article) blockquote';
+        var textBits = [
+          'p', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote',
+          'span', 'small', 'td', 'th', 'dd', 'dt', 'label', 'figcaption', 'address', 'time'
+        ];
+        var mutedBits = [
+          '[class*="muted"]', '[class*="secondary"]', '[class*="grey"]', '[class*="gray"]',
+          '[class*="subtitle"]', '[class*="caption"]', '[class*="meta"]'
+        ];
+        var rootBits = [
+          'main',
+          '[role="main"]',
+          'article:not(main article):not([role="main"] article):not(article article)'
+        ];
+        var inColParts = [];
+        for (var ri = 0; ri < rootBits.length; ri++) {
+          for (var tb = 0; tb < textBits.length; tb++) {
+            inColParts.push(rootBits[ri] + ' ' + textBits[tb]);
+          }
+          for (var mb = 0; mb < mutedBits.length; mb++) {
+            inColParts.push(rootBits[ri] + ' ' + mutedBits[mb]);
+          }
+        }
+        var inCol = inColParts.join(', ');
         cssChunks.push(
           inCol + ' { line-height: ' + a.lineHeight + ' !important; color: ' + fg +
           ' !important; overflow: visible !important; max-height: none !important; height: auto !important; }'
@@ -808,14 +1348,14 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           );
         }
         cssChunks.push(
-          'main a, main a:visited, [role="main"] a, [role="main"] a:visited, ' +
-          'article:not(main article):not([role="main"] article):not(article article) a, ' +
-          'article:not(main article):not([role="main"] article):not(article article) a:visited { color: ' +
-          link + ' !important; text-decoration: underline !important; }'
+          'a, a:visited { color: ' + link + ' !important; text-decoration: underline !important; }'
         );
       }
       if (a.reduceMotion) {
-        cssChunks.push('*, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }');
+        cssChunks.push(
+          '*, *::before, *::after { animation: none !important; animation-play-state: paused !important; transition: none !important; scroll-behavior: auto !important; }'
+        );
+        cssChunks.push('video, marquee { animation-play-state: paused !important; }');
       }
       // Permanent CSS hides — CMP banners that reappear later match without JS churn.
       if (safeHides.length) {
@@ -847,6 +1387,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         window.__naviAdaptRehideTimer = setTimeout(function() {
           window.__naviAdaptRehideTimer = null;
           rehideClutter(reason);
+          if (typeof freezeCarousels === 'function') freezeCarousels();
         }, 800);
       };
       window.__naviAdaptObserver = new MutationObserver(function(mutations) {
@@ -893,7 +1434,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       }
     } catch (eOv) {}
 
-    var suggestReader = (keptRatio !== null && keptRatio < 0.6) || overlapPairs >= 3;
+    var suggestReader = (keptRatio !== null && keptRatio < 0.45) || overlapPairs >= 3;
 
     window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
       channel: 'navi-adaptation',
@@ -948,8 +1489,52 @@ export function clearAdaptationJs() {
     window.__naviFocusInstalled = false;
   } catch (eObs) {}
 
+  // GIVE THE PAGE ITS VIDEOS BACK. The adaptation pauses them and holds them
+  // paused with a play listener; leaving that listener attached would mean
+  // Retablir returned a page whose player refuses to start, with nothing on
+  // screen to say why.
+  try {
+    var players = document.querySelectorAll('video, audio');
+    for (var pv = 0; pv < players.length; pv++) {
+      var player = players[pv];
+      if (player && player.__naviHold) {
+        try { player.removeEventListener('play', player.__naviHold); } catch (eRm) {}
+        try { delete player.__naviHold; } catch (eDel) { player.__naviHold = null; }
+      }
+    }
+  } catch (ePlayers) {}
+
+  try {
+    var frozenImgs = document.querySelectorAll('img');
+    for (var fim = 0; fim < frozenImgs.length; fim++) {
+      var fimg = frozenImgs[fim];
+      if (fimg && fimg.__naviObserver) {
+        try { fimg.__naviObserver.disconnect(); } catch (eObs) {}
+        try { delete fimg.__naviObserver; } catch (eDelObs) { fimg.__naviObserver = null; }
+      }
+      if (fimg && fimg.__naviOrigSrc) {
+        try { delete fimg.__naviOrigSrc; } catch (eDelSrc) { fimg.__naviOrigSrc = null; }
+      }
+    }
+  } catch (eFrozenImg) {}
+
   var el = document.getElementById(${JSON.stringify(ADAPTATION_STYLE_ID)});
   if (el && el.parentNode) el.parentNode.removeChild(el);
+
+  // The embedded reading font goes too. Nothing references it once the rules
+  // above are gone, so it changes nothing visually — but "Retablir gives the
+  // page back exactly as it was" has to mean the DOM as well as the pixels.
+  var fontNode = document.getElementById(${JSON.stringify(FONT_FACE_STYLE_ID)});
+  if (fontNode && fontNode.parentNode) fontNode.parentNode.removeChild(fontNode);
+
+  // The marker focus climbs to and stops at. Left behind it would be a stray
+  // attribute on the site's own markup after Retablir.
+  try {
+    var roots = document.querySelectorAll('[data-navi-reading-root]');
+    for (var rr = 0; rr < roots.length; rr++) {
+      roots[rr].removeAttribute('data-navi-reading-root');
+    }
+  } catch (eRoots) {}
 
   var ribbon = document.getElementById('navi-adapt-ribbon');
   if (ribbon && ribbon.parentNode) ribbon.parentNode.removeChild(ribbon);
@@ -995,6 +1580,72 @@ export function clearAdaptationJs() {
  * Used once at the start of an autonomous run so cookies do not `cover` clicks,
  * without running full Adapter concurrently.
  */
+/**
+ * Put the chosen reading font INTO the page, so the family name resolves.
+ *
+ * WITHOUT THIS, CHANGING THE FONT DID NOTHING AT ALL. `expo-font` registers
+ * OpenDyslexic and Atkinson with React Native's text engine; a WebView renders
+ * with the platform's web engine and resolves `font-family` against fonts
+ * installed on the DEVICE. Neither is one, "Comic Sans MS" is not on Android
+ * either, so the stack fell through to Arial on every press of "Police" — the
+ * toolbar worked, the CSS changed, and the page looked identical.
+ *
+ * `data:` rather than a URL because the pages being adapted are third-party
+ * sites whose CSP blocks external resources. Same constraint that made the
+ * adapter write through CSSOM instead of a <link>.
+ *
+ * Idempotent: re-injecting the same font is a no-op, so the A+ / A− path can
+ * call it freely without re-sending the payload.
+ *
+ * @param {string} fontKey 'dyslexia' | 'atkinson' | 'system'
+ */
+export function fontFaceJs(fontKey) {
+  let rule = '';
+  try {
+    const data = require('@/constants/accessibleFontData');
+    rule = data.fontFaceRule(fontKey) || '';
+  } catch {
+    try {
+      rule = require('../../constants/accessibleFontData').fontFaceRule(fontKey) || '';
+    } catch {
+      rule = '';
+    }
+  }
+
+  const id = JSON.stringify(FONT_FACE_STYLE_ID);
+  // 'system' (and any unknown key) clears the node rather than leaving the last
+  // font embedded: the user asked for the site's own typeface back.
+  if (!rule) {
+    return `
+(function() {
+  try {
+    var node = document.getElementById(${id});
+    if (node && node.parentNode) node.parentNode.removeChild(node);
+  } catch (e) {}
+})();
+true;
+`;
+  }
+
+  return `
+(function() {
+  try {
+    var want = ${JSON.stringify(String(fontKey))};
+    var node = document.getElementById(${id});
+    if (node && node.getAttribute('data-navi-font') === want) return;
+    if (!node) {
+      node = document.createElement('style');
+      node.id = ${id};
+      (document.head || document.documentElement).appendChild(node);
+    }
+    node.setAttribute('data-navi-font', want);
+    node.textContent = ${JSON.stringify(rule)};
+  } catch (e) {}
+})();
+true;
+`;
+}
+
 export function buildClutterOnlyScript() {
   let known = [];
   try {

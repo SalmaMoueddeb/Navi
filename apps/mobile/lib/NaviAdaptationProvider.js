@@ -39,6 +39,8 @@ const ADAPTATION_KEY = '@navi/adaptation';
 export const DEFAULT_PREFERENCES = {
   theme: 'auto',
   textSize: 'normal',
+  // Compte "Police": system | lisible (Atkinson) | dyslexie (OpenDyslexic).
+  fontFamily: 'system',
   contrast: 'standard',
   language: 'fr',
   // null means "follow the OS", which is the right default: someone who turned
@@ -55,6 +57,7 @@ export function useNaviTheme() {
   if (!context) {
     // A screen rendered outside the provider still has to render. Falling back
     // to the accessible defaults is strictly better than crashing.
+    const { buildAppFonts } = require('@/services/calculations/appFonts');
     return {
       tokens: deriveAdaptiveTokens(),
       preferences: DEFAULT_PREFERENCES,
@@ -63,6 +66,8 @@ export function useNaviTheme() {
       setPreference: async () => {},
       respondToProposal: async () => {},
       applyLocalAdaptation: async () => {},
+      setContentFontFamily: () => {},
+      fonts: buildAppFonts('system'),
     };
   }
   return context;
@@ -90,6 +95,8 @@ export function NaviAdaptationProvider({ children }) {
   const [preferences, setPreferences] = useState(DEFAULT_PREFERENCES);
   const [adaptation, setAdaptation] = useState(null);
   const [proposal, setProposal] = useState(null);
+  const [contentFontFamily, setContentFontFamilyState] = useState(null);
+  const [capabilitiesTick, setCapabilitiesTick] = useState(0);
   const [systemFontScale, setSystemFontScale] = useState(1);
   const [systemReduceMotion, setSystemReduceMotion] = useState(false);
 
@@ -143,6 +150,30 @@ export function NaviAdaptationProvider({ children }) {
   const applyServerProfile = useCallback((profile) => {
     if (!profile) return;
 
+    // THE MEASURED PROFILE, WHICH USED TO BE READ AND THEN DROPPED.
+    //
+    // `/api/v1/profile/me` returns `capabilities` — the account's real
+    // measurements: reading_comfort, visual_zoom_reliance, motor_precision.
+    // Nothing here ever looked at them, and the `capabilities` memo below reads
+    // `getLastCapabilities()`, which only the mini-games and a UserState sync
+    // push ever fill. So on a signed-in account that had never played the games
+    // this session, the list was empty.
+    //
+    // Everything downstream degrades quietly on an empty list rather than
+    // failing: `presentationFor` returns fontFamily 'system', focusMode 'none'
+    // and no font-scale bump, and `page_adapter`'s prompt says "(aucune mesure
+    // — adapte prudemment)". The adaptation looked like it was working; it was
+    // simply working from nothing.
+    if (Array.isArray(profile.capabilities) && profile.capabilities.length) {
+      try {
+        getSharedNaviUserStateAgent()?.seedCapabilities?.(profile.capabilities);
+        setCapabilitiesTick((n) => n + 1);
+      } catch {
+        // Seeding is how the profile reaches the theme; a telemetry-side failure
+        // must not take the rest of the profile down with it.
+      }
+    }
+
     if (profile.preferences && Object.keys(profile.preferences).length) {
       const merged = { ...DEFAULT_PREFERENCES, ...profile.preferences };
       setPreferences(merged);
@@ -163,6 +194,7 @@ export function NaviAdaptationProvider({ children }) {
   const refreshProfile = useCallback(async () => {
     const profile = await naviApiSafeGet('/api/v1/profile/me');
     if (profile) applyServerProfile(profile);
+    setCapabilitiesTick((n) => n + 1);
     return profile;
   }, [applyServerProfile]);
 
@@ -277,15 +309,34 @@ export function NaviAdaptationProvider({ children }) {
       const local = deriveLocalAdaptation(capabilities);
       if (!local) return null;
 
+      try {
+        getSharedNaviUserStateAgent()?.seedCapabilities?.(capabilities);
+      } catch {
+        /* telemetry must not block adaptation */
+      }
+
       const merged = mergeAdaptations(local, null);
       setAdaptation(merged);
       await writeJson(ADAPTATION_KEY, merged);
+      setCapabilitiesTick((n) => n + 1);
       return merged;
     },
     []
   );
 
+  const setContentFontFamily = useCallback((fontKey) => {
+    setContentFontFamilyState(fontKey == null || fontKey === '' ? null : fontKey);
+  }, []);
+
   // --- tokens -------------------------------------------------------------------
+
+  const capabilities = useMemo(() => {
+    try {
+      return getSharedNaviUserStateAgent()?.getLastCapabilities?.() || [];
+    } catch {
+      return [];
+    }
+  }, [capabilitiesTick, adaptation]);
 
   const tokens = useMemo(
     () =>
@@ -295,8 +346,18 @@ export function NaviAdaptationProvider({ children }) {
         systemScheme,
         systemFontScale,
         systemReduceMotion,
+        capabilities,
+        contentFontFamily,
       }),
-    [adaptation, preferences, systemScheme, systemFontScale, systemReduceMotion]
+    [
+      adaptation,
+      preferences,
+      systemScheme,
+      systemFontScale,
+      systemReduceMotion,
+      capabilities,
+      contentFontFamily,
+    ]
   );
 
   /**
@@ -321,6 +382,7 @@ export function NaviAdaptationProvider({ children }) {
   const value = useMemo(
     () => ({
       tokens,
+      fonts: tokens.fonts,
       preferences,
       adaptation,
       proposal,
@@ -328,6 +390,9 @@ export function NaviAdaptationProvider({ children }) {
       respondToProposal,
       applyLocalAdaptation,
       refreshProfile,
+      setContentFontFamily,
+      contentFontFamily,
+      capabilitiesTick,
     }),
     [
       tokens,
@@ -338,6 +403,9 @@ export function NaviAdaptationProvider({ children }) {
       respondToProposal,
       applyLocalAdaptation,
       refreshProfile,
+      setContentFontFamily,
+      contentFontFamily,
+      capabilitiesTick,
     ]
   );
 

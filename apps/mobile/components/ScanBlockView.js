@@ -36,8 +36,9 @@ import {
 } from 'react-native';
 
 import { READING } from '@/constants/naviPalette';
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 
-const DYSLEXIA_STACK = 'Comic Sans MS';
+import { resolveNativeFontFamily } from '@/constants/accessibleFonts';
 
 const KIND_LABEL = {
   heading: 'Titre',
@@ -61,8 +62,12 @@ export default function ScanBlockView({
   onSpeak,
   speakingIndex = -1,
 }) {
+  const { tokens } = useNaviTheme();
   const palette = presentation?.theme === 'highContrast' ? READING.highContrast : READING;
-  const s = useMemo(() => makeStyles(presentation, palette), [presentation, palette]);
+  const s = useMemo(
+    () => makeStyles(presentation, palette, tokens.fontFamily),
+    [presentation, palette, tokens.fontFamily]
+  );
   const [open, setOpen] = useState(-1);
   const [frame, setFrame] = useState({ width: 0, height: 0 });
 
@@ -174,10 +179,10 @@ export default function ScanBlockView({
   );
 }
 
-function makeStyles(presentation = {}, palette) {
+function makeStyles(presentation = {}, palette, fontFamilyKey) {
   const base = 17 * (presentation.fontScale || 1);
   const line = presentation.lineHeight || 1.6;
-  const family = presentation.fontFamily === 'dyslexia' ? DYSLEXIA_STACK : undefined;
+  const family = resolveNativeFontFamily(fontFamilyKey ?? presentation.fontFamily);
   const tap = Math.max(44, presentation.minTouchTarget || 44);
 
   return StyleSheet.create({

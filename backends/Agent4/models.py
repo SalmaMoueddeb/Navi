@@ -91,6 +91,7 @@ class ProfileField(BaseModel):
 # Supported profile field names (requirement #4)
 SUPPORTED_PROFILE_FIELDS = [
     "font_scale",
+    "font_family",
     "contrast",
     "touch_target",
     "pacing",
