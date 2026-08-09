@@ -38,6 +38,7 @@ import {
   isNegativeConsent,
   normalizeConsent,
 } from '@/services/voice/voiceConsent';
+import * as speechQueue from '@/services/calculations/speechQueue';
 import { emitVoice } from '@/services/voice/voiceEvents';
 import rnVoiceEngine from '@/services/voice/rnVoiceEngine';
 import whisperEngine from '@/services/voice/whisperEngine';
@@ -121,6 +122,11 @@ function logVoice(event, detail = '') {
 class NaviVoiceService {
   constructor() {
     this.isSpeaking = false;
+    // WHAT NAVI STILL OWES THE USER. `isSpeaking` covers one utterance;
+    // this covers the whole floor, including the gap between two of them —
+    // which is when the microphone used to open onto Navi's own voice.
+    this._speech = speechQueue.createSpeechQueue();
+    this._draining = null;
     this.isEnabled = true;
     this.onSpeakStart = null;
     this.onSpeakEnd = null;
@@ -158,8 +164,11 @@ class NaviVoiceService {
     this._activationBusy = false;
     this._wakeMissLog = { text: '', at: 0 };
 
-    rnVoiceEngine.setSpeakingGate(() => this.isSpeaking);
-    whisperEngine.setSpeakingGate(() => this.isSpeaking);
+    // THE FLOOR, NOT THE UTTERANCE. Reading `isSpeaking` alone let the wake
+    // engine hear Navi between two queued sentences — the log shows
+    // `wake miss transcript=je tape`, which is Navi's own step narration.
+    rnVoiceEngine.setSpeakingGate(() => this.isSpeaking || this.hasFloor);
+    whisperEngine.setSpeakingGate(() => this.isSpeaking || this.hasFloor);
 
     if (whisperEngine.available) {
       whisperEngine.ensureReady().catch(() => {});
@@ -246,15 +255,79 @@ class NaviVoiceService {
   }
 
   // ── Parler (TTS Core) ────────────────────
+
+  /**
+   * Say this, after whatever Navi is already saying.
+   *
+   * THE LINE THAT USED TO BE HERE WAS `await this.stop()`, and it is why the
+   * assistant never finished a sentence. Three speakers exist — the chat reply,
+   * the agent's narration, the end-of-run summary — and each one killed the
+   * last. It also opened the microphone into Navi's own voice, because the gap
+   * between two cut-off utterances is a moment when `isSpeaking` is false.
+   *
+   * Now nothing Navi says interrupts anything else Navi says. Cutting in is an
+   * explicit act (`interrupt()`), and only the user performs it.
+   */
   async speak(text, options = {}) {
     const prefs = getVoicePreferences();
     if (prefs.voiceEnabled === false) return;
     if (!this.isEnabled || !text) return;
-    await this.stop();
-    await routeTtsToSpeaker();
+    // Do not stop() here — that would cancel queued utterances. Routing belongs
+    // on the utterance that actually plays (_speakNow).
 
+    const added = speechQueue.enqueue(this._speech, text, { source: speechQueue.SOURCE_NAVI });
+    this._speech = added.queue;
+    if (!added.accepted) return;
+    if (added.dropped.length) {
+      logVoice('speak', `queue_overflow dropped=${added.dropped.length}`);
+    }
+
+    // One drain at a time. A second caller adds to the queue and returns; the
+    // drain already running will reach it.
+    if (this._draining) return this._draining;
+    this._draining = this._drainSpeech().finally(() => {
+      this._draining = null;
+    });
+    return this._draining;
+  }
+
+  /** Say everything queued, in order, one at a time. */
+  async _drainSpeech() {
+    for (let guard = 0; guard < speechQueue.MAX_PENDING * 4; guard += 1) {
+      const started = speechQueue.begin(this._speech);
+      this._speech = started.queue;
+      if (!started.item) return;
+      try {
+        await this._speakNow(started.item.text);
+      } catch (err) {
+        logVoice('speak', `failed ${err?.message || err}`);
+      } finally {
+        this._speech = speechQueue.finish(this._speech);
+      }
+    }
+  }
+
+  /**
+   * The user cut in. Everything queued goes — see `speechQueue.interrupt`.
+   */
+  async interrupt() {
+    const cut = speechQueue.interrupt(this._speech);
+    this._speech = cut.queue;
+    if (cut.cancelled.length) {
+      logVoice('speak', `interrupted cancelled=${cut.cancelled.length}`);
+    }
+    await this.stop();
+  }
+
+  /** Does Navi still owe the user a sentence? Includes what is only queued. */
+  get hasFloor() {
+    return speechQueue.hasFloor(this._speech);
+  }
+
+  async _speakNow(text, options = {}) {
     this.isSpeaking = true;
     this._voiceSpeakStart();
+    await routeTtsToSpeaker();
 
     return new Promise((resolve) => {
       let settled = false;
@@ -297,23 +370,22 @@ class NaviVoiceService {
     }
   }
 
+  /**
+   * Wait until Navi has nothing left to say — not merely until this sentence ends.
+   *
+   * THE DISTINCTION IS THE WHOLE FIX FOR THE MICROPHONE. `isSpeaking` is false
+   * in the gap between two queued utterances, and the conversation loop calls
+   * this immediately before opening the mic. On the fnac.com session it opened
+   * in exactly that gap and transcribed « voici ce que j'ai trouvé sur Fnac » —
+   * Navi's own chat reply — as a user turn, which started a second agent run.
+   *
+   * Bounded: a TTS engine that never reports completion must not strand the
+   * conversation with a microphone that never opens again.
+   */
   async _waitUntilNotSpeaking() {
-    if (!this.isSpeaking) return;
-    await new Promise((resolve) => {
-      const prev = this.onSpeakEnd;
-      this.onSpeakEnd = () => {
-        prev?.();
-        this.onSpeakEnd = prev;
-        resolve();
-      };
-      // Safety: never hang forever if onSpeakEnd was already fired.
-      setTimeout(resolve, 60000);
-    });
-    // Drain if still flagged.
-    let spins = 0;
-    while (this.isSpeaking && spins < 100) {
+    const deadline = Date.now() + 60000;
+    while ((this.isSpeaking || this.hasFloor) && Date.now() < deadline) {
       await sleep(50);
-      spins += 1;
     }
   }
 

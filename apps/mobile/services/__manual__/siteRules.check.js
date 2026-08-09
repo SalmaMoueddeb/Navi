@@ -97,6 +97,16 @@ check('BrowserScreen captures feature map in parallel', () => {
   assert.ok(/Promise\.all\([\s\S]*captureClutterMap[\s\S]*captureFeatureMap/.test(browserSrc));
 });
 
+check('reinject skips mid-adapt and does not depend on overlapPairs', () => {
+  assert.ok(browserSrc.includes('if (isAdaptingRef.current) return'));
+  assert.ok(
+    /useEffect\(\(\) => \{[\s\S]*adaptFontScaleOffset, adaptFontFamily, adaptationOn/.test(
+      browserSrc
+    ),
+    'overlapPairs not in reinject deps'
+  );
+});
+
 const adaptSrc = fs.readFileSync(
   path.join(__dirname, '../NaviPageAdaptation.js'),
   'utf8'

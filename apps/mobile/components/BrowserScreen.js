@@ -31,6 +31,10 @@ import {
   ACTION_RESULT_CHANNEL,
   NAVI_AGENT_SCRIPT,
   SNAPSHOT_CHANNEL,
+  DEBUG_EVENT_CHANNEL,
+  DEBUG_TARGET_CHANNEL,
+  SORT_DOM_DEBUG_CHANNEL,
+  APPLY_BUTTON_DEBUG_CHANNEL,
   requestSnapshotJs,
 } from '@/components/webview/naviAgentScripts';
 import {
@@ -590,6 +594,16 @@ export default function BrowserScreen() {
       // live. Hand those off before the one-shot explain-page waiter sees them.
       if (agentRef.current?.handleMessage(payload)) return;
 
+      if (
+        payload.channel === DEBUG_EVENT_CHANNEL ||
+        payload.channel === DEBUG_TARGET_CHANNEL ||
+        payload.channel === SORT_DOM_DEBUG_CHANNEL ||
+        payload.channel === APPLY_BUTTON_DEBUG_CHANNEL
+      ) {
+        console.log(`[${payload.channel}]`, payload.data);
+        return;
+      }
+
       // A snapshot is only ever produced in response to a request this screen
       // made, so it is routed to whoever is waiting rather than broadcast.
       if (payload.channel === SNAPSHOT_CHANNEL) {
@@ -949,7 +963,12 @@ export default function BrowserScreen() {
         fontScale: scale,
       },
       {
-        overlapPairs: adaptOverlapPairs,
+        // Prefer mid-pipeline ack over stale state so model_merged gets dense
+        // caps without a post-adapt reinject (which cleared + auto-undid).
+        overlapPairs:
+          typeof pendingOverlapPairsRef.current === 'number'
+            ? pendingOverlapPairsRef.current
+            : adaptOverlapPairs,
         textSize: tokens.textSize,
         fontScale: tokens.fontScale,
       }
@@ -964,6 +983,9 @@ export default function BrowserScreen() {
   }, [tokens.fontFamily, capabilitiesTick]);
 
   const reinjectAdaptation = useCallback(() => {
+    // Mid-pipeline (instant_reading → model_merged): clear+reinject fights the
+    // injects and logs as undo_restored storms. User A+/A−/Police only.
+    if (isAdaptingRef.current) return;
     const payload = lastAdaptPayloadRef.current;
     if (!payload || !adaptationOnRef.current || !webViewRef.current) return;
     const presentation = {
@@ -988,10 +1010,14 @@ export default function BrowserScreen() {
     });
   }, [readingPresentation, adaptFontFamily, adaptOverlapPairs]);
 
+  // Overlap from page_ack must NOT reinject — that re-cleared after model_merged
+  // and re-triggered adapt_auto_undo in a loop. Dense-site caps use the overlap
+  // already stored when building the next user-driven reinject / Adapter pass.
   useEffect(() => {
     if (!adaptationOn) return;
+    if (isAdaptingRef.current) return;
     reinjectAdaptation();
-  }, [adaptFontScaleOffset, adaptFontFamily, adaptOverlapPairs, adaptationOn, reinjectAdaptation]);
+  }, [adaptFontScaleOffset, adaptFontFamily, adaptationOn, reinjectAdaptation]);
 
   const speakAdaptText = useCallback((text) => {
     const spoken = String(text || '').trim();
@@ -1168,6 +1194,21 @@ export default function BrowserScreen() {
       fontFamily: tokens.fontFamily,
       highContrast: !!tokens.highContrast,
     };
+    // Mirror buildAdaptationScript: Adapter reading floor / large text → Atkinson
+    // even when Compte Police says system (button label may still say Système).
+    let injectFontFamily = presentation.fontFamily || 'system';
+    if (
+      injectFontFamily === 'system' &&
+      (String(adaptTokens.textSize || '').toLowerCase() === 'large' ||
+        String(adaptTokens.textSize || '').toLowerCase() === 'xlarge' ||
+        Number(presentation.fontScale) >= 1.15)
+    ) {
+      injectFontFamily = 'atkinson';
+    }
+    const presentationForInject = {
+      ...presentation,
+      fontFamily: injectFontFamily,
+    };
     adaptLog('presentation', {
       fontScale: presentation.fontScale,
       effectiveFontScale: resolveReadingSettings(adaptTokens, presentation).fontScale,
@@ -1181,6 +1222,7 @@ export default function BrowserScreen() {
       // real French sites is the only place they can actually be judged — a
       // check can prove the rule fired, not that the page reads better for it.
       fontFamily: presentation.fontFamily,
+      injectFontFamily,
       focusMode: presentation.focusMode,
       linearize: presentation.linearize,
       theme: presentation.theme,
@@ -1188,7 +1230,16 @@ export default function BrowserScreen() {
 
     const injectAdaptation = (adaptation, label) => {
       const hides = adaptation?.elementsToHideSelectors || [];
-      const script = buildAdaptationScript(adaptation, adaptTokens, presentation);
+      // Rebuild presentation each inject so pending overlapPairs from page_ack
+      // feed dense-site caps on model_merged without a clear+reinject.
+      const livePresentation = {
+        ...readingPresentation(injectFontFamily),
+        speak: false,
+        speakOnFocus: false,
+        reduceMotion: true,
+        fontFamily: injectFontFamily,
+      };
+      const script = buildAdaptationScript(adaptation, adaptTokens, livePresentation);
       lastAdaptationScriptRef.current = script;
       lastAdaptPayloadRef.current = { adaptation, adaptTokens };
       if (!webViewRef.current) {
@@ -1206,7 +1257,7 @@ export default function BrowserScreen() {
       // which is exactly the flicker a reader with low reading_comfort should
       // not have to absorb. Idempotent, so the second injectAdaptation of this
       // flow costs nothing.
-      webViewRef.current.injectJavaScript(fontFaceJs(presentation.fontFamily));
+      webViewRef.current.injectJavaScript(fontFaceJs(injectFontFamily));
       webViewRef.current.injectJavaScript(script);
       webViewRef.current.injectJavaScript(NAVI_AGENT_SCRIPT);
       setAdaptationOn(true);

@@ -32,6 +32,10 @@ const MAX_ATTEMPTS_BEFORE_ASKING = 2;
 const CMP_COVER_RE =
   /cookie|consent|rgpd|gdpr|tarteaucitron|didomi|axeptio|onetrust|privacy|cmpbox|appconsent|usercentrics|qc-cmp/i;
 
+/** Accordion / facet panels that sit on top of sort controls (Boulanger). */
+const ACCORDION_COVER_RE =
+  /\bdetails\b|\bsummary\b|accordion|facets?-items|collapse|expander|disclosure/i;
+
 const COVERED_ASK =
   'Un élément cache le lien. Fermez le bandeau cookies ou la pub, ou indiquez lequel cliquer.';
 
@@ -55,6 +59,63 @@ function looksLikeCmpCover(result) {
     .filter(Boolean)
     .join(' ');
   return hay.length > 0 && CMP_COVER_RE.test(hay);
+}
+
+/**
+ * Facet accordion / <details> covering the real control (Boulanger Trier par).
+ */
+function looksLikeAccordionCover(result) {
+  const hay = [
+    result?.coveredBy,
+    result?.coveredBySelector,
+    result?.coveredByText,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return hay.length > 0 && ACCORDION_COVER_RE.test(hay);
+}
+
+/**
+ * Resolve the covering element's ref from the click result or snapshot.
+ */
+function resolveCovererRef(result, snapshot) {
+  if (result?.coveredByRef != null && String(result.coveredByRef).trim()) {
+    return String(result.coveredByRef).trim();
+  }
+  const selector = String(result?.coveredBySelector || '').trim();
+  const coverText = String(result?.coveredByText || '').trim().toLowerCase();
+  const elements = snapshot?.elements || [];
+  if (!elements.length) return null;
+
+  if (selector) {
+    const idMatch = selector.match(/#([A-Za-z][\w-]*)/);
+    if (idMatch) {
+      const id = idMatch[1].toLowerCase();
+      const byId = elements.find(
+        (el) =>
+          el &&
+          (String(el.id || '').toLowerCase() === id ||
+            String(el.selector || '').toLowerCase().includes(`#${id}`))
+      );
+      if (byId?.ref != null) return String(byId.ref);
+    }
+  }
+
+  if (coverText) {
+    const byText = elements.find((el) => {
+      if (!el) return false;
+      const tag = String(el.tag || '').toLowerCase();
+      if (tag !== 'details' && tag !== 'summary' && el.role !== 'button') return false;
+      const label = [el.label, el.name, el.ariaLabel]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+      return label && (label.includes(coverText.slice(0, 24)) || coverText.includes(label.slice(0, 24)));
+    });
+    if (byText?.ref != null) return String(byText.ref);
+  }
+
+  return null;
 }
 
 /**
@@ -136,10 +197,28 @@ function suggestRecovery(action, result, snapshot, context = {}) {
     };
   }
 
-  // SOMETHING IS ON TOP OF IT. First failure → screenshot. Second on the same
-  // action → dismiss CMP if we recognise it, else same-site navigate via href
-  // (one try), else ask clearly — never « Remplissez Chercher ».
+  // SOMETHING IS ON TOP OF IT.
+  // Accordion / <details> facets (Boulanger): collapse or scroll before vision —
+  // a screenshot of a closed sort menu does not open Trier par.
   if (result?.error === 'covered') {
+    if (looksLikeAccordionCover(result) && attemptCount < MAX_ATTEMPTS_BEFORE_ASKING) {
+      const covererRef = resolveCovererRef(result, snapshot);
+      if (covererRef && covererRef !== String(action?.ref || '')) {
+        return {
+          strategy: 'clear_coverer',
+          ref: covererRef,
+          reason: 'covered_by_accordion',
+        };
+      }
+      if (action?.ref) {
+        return {
+          strategy: 'scroll_to_target',
+          ref: String(action.ref),
+          reason: 'covered_by_accordion',
+        };
+      }
+    }
+
     if (attemptCount < MAX_ATTEMPTS_BEFORE_ASKING) {
       return {
         strategy: 'use_vision',
@@ -198,6 +277,8 @@ module.exports = {
   RETRY_WAIT_MS,
   MAX_ATTEMPTS_BEFORE_ASKING,
   looksLikeCmpCover,
+  looksLikeAccordionCover,
+  resolveCovererRef,
   sameSiteHttpHref,
   COVERED_ASK,
 };

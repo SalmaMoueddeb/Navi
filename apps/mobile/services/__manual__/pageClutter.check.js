@@ -143,6 +143,11 @@ check('a real address field is not an advert', () => {
   }
 });
 
+check('Fnac sticky promo overlays are known clutter', () => {
+  assert.ok(matchedBy({ tag: 'div', classes: ['f-sticky__promo'] }).length > 0);
+  assert.ok(matchedBy({ tag: 'div', classes: ['f-skipLinks'] }).length > 0);
+});
+
 check('a publication date is not a "pub-" advert', () => {
   // `.pub-date` and `.publication` are ordinary on a French news site.
   for (const el of [

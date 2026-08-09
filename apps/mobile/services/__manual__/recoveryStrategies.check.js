@@ -237,4 +237,46 @@ check('typing into something that is not a field re-plans, never asks', () => {
   assert.strictEqual(out && out.strategy, 'stale_ref');
 });
 
+check('covered by details accordion clears the coverer first', () => {
+  // Boulanger: Trier par sits under open "Famille de produits" <details>.
+  const out = suggestRecovery(
+    { type: 'click', ref: '13' },
+    {
+      ok: false,
+      error: 'covered',
+      coveredBy: 'details',
+      coveredBySelector: 'details#facets-items-0.facets-items__lvl1',
+      coveredByText: 'Famille de produit',
+      coveredByRef: '40',
+    },
+    {
+      url: 'https://www.boulanger.com/resultats?tr=aspirateur',
+      elements: [
+        { ref: '13', tag: 'button', label: 'Trier par' },
+        { ref: '40', tag: 'details', label: 'Famille de produits' },
+      ],
+    },
+    { history: [], attemptCount: 1 }
+  );
+  assert.strictEqual(out && out.strategy, 'clear_coverer');
+  assert.strictEqual(String(out.ref), '40');
+});
+
+check('covered by accordion without ref scrolls the target into view', () => {
+  const out = suggestRecovery(
+    { type: 'click', ref: '13' },
+    {
+      ok: false,
+      error: 'covered',
+      coveredBy: 'details',
+      coveredBySelector: 'details#facets-items-0',
+      coveredByText: 'Famille de produit',
+    },
+    { elements: [{ ref: '13', tag: 'button', label: 'Trier par' }] },
+    { history: [], attemptCount: 1 }
+  );
+  assert.strictEqual(out && out.strategy, 'scroll_to_target');
+  assert.strictEqual(String(out.ref), '13');
+});
+
 console.log(`\n${checks} checks passed`);

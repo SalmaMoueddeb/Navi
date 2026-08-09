@@ -30,14 +30,18 @@ const MAX_ELEMENTS_TO_SEND = 100;
  * @returns {Array<object>}
  */
 /** A control the task probably depends on, wherever it currently sits. */
-const SEARCH_RE = /recherch|search|chercher|query|q/i;
+const SEARCH_RE = /recherch|search|chercher|query|\bq\b/i;
+
+/** Sticky Boulanger filter sheet CTA — must survive the plan cap. */
+const APPLY_FILTER_RE =
+  /\b(afficher|voir)\s+(les?\s+)?\d+\s+r[eé]sultats?\b|\bappliquer\b|\bapply\b|\bshow\s+\d+\s+results?\b/i;
 
 /** Page furniture: real links that are never the answer to a task. */
 const CHROME_RE =
   /cookie|mentions? l[ée]gale|privacy|conditions? d|newsletter|plan du site|accessibilit/i;
 
 function textOf(el) {
-  return `${el.label || ''} ${el.placeholder || ''} ${el.name || ''} ${el.role || ''}`.trim();
+  return `${el.label || ''} ${el.placeholder || ''} ${el.name || ''} ${el.role || ''} ${el.className || ''}`.trim();
 }
 
 /**
@@ -50,11 +54,20 @@ function elementPlanScore(el) {
   if (!el || typeof el !== 'object') return -100;
   let score = 0;
   const text = textOf(el);
+  const tag = String(el.tag || '').toLowerCase();
+  const cls = String(el.className || '');
 
   // A search box is the one control whose absence stops a search task dead, so
   // it outranks visibility rather than competing with it.
   if (el.type === 'search' || el.role === 'searchbox') score += 60;
   else if (SEARCH_RE.test(text)) score += 45;
+
+  // Boulanger sticky « Afficher les N résultats » — without it the filter sheet
+  // never commits; must outrank ordinary viewport chrome.
+  if (APPLY_FILTER_RE.test(text) || /facets-popin__btn-search/.test(cls)) {
+    score += 55;
+  }
+  if (tag === 'bl-button' && APPLY_FILTER_RE.test(text)) score += 10;
 
   // Fields and buttons are how a page is operated; links are how it is read.
   if (el.tag === 'input' || el.tag === 'textarea' || el.tag === 'select') score += 25;

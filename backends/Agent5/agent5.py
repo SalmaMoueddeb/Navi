@@ -112,13 +112,17 @@ UNCERTAINTY_MARKERS = [
     "maybe", "i guess", "whatever works", "either is fine", "either one",
     "you decide", "you choose", "not certain", "hmm", "i'm not sure",
     "don't know which", "no preference",
-    # French
+    # French (formal)
     "je ne sais pas", "je sais pas", "aucune idee", "pas sur", "pas sure",
     "peut etre", "peut-etre", "je crois", "comme tu veux", "comme vous voulez",
     "ce que tu veux", "n'importe", "nimporte", "au choix", "tu decides",
     "vous decidez", "c'est toi qui vois", "je suis pas sur", "pas certain",
     "pas de preference", "ca m'est egal", "ca m'egal", "peu importe",
     "je ne sais pas trop", "sais pas",
+    # French (casual/text speak)
+    "chais pas", "j'sais pas", "jsais pas", "jsp", "sais po", "chep",
+    "aucune idea", "pas trop sur", "pas trop sure", "je c pa", "jcp",
+    "comme tu veu", "cmtv", "nimporte quoi", "osef", "jmen fiche",
 ]
 
 # After this many consecutive needs_clarification turns on the same topic,
@@ -679,6 +683,132 @@ def _remember_user_text(candidate: dict, user_text: str) -> dict:
     return candidate
 
 
+# Verbs that mean the request is a search, even when the model labelled it
+# `direct_navigation` because the sentence also said « va sur ».
+_COMPOUND_SEARCH_VERB_RE = re.compile(
+    r"\b(?:"
+    r"cherche(?:r)?"
+    r"|recherche(?:r)?"
+    r"|trouve(?:r)?\s+(?:un|une|des|moi|le|la|les)"
+    r"|search(?:\s+for)?"
+    r"|look\s+for"
+    r"|find(?:\s+me)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# A site (or brand) named in the same utterance — compound navigate+search.
+_COMPOUND_SITE_RE = re.compile(
+    r"\b(?:"
+    r"fnac|amazon|boulanger|decathlon|wikipedia|google|ebay|cdiscount|darty"
+    r"|mytek|webnet|med\.tn"
+    r")\b"
+    r"|\.(?:com|fr|tn|org|net|gouv)\b",
+    re.IGNORECASE,
+)
+
+
+def _promote_compound_search(result: dict, user_text: str) -> dict:
+    """
+    « Va sur fnac.com et chercher un PC gamer » is not a bare navigation.
+
+    THE BUG. Agent 5 often returns `direct_navigation` + empty `parameters` + a
+    lone `navigate` sub-goal for a compound sentence. Mobile `goalShape` then
+    early-exits with `done` / « est ouvert » and never searches. The extractors
+    below already know how to read the sentence — they were just never asked to
+    override a navigate-shaped classification.
+
+    WHAT THIS DOES. When the original utterance names a search verb AND a site:
+      - force `specific_task` / `search_general` (not `direct_navigation` alone)
+      - fill `parameters.query` from the original text when missing
+      - replace empty / navigate-only `sub_goals` with the derived multi-step list
+        whenever that list contains search / filter / sort
+    """
+    if not isinstance(result, dict) or result.get("status") != "feasible":
+        return result
+
+    original = str(
+        result.get("_user_text") or result.get("user_goal") or user_text or ""
+    ).strip()
+    if not original:
+        return result
+
+    lowered = _normalize(original)
+    if not _COMPOUND_SEARCH_VERB_RE.search(lowered):
+        return result
+
+    has_site = bool(result.get("target_site")) or bool(_COMPOUND_SITE_RE.search(lowered))
+    if not has_site:
+        return result
+
+    if result.get("intent_type") == "direct_navigation":
+        result["intent_type"] = "specific_task"
+
+    if not result.get("task_description") or result.get("task_description") not in KNOWN_TASK_TYPES:
+        result["task_description"] = "search_general"
+    elif result.get("task_description") not in (
+        "search_general",
+        "search_professional",
+        "compare_prices",
+        "buy_product",
+        "buy_backpack",
+    ):
+        # Keep transactional labels; otherwise prefer search_general for look+filter.
+        if any(m in lowered for m in _EXPLORATORY_MARKERS) and not any(
+            m in lowered for m in _TRANSACTIONAL_MARKERS
+        ):
+            result["task_description"] = "search_general"
+
+    params = result.get("parameters")
+    if not isinstance(params, dict):
+        params = {}
+        result["parameters"] = params
+
+    existing_query = params.get("query")
+    if not (isinstance(existing_query, str) and existing_query.strip()):
+        recovered = _extract_query(original)
+        if recovered:
+            params["query"] = recovered
+    else:
+        # Re-extract from the full sentence when the stored query still looks
+        # like a command ("chercher un PC…") or trails a conjunction.
+        cleaned = _extract_query(original)
+        if cleaned and _normalize(cleaned) != _normalize(existing_query):
+            raw_norm = _normalize(existing_query)
+            if (
+                raw_norm.startswith(("cherche", "recherche", "trouve", "search", "find"))
+                or raw_norm.endswith((" et", " puis"))
+                or len(cleaned) < len(existing_query.strip())
+            ):
+                params["query"] = cleaned
+
+    existing = result.get("sub_goals") if isinstance(result.get("sub_goals"), list) else []
+    actions = [
+        str(g.get("action") or "").strip().lower()
+        for g in existing
+        if isinstance(g, dict)
+    ]
+    derived = _derive_sub_goals(original)
+    derived_actions = {
+        str(g.get("action") or "").strip().lower()
+        for g in derived
+        if isinstance(g, dict)
+    }
+    rich = bool(derived_actions & {"search", "filter", "sort", "open_result"})
+    weak = (
+        not actions
+        or all(a == "navigate" for a in actions)
+        or ("search" not in actions and "filter" not in actions and "sort" not in actions)
+    )
+    if rich and weak:
+        result["sub_goals"] = derived
+
+    if not result.get("user_goal") and original:
+        result["user_goal"] = original[:500]
+
+    return result
+
+
 # Mots qui introduisent un terme de recherche. On retient l'amorce qui se termine
 # le plus loin, pour que « je veux chercher X » parte après « chercher ».
 _QUERY_LEAD_INS = [
@@ -729,6 +859,31 @@ _QUERY_EDGE_WORDS = {
 _QUERY_TAIL_CUTS = [
     " sur ", " dans ", " chez ", " via ", " depuis ", " on ", " at ", " from ",
 ]
+
+# CE QUI SUIT CES MOTS EST UNE AUTRE ÉTAPE, PAS LA SUITE DU TERME.
+#
+# Coupé sans condition, contrairement à `_QUERY_TAIL_CUTS` qui ne coupe que
+# devant une destination : « puis », « ensuite » et « et après » annoncent une
+# action supplémentaire, jamais un complément de nom.
+#
+# « va sur webnet.com et chercher ABC gamer puis filtrer selon le prix
+# croissant » donnait le terme « ABC gamer puis filtrer selon le prix crois » —
+# soit toute la fin de la phrase tapée dans le champ de recherche. Les étapes
+# suivantes sont déjà portées par `sub_goals` ; les laisser aussi dans `query`
+# les fait exécuter deux fois, dont une fois comme du texte.
+_QUERY_STEP_CUTS = [
+    " et puis ",
+    " puis ",
+    " ensuite ",
+    " et ensuite ",
+    " apres ",
+    " et apres ",
+    " then ",
+    " and then ",
+]
+
+# Trailing conjunctions left when a step cut ate the connective but not "et".
+_QUERY_TRAILING_CONJ = frozenset({"et", "puis", "ensuite", "then", "and"})
 
 # Formules qui tiennent la place d'un terme sans en être un.
 #
@@ -825,6 +980,22 @@ def _extract_query(text: str) -> Optional[str]:
     # « ... sur le prélèvement à la source » : le sujet EST le terme — ne pas
     # couper sur « sur » quand ce qui suit n'est pas un site.
     remainder_low = _normalize(remainder)
+
+    # LA PROCHAINE ÉTAPE N'EST PAS LA SUITE DU TERME.
+    #
+    # Coupé en premier et sans condition : « puis » ne peut pas introduire un
+    # complément de nom, alors que « sur » le peut (« le prélèvement à la
+    # source »). Le plus proche gagne, pour que « cherche X puis trie puis
+    # ouvre » ne garde que X.
+    earliest = None
+    for cut in _QUERY_STEP_CUTS:
+        at = remainder_low.find(cut)
+        if at != -1 and (earliest is None or at < earliest):
+            earliest = at
+    if earliest is not None and earliest > 0:
+        remainder = remainder[:earliest]
+        remainder_low = _normalize(remainder)
+
     for cut in _QUERY_TAIL_CUTS:
         at = remainder_low.find(cut)
         if at == -1:
@@ -852,6 +1023,8 @@ def _extract_query(text: str) -> Optional[str]:
     while words and _normalize(words[0]).strip("'") in _QUERY_EDGE_WORDS:
         words.pop(0)
     while words and _normalize(words[-1]).strip("'") in _QUERY_EDGE_WORDS:
+        words.pop()
+    while words and _normalize(words[-1]).strip("'") in _QUERY_TRAILING_CONJ:
         words.pop()
 
     query = " ".join(words).strip()
@@ -1013,6 +1186,18 @@ def _ensure_query(result: dict, user_text: str) -> dict:
     if not isinstance(result, dict) or result.get("status") != "feasible":
         return result
 
+    # THE SENTENCE THAT CARRIES THE TERM, WHICH ON A CONFIRMATION TURN IS NOT
+    # THIS ONE. When the user answers « oui », `user_text` IS « oui », and the
+    # extractor below does its job perfectly on the wrong input: it returns
+    # « oui », and `agentGuards.checkAction` then AUTHORISES the device to type
+    # it, because the guard permits exactly the values in `parameters`. The
+    # agent opens the shop and searches for "oui".
+    #
+    # `_finalize_pending` already keeps the original on `_user_text` for
+    # precisely this reason — it says so in a comment — but only
+    # `_ensure_goal_fields` read it, and that runs after this.
+    source_text = result.get("_user_text") or user_text
+
     # Search tasks always need a term. Shopping "buy_*" tasks that still look
     # like a product lookup also need one — otherwise the agent opens the shop
     # and has nothing it is allowed to type into the search box (Boulanger:
@@ -1034,7 +1219,7 @@ def _ensure_query(result: dict, user_text: str) -> dict:
     parameters = clean
 
     query = parameters.get("query")
-    user_goal = str(result.get("user_goal") or user_text or "").strip()
+    user_goal = str(result.get("user_goal") or source_text or "").strip()
     if isinstance(query, str) and query.strip():
         q = query.strip()
         # The model sometimes copies the whole sentence into `query`. Re-extract
@@ -1058,11 +1243,11 @@ def _ensure_query(result: dict, user_text: str) -> dict:
     # query. Keep those keys (they are typeable) and also mirror profession into
     # query when it is literally in the user's words — same provenance rule.
     profession = parameters.get("profession")
-    user_text = user_text or ""
+    source_text = source_text or ""
     if (
         isinstance(profession, str)
         and profession.strip()
-        and profession.strip().lower() in user_text.lower()
+        and profession.strip().lower() in source_text.lower()
     ):
         parameters["query"] = profession.strip()
         result["parameters"] = parameters
@@ -1081,7 +1266,7 @@ def _ensure_query(result: dict, user_text: str) -> dict:
     # `direct_navigation` parce qu'il y voit d'abord un domaine — se fier à
     # l'étiquette ici ferait perdre le mot « dentiste » que l'utilisateur a bel
     # et bien dit.
-    recovered = _extract_query(user_text)
+    recovered = _extract_query(source_text)
     if recovered:
         parameters["query"] = recovered
         result["parameters"] = parameters
@@ -1676,6 +1861,10 @@ class Agent5:
         # the extractors that may still rewrite `parameters` from it. Only ever
         # adds — a model that named its own steps keeps them.
         result = _ensure_goal_fields(result, user_text)
+        # Compound « va sur X et cherche Y »: after goal fields so a lone
+        # navigate sub-goal from the model can still be replaced by derived
+        # navigate+search(+filter) steps and a recovered query.
+        result = _promote_compound_search(result, user_text)
         result = self._ensure_site_and_confirmation(result, user_text)
 
         # validate through the schema either way, so a bad LLM response fails

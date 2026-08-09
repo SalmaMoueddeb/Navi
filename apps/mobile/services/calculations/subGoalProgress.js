@@ -65,7 +65,7 @@ function sameOrigin(url, site) {
 
 /** A URL that is a search / results page rather than a piece of content. */
 const SEARCH_URL_RE =
-  /[?&](q|query|search|s|k|text|recherche|search_query)=|\/search\/result|\/search|\/recherche|special:search|\/results\b/i;
+  /[?&](q|query|search|s|k|text|recherche|search_query)=|\/search\/result|\/searchresult|\/search|\/recherche|special:search|\/results\b|resultlist\.aspx/i;
 
 function looksLikeSearchUrl(url) {
   return SEARCH_URL_RE.test(String(url || ''));
@@ -87,6 +87,36 @@ function searchWasSubmitted(history) {
     if (entry.type === 'submit' || entry.searchSubmit === true) return true;
   }
   return false;
+}
+
+/**
+ * Does the search term show up where we landed?
+ *
+ * Compares loosely on purpose: a URL carries `PC+gamer` or `pc%20gamer`, a title
+ * carries « Résultats pour PC gamer ». Punctuation and case are noise here, and
+ * a term that survives a round trip through a query string is the same term.
+ *
+ * A single word of a multi-word term is enough — sites truncate, correct and
+ * re-order what they were given, and demanding the whole phrase would call a
+ * successful search a failure.
+ */
+function mentionsTerm(term, url, title) {
+  const flatten = (value) =>
+    decodeURIComponent(String(value || '').replace(/\+/g, ' '))
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ');
+
+  let haystack;
+  try {
+    haystack = `${flatten(url)} ${flatten(title)}`;
+  } catch {
+    // A malformed percent-escape throws in decodeURIComponent.
+    haystack = `${String(url || '')} ${String(title || '')}`.toLowerCase();
+  }
+
+  const words = flatten(term).split(' ').filter((word) => word.length >= 3);
+  if (!words.length) return true;
+  return words.some((word) => haystack.includes(word));
 }
 
 /** Agent 6's reading of the page, when there is one. */
@@ -140,7 +170,24 @@ function isStepComplete(goal, context) {
       ) {
         return true;
       }
-      return !!moved;
+      // THE PAGE MOVED — BUT DID IT MOVE TO THE SEARCH?
+      //
+      // `moved` alone marked a search done on fnac.com's store locator: the
+      // agent had clicked « Trouver mon magasin » (the labelled neighbour of an
+      // icon-only search box), typed "PC gamer" into the postcode field, and the
+      // URL had certainly changed. Both sub-goals completed and Navi announced
+      // « j'ai terminé ce que vous avez demandé » from that page.
+      //
+      // On a real search the term is at the destination —
+      // `…?Search=PC+gamer`, or « Résultats pour PC gamer » in the title. On a
+      // wrong turn it is nowhere. That is the narrow fact that separates them,
+      // and it costs nothing to check.
+      //
+      // A goal with no `what` keeps the old behaviour: there is no term to look
+      // for, so movement after a submit is the best evidence available.
+      const term = String(goal.what || '').trim();
+      if (!term) return !!moved;
+      return !!moved && mentionsTerm(term, afterUrl, context.afterTitle);
     }
 
     case 'open_result': {
@@ -156,14 +203,37 @@ function isStepComplete(goal, context) {
 
     case 'filter':
     case 'sort': {
-      if (state === 'results' || state === 'article') return true;
-      if (queryPart(beforeUrl) !== queryPart(afterUrl)) return true;
+      // Being on a results page is NOT enough — that used to mark filter/sort
+      // done the instant search landed, so « filtrer selon le prix » never ran.
+      // A query-string change only counts once we were ALREADY on results
+      // (sort params), not the navigate from home → SearchResult.
+      if (
+        looksLikeSearchUrl(beforeUrl) &&
+        queryPart(beforeUrl) !== queryPart(afterUrl)
+      ) {
+        return true;
+      }
       const before = Number(context.beforeElementCount);
       const after = Number(context.afterElementCount);
-      if (Number.isFinite(before) && Number.isFinite(after)) {
-        return Math.abs(after - before) >= 3;
+      if (
+        looksLikeSearchUrl(afterUrl) &&
+        Number.isFinite(before) &&
+        Number.isFinite(after) &&
+        Math.abs(after - before) >= 3
+      ) {
+        return true;
       }
-      return false;
+      const hist = context.history || [];
+      const sortClick = hist.some(
+        (step) =>
+          step &&
+          step.ok !== false &&
+          step.type === 'click' &&
+          /prix\s*croissant|prix\s*decroissant|moins\s*cher|plus\s*cher|trier du /i.test(
+            String(step.why || '')
+          )
+      );
+      return !!sortClick;
     }
 
     case 'fill': {

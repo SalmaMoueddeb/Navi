@@ -13,7 +13,7 @@ import { createMiniGamesSessionStore } from '@/services/MiniGamesSessionStore';
 import { submitUserTurn } from '@/services/NaviBrowserConversation';
 import { capabilitiesFromMiniGames } from '@/services/NaviCapabilitySync';
 import { getNaviContextManager } from '@/services/NaviContextManager';
-import { interpretCommand } from '@/services/naviIntentClassifier';
+import { interpretCommand, isCompoundBrowseUtterance } from '@/services/naviIntentClassifier';
 import { subscribeMiniGamesReplay } from '@/services/naviMiniGamesReplay';
 import naviNarrator from '@/services/NaviNarrator';
 import { claimAnonymousSync, startNaviSync } from '@/services/naviSyncClient';
@@ -392,7 +392,14 @@ function RootNavigator() {
           return;
         }
 
-        if (action?.type === 'navigate' && action.url) {
+        // Pure « va sur fnac.com » may shortcut. Compound « va sur … et chercher »
+        // must keep the full utterance — rewriting to « Va sur https://… » was
+        // dropping search/filter and early-exiting with « est ouvert ».
+        if (
+          action?.type === 'navigate' &&
+          action.url &&
+          !isCompoundBrowseUtterance(trimmed)
+        ) {
           const site = action.site || action.url;
           getNaviContextManager().switchSite(site, action.url);
           await naviVoice.speak(`J'ouvre ${site}`);
@@ -402,6 +409,19 @@ function RootNavigator() {
           });
           if (result?.started === 'handoff') router.push('/(tabs)/');
           return;
+        }
+
+        if (isCompoundBrowseUtterance(trimmed)) {
+          const siteMatch = trimmed.match(/\b([a-z0-9-]+\.(com|fr|net|org|io))\b/i);
+          const brand = /\bfnac\b/i.test(trimmed)
+            ? 'fnac.com'
+            : /\bboulanger\b/i.test(trimmed)
+              ? 'boulanger.com'
+              : null;
+          const domain = siteMatch?.[1]?.toLowerCase() || brand;
+          if (domain) {
+            getNaviContextManager().switchSite(domain, `https://${domain}`);
+          }
         }
 
         const result = await submitUserTurn(trimmed, {

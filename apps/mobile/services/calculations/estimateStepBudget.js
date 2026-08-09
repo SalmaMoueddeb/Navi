@@ -122,6 +122,13 @@ function typeableParams(agent5Output) {
   );
 }
 
+/** Free-text that still means "search something", even under direct_navigation. */
+const SEARCH_VERB_IN_GOAL_RE =
+  /\b(cherche(?:r)?|recherche(?:r)?|trouve(?:r)?|search|look\s+for|find)\b/i;
+
+const FILTER_IN_GOAL_RE =
+  /\b(filtre(?:r)?|trier?|selon\s+le\s+prix|prix\s+croissant|moins\s+cher)\b/i;
+
 /**
  * What kind of thing is being asked for?
  *
@@ -142,7 +149,36 @@ function goalShape(agent5Output) {
 
   // Nothing to do but arrive. Checked first: an explicit "va sur X" outranks
   // whatever task label was attached to it.
-  if (agent5Output.intent_type === 'direct_navigation' && params.length === 0) {
+  //
+  // BUT A SUB-GOAL OUTRANKS THE INTENT IN TURN, and that omission is what made
+  // « va sur le site web Fnac.com ET CHERCHER un PC gamer » open the shop and
+  // stop. `direct_navigation` was right about the first half of the sentence;
+  // the step list is the request describing itself, and it said `search`.
+  // `NaviBrowserAgent` acts on this verdict directly — 'navigate' means open
+  // the site and report success — so getting it wrong is not a budget being a
+  // little off, it is a task silently not performed.
+  //
+  // One sub-goal only: two or more already returned 'multi' above.
+  //
+  // FILET: when Agent 5 also dropped sub_goals / query, the user's own words
+  // still carry « chercher » — never early-exit navigate in that case.
+  const goals = usableSubGoals(agent5Output);
+  const onlyArriving = goals.length === 0 || goals[0].action === 'navigate';
+  const goalText = String(agent5Output.user_goal || '');
+  const goalImpliesSearch =
+    SEARCH_VERB_IN_GOAL_RE.test(goalText) ||
+    goals.some((g) => g.action === 'search' || g.action === 'filter' || g.action === 'sort');
+  if (
+    agent5Output.intent_type === 'direct_navigation' &&
+    params.length === 0 &&
+    onlyArriving
+  ) {
+    if (goalImpliesSearch) {
+      return FILTER_IN_GOAL_RE.test(goalText) ||
+        goals.some((g) => g.action === 'filter' || g.action === 'sort')
+        ? 'filtered_search'
+        : 'search';
+    }
     return 'navigate';
   }
 
