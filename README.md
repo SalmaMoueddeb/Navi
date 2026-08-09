@@ -1,6 +1,6 @@
 # Navi
 
-AI accessibility assistant — technology adapts to people, not the other way around.
+AI accessibility assistant — technology adapts to people, not the other way around.  
 
 ## Apps
 
