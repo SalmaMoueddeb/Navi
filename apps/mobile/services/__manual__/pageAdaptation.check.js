@@ -335,6 +335,46 @@ check('clearAdaptationJs removes media hold listeners', () => {
   assert.ok(undo.includes('delete player.__naviHold'));
 });
 
+check('the ribbon carries a close button the reader can actually hit', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(script.includes('data-navi-ribbon-close'), 'close button');
+  assert.ok(script.includes("close.setAttribute('aria-label'"), 'labelled for screen readers');
+  assert.ok(script.includes('width:44px!important;height:44px!important'), 'target size');
+  // The ribbon itself stays transparent to taps so it never eats a link under
+  // it — the button is the one child that takes them back.
+  assert.ok(script.includes('pointer-events:auto!important'), 'button takes taps');
+});
+
+check('THE DISMISSAL STICKS: no ribbon, and no band of empty page either', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  // The SPA re-hide pass and every A+ / A- re-injection call ensureRibbon.
+  assert.ok(script.includes('if (window.__naviRibbonDismissed) return;'), 'ensureRibbon guard');
+  assert.ok(script.includes('if (!ribbonOff) setImportant('), 'inline clearance guard');
+  // Clearance lives in the permanent stylesheet as !important, so removing the
+  // inline value alone would leave 2.75rem of nothing above the article.
+  assert.ok(
+    script.includes("'html:not([data-navi-ribbon-off]) body, '"),
+    'stylesheet clearance is scoped to a ribbon that exists'
+  );
+  const backgroundRule = script.includes(
+    "'body, #__next, #root, #app { background: ' + bg + ' !important; '"
+  );
+  assert.ok(backgroundRule, 'background rule still stands on its own');
+  assert.ok(
+    !/#app \{ background[^}]*padding-top/.test(script),
+    'clearance must not ride along with the background rule'
+  );
+});
+
+check('Retablir takes the dismissal marker but not the reader decision', () => {
+  const undo = clearAdaptationJs();
+  assert.ok(undo.includes("removeAttribute('data-navi-ribbon-off')"), 'marker cleared');
+  // Kept on purpose: this undo runs before every A+ / A- re-injection, and the
+  // re-injection re-stamps the marker from the flag.
+  assert.ok(!/__naviRibbonDismissed\s*=/.test(undo), 'the flag survives the undo');
+  assert.ok(!/delete\s+window\.__naviRibbonDismissed/.test(undo), 'the flag is not deleted');
+});
+
 check('faint pass handles leaf wrappers and fnac footer', () => {
   const script = buildAdaptationScript({}, { fontScale: 1 });
   assert.ok(script.includes('nodeVisibleText'), 'leaf text helper');

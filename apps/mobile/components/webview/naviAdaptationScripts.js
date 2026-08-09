@@ -578,6 +578,12 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         // they are more reliably than any heuristic could guess.
         document.addEventListener('click', function(ev) {
           if (typeof naviGetFocusUnit !== 'function') return;
+          // The bandeau is Navi's own chrome, not page content. Without this the
+          // close button would be lifted as a focus unit a moment before it
+          // removes itself, leaving the focus on a node no longer in the page.
+          try {
+            if (ev.target && ev.target.closest && ev.target.closest('#navi-adapt-ribbon')) return;
+          } catch (eOwnChrome) {}
           var el = naviGetFocusUnit(ev.target, granularity);
           if (el && el !== document.body && el !== document.documentElement) {
             var isFocusable = false;
@@ -609,26 +615,98 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       } catch (e) {}
     }
 
+    /**
+     * Take the bandeau away for good on this page.
+     *
+     * Three things have to go together, or the reader gets half a dismissal:
+     * the node itself, the inline clearance on body, and the same clearance in
+     * the permanent stylesheet — that one is !important, so removing the inline
+     * value alone would leave the strip of empty space the ribbon used to fill.
+     * The flag on window is what makes it stick: A+ / A- re-inject the whole
+     * adaptation, and without it the ribbon would come back on the next tap.
+     */
+    function dismissRibbon(ev) {
+      try {
+        if (ev) {
+          if (ev.preventDefault) ev.preventDefault();
+          if (ev.stopPropagation) ev.stopPropagation();
+        }
+      } catch (eEv) {}
+      try {
+        window.__naviRibbonDismissed = true;
+        try {
+          if (document.documentElement) {
+            document.documentElement.setAttribute('data-navi-ribbon-off', '1');
+          }
+        } catch (eAttr) {}
+        if (document.body) restorePrev(document.body, 'padding-top');
+        var node = document.getElementById('navi-adapt-ribbon');
+        if (node && node.parentNode) node.parentNode.removeChild(node);
+        try { console.log('[navi-adapt] ribbon_dismissed'); } catch (eLog) {}
+      } catch (eDismiss) {}
+    }
+
     function ensureRibbon() {
       try {
+        if (window.__naviRibbonDismissed) return;
         var ribbon = document.getElementById('navi-adapt-ribbon');
         if (!ribbon) {
           ribbon = document.createElement('div');
           ribbon.id = 'navi-adapt-ribbon';
           (document.documentElement || document.body).appendChild(ribbon);
         }
-        ribbon.textContent = high
-          ? 'Navi — grand texte, contraste, sans animation'
-          : 'Navi — grand texte, couleurs, sans animation';
         ribbon.setAttribute(
           'style',
           'position:fixed!important;top:0!important;left:0!important;right:0!important;' +
             'z-index:2147483647!important;background:' + a.colours.accent + '!important;' +
           'color:' + a.colours.onAccent + '!important;' +
-            'padding:10px 14px!important;text-align:center!important;font-size:15px!important;' +
+            'display:flex!important;align-items:center!important;' +
+            'padding:2px 4px 2px 14px!important;min-height:44px!important;box-sizing:border-box!important;' +
+            'text-align:center!important;font-size:15px!important;' +
             'font-family:sans-serif!important;line-height:1.3!important;pointer-events:none!important;'
         );
         ribbon.setAttribute('data-navi-adapted', '1');
+
+        var label = ribbon.querySelector('[data-navi-ribbon-label]');
+        if (!label) {
+          ribbon.textContent = '';
+          label = document.createElement('span');
+          label.setAttribute('data-navi-ribbon-label', '1');
+          ribbon.appendChild(label);
+        }
+        label.textContent = high
+          ? 'Navi — grand texte, contraste, sans animation'
+          : 'Navi — grand texte, couleurs, sans animation';
+        label.setAttribute(
+          'style',
+          'flex:1 1 auto!important;text-align:center!important;color:inherit!important;' +
+            'font:inherit!important;'
+        );
+
+        // 44x44 and pointer-events back on for this one child: the ribbon has
+        // to stay transparent to taps so it never steals a link underneath it,
+        // and a close affordance smaller than the target size is exactly the
+        // thing this whole feature exists to stop shipping.
+        var close = ribbon.querySelector('[data-navi-ribbon-close]');
+        if (!close) {
+          close = document.createElement('button');
+          close.setAttribute('type', 'button');
+          close.setAttribute('data-navi-ribbon-close', '1');
+          close.textContent = '\\u00D7';
+          close.addEventListener('click', dismissRibbon, true);
+          ribbon.appendChild(close);
+        }
+        close.setAttribute('aria-label', 'Masquer le bandeau Navi');
+        close.setAttribute('title', 'Masquer le bandeau Navi');
+        close.setAttribute(
+          'style',
+          'flex:0 0 auto!important;width:44px!important;height:44px!important;' +
+            'display:flex!important;align-items:center!important;justify-content:center!important;' +
+            'background:transparent!important;border:0!important;border-radius:8px!important;' +
+            'color:' + a.colours.onAccent + '!important;font-size:26px!important;line-height:1!important;' +
+            'font-family:sans-serif!important;padding:0!important;margin:0!important;' +
+            'cursor:pointer!important;pointer-events:auto!important;'
+        );
       } catch (ribbonErr) {}
     }
 
@@ -758,11 +836,19 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       // still blew up fixed-height navs and cards.
       setImportant(root, 'font-size', Math.round(a.fontScale * 100) + '%');
       setImportant(root, 'background', bg);
+      // A dismissal outlives the injection that drew the ribbon — A+ / A- clear
+      // and re-inject everything, and the reader who closed the bandeau did not
+      // ask for it back. Re-stamping the marker here is what keeps the permanent
+      // stylesheet from re-adding the clearance for a ribbon that is not there.
+      var ribbonOff = !!window.__naviRibbonDismissed;
+      if (ribbonOff) {
+        try { root.setAttribute('data-navi-ribbon-off', '1'); } catch (eOff) {}
+      }
       if (body) {
         setImportant(body, 'background', bg);
         setImportant(body, 'background-color', bg);
         if (a.useDyslexiaFont) setImportant(body, 'font-family', a.readingFontStack || a.dyslexiaFont);
-        setImportant(body, 'padding-top', '2.75rem');
+        if (!ribbonOff) setImportant(body, 'padding-top', '2.75rem');
         if (high) setImportant(body, 'filter', 'none');
       }
 
@@ -1254,7 +1340,17 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         cssChunks.push(
           'body, #__next, #root, #app { background: ' + bg + ' !important; ' +
           (a.useDyslexiaFont ? 'font-family: ' + a.dyslexiaFont + ' !important; ' : '') +
-          'padding-top: 2.75rem !important; }'
+          '}'
+        );
+        // Clearance for the ribbon, and ONLY while the ribbon is on screen.
+        // Closing it sets data-navi-ribbon-off on html; kept in the same rule as
+        // the background, this !important padding would survive the dismissal
+        // and leave a 44px band of empty page above the article.
+        cssChunks.push(
+          'html:not([data-navi-ribbon-off]) body, ' +
+          'html:not([data-navi-ribbon-off]) #__next, ' +
+          'html:not([data-navi-ribbon-off]) #root, ' +
+          'html:not([data-navi-ribbon-off]) #app { padding-top: 2.75rem !important; }'
         );
         // THE WHOLE PAGE, NOT ONLY body AND THE READING COLUMN.
         //
@@ -1538,6 +1634,16 @@ export function clearAdaptationJs() {
 
   var ribbon = document.getElementById('navi-adapt-ribbon');
   if (ribbon && ribbon.parentNode) ribbon.parentNode.removeChild(ribbon);
+
+  // The dismissal marker is ours, so it goes with the rest of the adaptation.
+  // window.__naviRibbonDismissed deliberately stays: this same undo runs before
+  // every A+ / A- re-injection, and the re-injection re-stamps the marker from
+  // that flag. Clearing it here would hand the reader back a ribbon they closed.
+  try {
+    if (document.documentElement) {
+      document.documentElement.removeAttribute('data-navi-ribbon-off');
+    }
+  } catch (eRibbonOff) {}
 
   var marked = document.querySelectorAll('[data-navi-adapted], [data-navi-prev]');
   for (var i = 0; i < marked.length; i++) {
