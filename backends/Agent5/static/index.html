@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Agent 5 — Test Console</title>
+<style>
+  :root{
+    --bg: #0b0e14;
+    --panel: #11151d;
+    --panel-2: #161b25;
+    --border: #232a38;
+    --text: #e7e9ee;
+    --text-dim: #8a92a3;
+    --accent: #6c63ff;
+    --amber: #e8a33d;
+    --green: #3ecf8e;
+    --red: #ef5b5b;
+    --mono: "JetBrains Mono", "SF Mono", Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  }
+  *{ box-sizing: border-box; }
+  html,body{ height:100%; margin:0; }
+  body{
+    background: var(--bg); color: var(--text); font-family: var(--sans);
+    display:flex; flex-direction:column;
+  }
+  header{
+    padding: 12px 20px; border-bottom: 1px solid var(--border);
+    display:flex; align-items:center; gap:10px; flex-shrink:0;
+  }
+  header .dot{ width:9px; height:9px; border-radius:50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+  header .dot.off{ background: var(--red); box-shadow: 0 0 8px var(--red); }
+  header h1{ font-size: 14px; font-weight: 600; margin: 0; }
+  header .sub{ color: var(--text-dim); font-size: 12px; font-family: var(--mono); }
+  header .status-text{ margin-left:auto; font-family: var(--mono); font-size: 11px; color: var(--text-dim); }
+
+  main{ flex:1; display:grid; grid-template-columns: 1.1fr 0.7fr 1fr; min-height:0; }
+  @media (max-width: 1000px){ main{ grid-template-columns: 1fr; } #profile-col, #inspector{ border-top:1px solid var(--border); } }
+
+  /* ---- chat column ---- */
+  #chat-col{ display:flex; flex-direction:column; min-height:0; border-right: 1px solid var(--border); }
+  #log{ flex:1; overflow-y:auto; padding: 18px; display:flex; flex-direction:column; gap:12px; }
+  .msg{ max-width: 85%; padding: 9px 13px; border-radius: 10px; font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; }
+  .msg.user{ align-self:flex-end; background: var(--accent); color: white; border-bottom-right-radius: 3px; }
+  .msg.agent{ align-self:flex-start; background: var(--panel-2); border: 1px solid var(--border); border-bottom-left-radius: 3px; }
+  .msg.system{ align-self:center; color: var(--text-dim); font-family: var(--mono); font-size: 11.5px; border: 1px dashed var(--border); }
+  .msg .options{ margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); display:flex; flex-wrap:wrap; gap:6px; }
+  .opt-btn{ background: var(--panel); border: 1px solid var(--border); color: var(--text); padding: 5px 9px; border-radius: 7px; font-size: 12px; cursor: pointer; }
+  .opt-btn:hover{ border-color: var(--accent); color: var(--accent); }
+
+  #composer{ display:flex; gap:8px; padding: 12px 18px; border-top: 1px solid var(--border); flex-shrink:0; }
+  #composer input{ flex:1; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 10px 13px; border-radius: 8px; font-size: 13.5px; outline:none; }
+  #composer input:focus{ border-color: var(--accent); }
+  #composer button{ background: var(--accent); color: white; border: none; padding: 0 16px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor:pointer; }
+  #composer button:disabled{ opacity:.5; cursor:default; }
+  #composer button.reset{ background: transparent; border: 1px solid var(--border); color: var(--text-dim); }
+
+  /* ---- profile column ---- */
+  #profile-col{ padding: 16px; border-right: 1px solid var(--border); overflow-y:auto; }
+  #profile-col h2, #inspector h2{ font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--text-dim); margin: 0 0 10px 0; }
+  #profile-col label{ display:block; font-size: 11px; color: var(--text-dim); margin: 12px 0 5px; text-transform:uppercase; letter-spacing:.05em; }
+  #profile-col select, #profile-col textarea{
+    width:100%; background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    border-radius: 7px; padding: 8px; font-family: var(--mono); font-size: 12px; outline:none;
+  }
+  #profile-col textarea{ min-height: 140px; resize: vertical; }
+  #profile-col select:focus, #profile-col textarea:focus{ border-color: var(--accent); }
+  #profile-error{ color: var(--red); font-size: 11px; margin-top:4px; min-height: 14px; font-family: var(--mono); }
+  .hint{ color: var(--text-dim); font-size: 11px; margin-top: 4px; line-height:1.5; }
+
+  /* ---- inspector column ---- */
+  #inspector{ padding: 16px; overflow-y:auto; font-family: var(--mono); font-size: 12.5px; }
+  .field{ margin-bottom: 14px; }
+  .field .label{ color: var(--text-dim); font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; margin-bottom: 4px; font-family: var(--sans); }
+  .badge{ display:inline-block; padding: 3px 9px; border-radius: 5px; font-size: 11.5px; font-weight: 600; border: 1px solid; }
+  .badge.feasible{ color: var(--green); border-color: var(--green); background: rgba(62,207,142,.08); }
+  .badge.needs_clarification{ color: var(--amber); border-color: var(--amber); background: rgba(232,163,61,.08); }
+  .badge.infeasible{ color: var(--red); border-color: var(--red); background: rgba(239,91,91,.08); }
+  .badge.neutral{ color: var(--text-dim); border-color: var(--border); }
+  .bar-track{ background: var(--panel-2); border-radius: 4px; height: 6px; overflow:hidden; margin-top:4px; }
+  .bar-fill{ height: 100%; background: var(--accent); }
+  pre.json-block{ background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 10px; margin: 0; white-space: pre-wrap; word-break: break-word; color: #b8c4d9; max-height: 260px; overflow-y:auto; }
+  ul.plain{ margin: 4px 0 0 0; padding-left: 18px; }
+  ul.plain li{ margin-bottom: 3px; }
+  .empty{ color: var(--text-dim); font-style: italic; }
+  .chip-row{ display:flex; flex-wrap:wrap; gap:6px; margin-top:4px; }
+  .chip{ background: var(--panel-2); border: 1px solid var(--border); border-radius: 5px; padding: 3px 8px; font-size: 11px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="dot" id="status-dot"></div>
+  <h1>Agent 5</h1>
+  <span class="sub">test console — v2</span>
+  <span class="status-text" id="status-text">checking server…</span>
+</header>
+
+<main>
+  <section id="chat-col">
+    <div id="log">
+      <div class="msg system">Type a message to start the conversation with Agent 5.</div>
+    </div>
+    <div id="composer">
+      <input id="input" type="text" placeholder="e.g. I want to buy a backpack" autocomplete="off" />
+      <button id="send">Send</button>
+      <button id="reset" class="reset" title="Clear conversation">Reset</button>
+    </div>
+  </section>
+
+  <section id="profile-col">
+    <h2>Request context</h2>
+    <label for="modality">Output modality</label>
+    <select id="modality">
+      <option value="text">text</option>
+      <option value="voice">voice</option>
+    </select>
+    <div class="hint">Affects phrasing/length of message_for_user and how many proposed_options come back (see SYSTEM_PROMPT).</div>
+
+    <label for="profile">User profile (JSON)</label>
+    <textarea id="profile" spellcheck="false">{
+  "conditions": []
+}</textarea>
+    <div id="profile-error"></div>
+    <div class="hint">Sent as-is on every turn. Must be valid JSON — falls back to <code>{}</code> if left empty.</div>
+  </section>
+
+  <aside id="inspector">
+    <h2>Agent5Output</h2>
+    <div id="fields">
+      <div class="empty">Send a message to see the agent's structured output here.</div>
+    </div>
+  </aside>
+</main>
+
+<script>
+const log = document.getElementById('log');
+const input = document.getElementById('input');
+const sendBtn = document.getElementById('send');
+const resetBtn = document.getElementById('reset');
+const fields = document.getElementById('fields');
+const statusDot = document.getElementById('status-dot');
+const statusText = document.getElementById('status-text');
+const modalitySelect = document.getElementById('modality');
+const profileTextarea = document.getElementById('profile');
+const profileError = document.getElementById('profile-error');
+
+function addMsg(role, text){
+  const div = document.createElement('div');
+  div.className = 'msg ' + role;
+  div.textContent = text;
+  log.appendChild(div);
+  log.scrollTop = log.scrollHeight;
+  return div;
+}
+
+function addOptions(container, options){
+  if(!options || options.length === 0) return;
+  const box = document.createElement('div');
+  box.className = 'options';
+  options.forEach(opt => {
+    const btn = document.createElement('button');
+    btn.className = 'opt-btn';
+    btn.textContent = opt;
+    btn.onclick = () => { input.value = opt; input.focus(); };
+    box.appendChild(btn);
+  });
+  container.appendChild(box);
+}
+
+function badgeClass(status){
+  return ['feasible','needs_clarification','infeasible'].includes(status) ? status : 'neutral';
+}
+
+function readProfile(){
+  const raw = profileTextarea.value.trim();
+  if(!raw){ profileError.textContent = ''; return {}; }
+  try{
+    const parsed = JSON.parse(raw);
+    profileError.textContent = '';
+    return parsed;
+  } catch(e){
+    profileError.textContent = 'Invalid JSON — sending {} instead.';
+    return {};
+  }
+}
+
+function renderInspector(data){
+  fields.innerHTML = '';
+
+  const statusField = document.createElement('div');
+  statusField.className = 'field';
+  statusField.innerHTML = `
+    <div class="label">status / intent_type</div>
+    <span class="badge ${badgeClass(data.status)}">${data.status}</span>
+    <span class="badge neutral" style="margin-left:6px">${data.intent_type}</span>
+  `;
+  fields.appendChild(statusField);
+
+  const confField = document.createElement('div');
+  confField.className = 'field';
+  const pct = Math.round((data.confidence || 0) * 100);
+  confField.innerHTML = `
+    <div class="label">confidence</div>
+    <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+    <div style="color:var(--text-dim); margin-top:2px;">${pct}%</div>
+  `;
+  fields.appendChild(confField);
+
+  const siteField = document.createElement('div');
+  siteField.className = 'field';
+  siteField.innerHTML = `<div class="label">target_site</div>${data.target_site ? `<div>${data.target_site}</div>` : '<div class="empty">null</div>'}`;
+  fields.appendChild(siteField);
+
+  const taskField = document.createElement('div');
+  taskField.className = 'field';
+  taskField.innerHTML = `<div class="label">task_description</div>${data.task_description ? `<div>${data.task_description}</div>` : '<div class="empty">null</div>'}`;
+  fields.appendChild(taskField);
+
+  const paramsField = document.createElement('div');
+  paramsField.className = 'field';
+  const paramKeys = Object.keys(data.parameters || {});
+  paramsField.innerHTML = `<div class="label">parameters</div>` + (
+    paramKeys.length
+      ? `<div class="chip-row">${paramKeys.map(k => `<span class="chip">${k}: ${data.parameters[k]}</span>`).join('')}</div>`
+      : `<div class="empty">{}</div>`
+  );
+  fields.appendChild(paramsField);
+
+  const optsField = document.createElement('div');
+  optsField.className = 'field';
+  optsField.innerHTML = `<div class="label">proposed_options</div>` + (
+    (data.proposed_options || []).length
+      ? `<ul class="plain">${data.proposed_options.map(o => `<li>${o}</li>`).join('')}</ul>`
+      : `<div class="empty">none</div>`
+  );
+  fields.appendChild(optsField);
+
+  const rawField = document.createElement('div');
+  rawField.className = 'field';
+  rawField.innerHTML = `<div class="label">Full JSON</div><pre class="json-block">${JSON.stringify(data, null, 2)}</pre>`;
+  fields.appendChild(rawField);
+}
+
+async function checkStatus(){
+  try{
+    const res = await fetch('/api/status');
+    if(!res.ok) throw new Error();
+    const data = await res.json();
+    statusDot.classList.remove('off');
+    statusText.textContent = `connected — ${data.mode} mode`;
+  } catch(e){
+    statusDot.classList.add('off');
+    statusText.textContent = 'server unreachable';
+  }
+}
+
+async function sendMessage(){
+  const text = input.value.trim();
+  if(!text) return;
+  input.value = '';
+  sendBtn.disabled = true;
+
+  addMsg('user', text);
+  const thinking = addMsg('system', 'Agent 5 is thinking…');
+
+  try{
+    const res = await fetch('/api/message', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        user_text: text,
+        profile: readProfile(),
+        output_modality: modalitySelect.value
+      })
+    });
+    thinking.remove();
+    const body = await res.json();
+
+    if(!res.ok){
+      addMsg('system', `Error (${res.status}) — ${body.error || 'see server logs'}`);
+      return;
+    }
+
+    const data = body.result;
+    if(data.message_for_user){
+      const agentDiv = addMsg('agent', data.message_for_user);
+      addOptions(agentDiv, data.proposed_options);
+    } else {
+      addMsg('agent', `[${data.status}] ${data.intent_type}` + (data.target_site ? ` → ${data.target_site}` : '') + (data.task_description ? ` → ${data.task_description}` : ''));
+    }
+    renderInspector(data);
+  } catch(err){
+    thinking.remove();
+    addMsg('system', 'Could not reach the server. Is server.py still running?');
+    statusDot.classList.add('off');
+    statusText.textContent = 'server unreachable';
+  } finally {
+    sendBtn.disabled = false;
+    input.focus();
+  }
+}
+
+sendBtn.addEventListener('click', sendMessage);
+input.addEventListener('keydown', e => { if(e.key === 'Enter') sendMessage(); });
+resetBtn.addEventListener('click', async () => {
+  await fetch('/api/reset', { method: 'POST' });
+  log.innerHTML = '<div class="msg system">Conversation reset.</div>';
+  fields.innerHTML = '<div class="empty">Send a message to see the agent\'s structured output here.</div>';
+});
+
+checkStatus();
+setInterval(checkStatus, 15000);
+input.focus();
+</script>
+
+</body>
+</html>

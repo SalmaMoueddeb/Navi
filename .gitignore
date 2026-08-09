@@ -18,3 +18,17 @@ dist/
 .env*.local
 .env
 
+# Expo
+.expo/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python virtual environments
+backends/venv/
+venv/
+.venv/
+env/
+

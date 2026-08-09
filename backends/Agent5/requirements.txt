@@ -1,0 +1,7 @@
+python-dotenv>=1.0.0
+anthropic>=0.34.0
+mistralai>=1.0.0
+requests>=2.31.0
+
+# dev / test only (offline tests don't need an API key)
+pytest>=8.0.0

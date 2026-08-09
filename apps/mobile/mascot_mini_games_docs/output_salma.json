@@ -1,0 +1,138 @@
+{
+  "sessionId": "a627ba7c-e59c-4e77-9151-b2254fe81a4d",
+  "userId": "16d14f92-523f-4da1-8107-87cd77bc60c4",
+  "startedAt": 1785316533133,
+  "completedAt": 1785316791165,
+  "games": [
+    {
+      "gameId": "follow-path",
+      "gameName": "Suis le chemin",
+      "timestamp": 1785316599085,
+      "completed": true,
+      "skipped": false,
+      "duration": 35098,
+      "data": {
+        "dragPrecision": 0.6941543467570434,
+        "movementSmoothness": 0.8971556410192184,
+        "tremorDetected": false,
+        "deviationSamples": [
+          10.187261599642936,
+          1.6409389509552077,
+          0.7927809247323684,
+          4.452017631246268,
+          10.687008267896239,
+          34.22647680424119,
+          6.03609038920861,
+          16.754873409078886,
+          11.644584465600872,
+          7.511133759469173,
+          17.47592449298865,
+          14.841424687196403
+        ],
+        "correctionsCount": 4,
+        "sensorType": "touch"
+      }
+    },
+    {
+      "gameId": "reading-challenge",
+      "gameName": "Défi de lecture",
+      "timestamp": 1785316720494,
+      "completed": true,
+      "skipped": false,
+      "duration": 121391,
+      "data": {
+        "readingComfortScore": 0.17268333333333333,
+        "avgReadTime": 21.924333333333333,
+        "avgHesitation": 5.879666666666666,
+        "accuracy": 0.3333333333333333,
+        "roundsCompleted": 3,
+        "perRoundSamples": [
+          {
+            "readTime": 30.597,
+            "hesitation": 6.124,
+            "correct": false,
+            "wordCount": 13
+          },
+          {
+            "readTime": 15.849,
+            "hesitation": 10.668,
+            "correct": true,
+            "wordCount": 20
+          },
+          {
+            "readTime": 19.327,
+            "hesitation": 0.847,
+            "correct": false,
+            "wordCount": 30
+          }
+        ],
+        "sensorType": "timer+tap"
+      }
+    },
+    {
+      "gameId": "pattern-detective",
+      "gameName": "Détective de motifs",
+      "timestamp": 1785316758533,
+      "completed": true,
+      "skipped": false,
+      "duration": 38022,
+      "data": {
+        "detailProcessingAffinity": 0.5641327623126339,
+        "avgTimeToFind": 5.603999999999999,
+        "foundRatio": 1,
+        "missesCount": 24,
+        "decoyHitCount": 1,
+        "roundsCompleted": 4,
+        "perRoundSamples": [
+          {
+            "shape": "triangle",
+            "findTime": 9.837,
+            "misses": 10,
+            "found": true
+          },
+          {
+            "shape": "parallelogram",
+            "findTime": 6.046,
+            "misses": 5,
+            "found": true,
+            "decoyHit": true
+          },
+          {
+            "shape": "star",
+            "findTime": 5.511,
+            "misses": 9,
+            "found": true
+          },
+          {
+            "shape": "pentagon",
+            "findTime": 1.022,
+            "misses": 0,
+            "found": true
+          }
+        ],
+        "sensorType": "tap"
+      }
+    },
+    {
+      "gameId": "tilt-labyrinth",
+      "gameName": "Labyrinthe à bascule",
+      "timestamp": 1785316791165,
+      "completed": true,
+      "skipped": false,
+      "duration": 32613,
+      "data": {
+        "onPathRatio": 0.4857667584940312,
+        "correctionFrequency": 0.9493384826518612,
+        "reactionLatency": 0.030753293462274168,
+        "velocityVariance": 35.28021916137628,
+        "performanceDriftOverTime": -0.28188410685375065,
+        "fatigueFlag": true,
+        "tremorDetected": true,
+        "tremorAmplitude": 8.458,
+        "tremorFrequencyHz": 5.5,
+        "inputMode": "tilt",
+        "sensorType": "accelerometer"
+      }
+    }
+  ]
+}

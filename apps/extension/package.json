@@ -1,0 +1,54 @@
+{
+  "name": "navi-extension",
+  "displayName": "Navi",
+  "version": "0.1.0",
+  "description": "Navi accessibility assistant for the web — voice, agents, adaptation",
+  "author": "Navi",
+  "scripts": {
+    "dev": "plasmo dev",
+    "build": "plasmo build",
+    "package": "plasmo package"
+  },
+  "dependencies": {
+    "@fontsource/inter": "^5.3.0",
+    "@fontsource/jetbrains-mono": "^5.3.0",
+    "@fontsource/space-grotesk": "^5.3.0",
+    "@plasmohq/storage": "^1.15.0",
+    "@supabase/supabase-js": "^2.49.1",
+    "plasmo": "^0.90.5",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "typescript": "^5.7.2"
+  },
+  "manifest": {
+    "host_permissions": [
+      "http://127.0.0.1:8000/*",
+      "http://127.0.0.1:8001/*",
+      "http://localhost:8000/*",
+      "http://localhost:8001/*",
+      "http://*/*",
+      "https://*/*"
+    ],
+    "permissions": [
+      "storage",
+      "tabs",
+      "activeTab",
+      "scripting"
+    ],
+    "commands": {
+      "toggle-widget": {
+        "suggested_key": {
+          "default": "Ctrl+Shift+Y",
+          "mac": "Command+Shift+Y"
+        },
+        "description": "Ouvrir / fermer le widget Navi"
+      }
+    }
+  }
+}

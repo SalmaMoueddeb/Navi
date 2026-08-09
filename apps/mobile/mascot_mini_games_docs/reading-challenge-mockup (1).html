@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Reading Challenge — Mockup</title>
+<style>
+  :root { --c1:#cfe8ff; --c2:#8b9cf0; --c3:#b98fe8; --c4:#f3a6cf; --bg:#d9c9ee; --ink:#2b2540; }
+  html, body { margin:0; min-height:100%; background: radial-gradient(circle at 30% 20%, #e7dcf7, var(--bg) 70%); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display:flex; align-items:center; justify-content:center; padding:24px; }
+  .phone { width:320px; background: rgba(255,255,255,0.55); backdrop-filter: blur(6px); border-radius:32px; padding:18px; box-shadow: 0 20px 50px rgba(90,70,160,0.25); }
+  .topbar { display:flex; justify-content:space-between; align-items:center; padding:4px 6px 14px; }
+  .topbar span.label { font-size:13px; color:var(--ink); font-weight:600; opacity:0.7; }
+  .timer { font-size:13px; font-weight:700; color:white; background: linear-gradient(135deg, var(--c2), var(--c3)); padding:4px 12px; border-radius:999px; min-width:44px; text-align:center; }
+
+  .arena { position:relative; min-height: 320px; border-radius: 22px;
+    background: radial-gradient(circle at 20% 15%, rgba(255,255,255,0.6), transparent 40%), linear-gradient(160deg, #f3ecfb, #e3d8f5);
+    box-shadow: inset 0 2px 10px rgba(120,100,200,0.12);
+    display:flex; flex-direction:column; align-items:center; justify-content:center; padding:22px; box-sizing:border-box; gap:16px; text-align:center; }
+
+  .round-pill { font-size:11px; font-weight:700; color:var(--ink); opacity:0.55; letter-spacing:0.03em; text-transform:uppercase; }
+
+  .sentence { font-size:19px; line-height:1.5; color:var(--ink); font-weight:600; }
+
+  .prompt { font-size:13px; color:var(--ink); opacity:0.6; }
+
+  .btn { border:none; cursor:pointer; font-family:inherit; font-weight:700; font-size:14px; color:white;
+    background: linear-gradient(135deg, var(--c2), var(--c3)); padding:12px 22px; border-radius:999px;
+    box-shadow: 0 8px 18px rgba(139,156,240,0.35); transition: transform .12s ease; }
+  .btn:active { transform: scale(0.96); }
+  .btn.secondary { background: rgba(255,255,255,0.7); color: var(--ink); box-shadow:none; border: 1px solid rgba(139,156,240,0.3); }
+
+  .options { display:flex; flex-direction:column; gap:10px; width:100%; }
+  .option { border:1.5px solid rgba(139,156,240,0.35); background: rgba(255,255,255,0.6); border-radius:14px;
+    padding:12px 14px; font-size:14px; color:var(--ink); font-weight:600; cursor:pointer; text-align:left; transition: all .15s ease; }
+  .option:hover { border-color: var(--c3); }
+  .option.correct { background: linear-gradient(135deg, #cdeed9, #bfe8d2); border-color:#7fc79c; }
+  .option.wrong { background: linear-gradient(135deg, #f6cdd6, #f0b9c8); border-color:#e08fa3; }
+
+  .footer { display:flex; justify-content:space-between; align-items:center; padding:16px 6px 4px; }
+  .score-label { font-size:12px; color:var(--ink); opacity:0.6; }
+  .score-value { font-size:20px; font-weight:700; color:var(--ink); }
+
+  .results { display:flex; flex-direction:column; gap:10px; width:100%; }
+  .metric-row { display:flex; justify-content:space-between; align-items:baseline; padding:8px 12px; background: rgba(255,255,255,0.55); border-radius:12px; }
+  .metric-label { font-size:12px; color:var(--ink); opacity:0.65; }
+  .metric-value { font-size:15px; color:var(--ink); font-weight:700; }
+  .note { font-size:12px; color:var(--ink); opacity:0.7; line-height:1.5; margin-top:4px; }
+</style>
+</head>
+<body>
+<div class="phone">
+  <div class="topbar"><span class="label">Reading challenge</span><span class="timer" id="timer">0.0s</span></div>
+  <div class="arena" id="arena"></div>
+  <div class="footer"><span class="score-label" id="footerLabel">On track</span><span class="score-value" id="footerValue">Round 1/3</span></div>
+</div>
+
+<script>
+const rounds = [
+  {
+    sentence: "The cat slept quietly on the warm windowsill all afternoon.",
+    question: "Where did the cat sleep?",
+    options: ["On the windowsill", "Under the table", "In the garden"],
+    correct: 0
+  },
+  {
+    sentence: "Because the bridge was closed for repairs, drivers had to take a longer route through the old part of town.",
+    question: "Why did drivers take a longer route?",
+    options: ["The bridge was closed", "There was a festival", "The old town was closer"],
+    correct: 0
+  },
+  {
+    sentence: "Although the forecast predicted rain, the volunteers decided to continue planting trees, pausing only when the wind picked up enough to make the saplings hard to hold steady.",
+    question: "When did the volunteers pause?",
+    options: ["When the wind picked up", "When the rain started", "When they ran out of trees"],
+    correct: 0
+  }
+];
+
+let roundIndex = 0;
+let results = [];
+let readStart = 0;
+let questionStart = 0;
+let liveTimerId = null;
+
+const arena = document.getElementById('arena');
+const timerEl = document.getElementById('timer');
+const footerLabel = document.getElementById('footerLabel');
+const footerValue = document.getElementById('footerValue');
+
+function startLiveTimer(fromTs){
+  stopLiveTimer();
+  liveTimerId = setInterval(() => {
+    timerEl.textContent = ((performance.now() - fromTs)/1000).toFixed(1) + 's';
+  }, 80);
+}
+function stopLiveTimer(){
+  if (liveTimerId) clearInterval(liveTimerId);
+  liveTimerId = null;
+}
+
+function renderIntro(){
+  footerLabel.textContent = 'Rounds';
+  footerValue.textContent = `${roundIndex+1}/${rounds.length}`;
+  timerEl.textContent = '0.0s';
+  arena.innerHTML = `
+    <div class="round-pill">Round ${roundIndex+1} of ${rounds.length}</div>
+    <div class="prompt">Read the sentence at a comfortable pace, then continue.</div>
+    <button class="btn" id="startBtn">Show sentence</button>
+  `;
+  document.getElementById('startBtn').onclick = renderSentence;
+}
+
+function renderSentence(){
+  const r = rounds[roundIndex];
+  readStart = performance.now();
+  startLiveTimer(readStart);
+  arena.innerHTML = `
+    <div class="round-pill">Round ${roundIndex+1} of ${rounds.length}</div>
+    <div class="sentence">${r.sentence}</div>
+    <button class="btn" id="doneBtn">I'm done reading</button>
+  `;
+  document.getElementById('doneBtn').onclick = () => {
+    const readTime = (performance.now() - readStart)/1000;
+    stopLiveTimer();
+    renderQuestion(readTime);
+  };
+}
+
+function renderQuestion(readTime){
+  const r = rounds[roundIndex];
+  questionStart = performance.now();
+  startLiveTimer(questionStart);
+  arena.innerHTML = `
+    <div class="round-pill">Quick check</div>
+    <div class="prompt" style="font-size:15px; font-weight:600; color:var(--ink); opacity:1;">${r.question}</div>
+    <div class="options" id="options"></div>
+  `;
+  const optionsEl = document.getElementById('options');
+  r.options.forEach((opt, i) => {
+    const div = document.createElement('div');
+    div.className = 'option';
+    div.textContent = opt;
+    div.onclick = () => {
+      if (div.dataset.locked) return;
+      document.querySelectorAll('.option').forEach(o => o.dataset.locked = '1');
+      const hesitation = (performance.now() - questionStart)/1000;
+      stopLiveTimer();
+      const correct = i === r.correct;
+      div.classList.add(correct ? 'correct' : 'wrong');
+      if (!correct) {
+        optionsEl.children[r.correct].classList.add('correct');
+      }
+      results.push({ readTime, hesitation, correct });
+      setTimeout(nextRound, 700);
+    };
+    optionsEl.appendChild(div);
+  });
+}
+
+function nextRound(){
+  roundIndex++;
+  if (roundIndex < rounds.length) {
+    renderIntro();
+  } else {
+    renderResults();
+  }
+}
+
+function renderResults(){
+  stopLiveTimer();
+  footerLabel.textContent = 'Session';
+  footerValue.textContent = 'Complete';
+  timerEl.textContent = 'Done';
+
+  const avgRead = results.reduce((s,r) => s + r.readTime, 0) / results.length;
+  const avgHesitation = results.reduce((s,r) => s + r.hesitation, 0) / results.length;
+  const accuracy = Math.round(100 * results.filter(r => r.correct).length / results.length);
+
+  let note;
+  if (accuracy >= 90 && avgHesitation < 3) {
+    note = "Reading feels comfortable at default settings.";
+  } else if (accuracy < 70 || avgHesitation > 5) {
+    note = "Pattern suggests strain — consider larger text, more line spacing, or a simplified reading mode.";
+  } else {
+    note = "Some hesitation detected — slightly larger text or spacing may help.";
+  }
+
+  arena.innerHTML = `
+    <div class="round-pill">Results</div>
+    <div class="results">
+      <div class="metric-row"><span class="metric-label">Avg. reading time</span><span class="metric-value">${avgRead.toFixed(1)}s</span></div>
+      <div class="metric-row"><span class="metric-label">Comprehension accuracy</span><span class="metric-value">${accuracy}%</span></div>
+      <div class="metric-row"><span class="metric-label">Avg. hesitation</span><span class="metric-value">${avgHesitation.toFixed(1)}s</span></div>
+    </div>
+    <div class="note">${note}</div>
+    <button class="btn secondary" id="restartBtn">Run again</button>
+  `;
+  document.getElementById('restartBtn').onclick = () => {
+    roundIndex = 0; results = [];
+    renderIntro();
+  };
+}
+
+renderIntro();
+</script>
+</body>
+</html>

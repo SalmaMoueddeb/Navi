@@ -1,0 +1,4 @@
+mistralai
+streamlit
+pydantic
+python-dotenv

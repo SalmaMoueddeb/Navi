@@ -1,0 +1,29 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node __TRACKED_VAR__/pick.js components/NaviChatDock.js ours)",
+      "Bash(node __TRACKED_VAR__/syntax.js components/NaviChatDock.js)",
+      "Bash(node __TRACKED_VAR__/pick.js components/NaviIntakeScreen.js ours)",
+      "Bash(node __TRACKED_VAR__/syntax.js components/NaviIntakeScreen.js)",
+      "Bash(node __TRACKED_VAR__/pick.js 'app/\\(tabs\\)/explore.js' ours 1,2)",
+      "Bash(node \"C:/Users/HP/AppData/Local/Temp/claude/d--2026-INT102-Talan-SummerCamp2026-Navi-Navi/0346e7eb-9f81-4066-92b8-4fc4ba6fed62/scratchpad/syntax.js\" \"app/\\(tabs\\)/explore.js\")",
+      "Bash(node -e ' *)",
+      "Bash(awk '/^ *)",
+      "Bash(node __TRACKED_VAR__/pick.js components/BrowserScreen.js ours 1,2)",
+      "Bash(node __TRACKED_VAR__/syntax.js components/BrowserScreen.js)",
+      "Bash(node __TRACKED_VAR__/pick.js components/BrowserScreen.js ours)",
+      "Bash(node \"C:/Users/HP/AppData/Local/Temp/claude/d--2026-INT102-Talan-SummerCamp2026-Navi-Navi/0346e7eb-9f81-4066-92b8-4fc4ba6fed62/scratchpad/syntax.js\" components/BrowserScreen.js)",
+      "Bash(node __TRACKED_VAR__/syntax.js 'app/\\(tabs\\)/_layout.js' 'app/\\(tabs\\)/compte.js' 'app/\\(tabs\\)/explore.js' components/BrowserScreen.js components/NaviChatDock.js components/NaviFloatingMic.js components/NaviIntakeScreen.js components/NaviMessageBubble.js components/NaviVoice.js components/SearchResultsCard.js components/VoiceStatusIndicator.js constants/naviPalette.js services/__manual__/naviPalette.check.js services/voice/rnVoiceEngine.js services/voice/voxtralTranscribe.js)",
+      "Bash(node ./scripts/run-checks.js)",
+      "Bash(node services/__manual__/naviAgentScripts.check.js)",
+      "Bash(node services/__manual__/naviContextManager.check.js)",
+      "Bash(node services/__manual__/round2.check.js)",
+      "Bash(git worktree *)",
+      "Bash(git add *)",
+      "Bash(git mv *)"
+    ]
+  },
+  "enabledPlugins": {
+    "expo@claude-plugins-official": true
+  }
+}

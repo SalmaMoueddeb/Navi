@@ -1,0 +1,52 @@
+{
+  "type": "sample",
+  "t": 1785320000000,
+  "activeMs": 120000,
+  "changed": true,
+  "profileId": "profile-large-targets",
+  "lowPower": false,
+  "fontScale": 1.2,
+  "a11y": {
+    "screenReader": false,
+    "boldText": true,
+    "reduceMotion": false
+  },
+  "surfaces": ["native", "browser"],
+  "sensors": ["accelerometer", "gyroscope", "touch"],
+
+  "motor": {
+    "misTapRate": 1.5,
+    "rapidRetapRate": 0.8,
+    "tapJitterP90Px": 6.42,
+    "tapDurationP50Ms": 180,
+    "hitOffsetP90Norm": 0.35,
+    "targetSizePxP10": 44,
+    "deviceTremorIndex": 0.23,
+    "tremorFrequencyHz": 5.2,
+    "tremorConfidence": 0.71,
+    "score": 0.312,
+    "deviation": 0.15
+  },
+
+  "visual": {
+    "zoomRate": 2.1,
+    "meanScaleTimeWeighted": 1.45,
+    "maxScale": 2.0,
+    "sustainedZoomRatio": 0.32,
+    "tappedFontSizePxP10": 14,
+    "score": 0.41,
+    "deviation": 0.08
+  },
+
+  "cognitive": {
+    "scrollBacktrackRate": 3.2,
+    "hesitationRate": 1.8,
+    "timeToFirstInteractionMs": 3200,
+    "navChurnRate": 0.5,
+    "voiceFallbackRate": 0.3,
+    "score": 0.29,
+    "deviation": -0.05
+  },
+
+  "struggleScore": 0.34
+}
