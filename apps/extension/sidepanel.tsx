@@ -418,7 +418,7 @@ function SidePanel() {
 
       <div className="sp-body">
         {proposal && (
-          <div className="confirm-card">
+          <div className="confirm-card proposal-accent">
             <h3>Adaptation proposée</h3>
             <p>{proposal.reason || "Adapter l’affichage de cette page"}</p>
             <div className="confirm-actions">
@@ -467,7 +467,7 @@ function SidePanel() {
             </div>
 
             {pending && (
-              <div className="confirm-card">
+              <div className="confirm-card action-accent">
                 <h3>Confirmer l’action</h3>
                 <p>
                   {String(pending.task.task_description || pending.message)}
