@@ -238,4 +238,116 @@ check('a long request is still clamped to the ceiling', () => {
   assert.strictEqual(estimateStepBudget(many), MAX_STEP_BUDGET);
 });
 
+// --- "va sur X ET cherche Y" is not a bare navigation -----------------------
+//
+// THE fnac.com RUN, and the most expensive line in it. The user said « va sur le
+// site web Fnac.com et chercher un PC gamer ». `goalShape` saw
+// `intent_type: direct_navigation` with no parameters, answered 'navigate', and
+// `NaviBrowserAgent` did what that means: open the site and stop. The log reads
+//
+//     status {"steps":0,"message":"fnac.com est ouvert."}
+//
+// after which Navi announced it was done. Nothing was searched, and the user was
+// told the task had succeeded.
+//
+// `direct_navigation` outranking the task label is right for « va sur fnac.com ».
+// What was missing is that a sub-goal saying "search" is the request describing
+// itself, and it outranks the intent label in turn.
+
+check('a navigate intent carrying a search sub-goal is a search', () => {
+  const shape = goalShape({
+    intent_type: 'direct_navigation',
+    task_description: 'search_general',
+    target_site: 'fnac.com',
+    parameters: {},
+    user_goal: 'va sur le site web Fnac.com et chercher un PC gamer',
+    sub_goals: [{ order: 1, action: 'search', what: 'PC gamer', done: false }],
+  });
+  assert.strictEqual(shape, 'search');
+});
+
+check('a lone navigate sub-goal is still a navigation', () => {
+  // THE CASE THIS MUST NOT BREAK. « va sur fnac.com » with nothing else asked.
+  const shape = goalShape({
+    intent_type: 'direct_navigation',
+    task_description: 'search_general',
+    target_site: 'fnac.com',
+    parameters: {},
+    sub_goals: [{ order: 1, action: 'navigate', what: 'fnac.com', done: false }],
+  });
+  assert.strictEqual(shape, 'navigate');
+});
+
+check('a bare navigation with no sub-goals at all is unchanged', () => {
+  const shape = goalShape({
+    intent_type: 'direct_navigation',
+    task_description: 'search_general',
+    target_site: 'fnac.com',
+    parameters: {},
+  });
+  assert.strictEqual(shape, 'navigate');
+});
+
+check('user_goal with chercher blocks early navigate even without query/sub_goals', () => {
+  const shape = goalShape({
+    intent_type: 'direct_navigation',
+    task_description: 'search_general',
+    target_site: 'fnac.com',
+    parameters: {},
+    user_goal:
+      'va sur le site web Fnac.com et puis chercher un PC Gamer et puis filtrer selon le prix',
+  });
+  assert.strictEqual(shape, 'filtered_search');
+});
+
+check('navigate-only sub_goal still yields search when user_goal has chercher', () => {
+  const shape = goalShape({
+    intent_type: 'direct_navigation',
+    task_description: 'search_general',
+    target_site: 'fnac.com',
+    parameters: {},
+    user_goal: 'va sur fnac.com et chercher un PC gamer',
+    sub_goals: [{ order: 1, action: 'navigate', what: 'fnac.com', done: false }],
+  });
+  assert.strictEqual(shape, 'search');
+});
+
+check('a navigate intent that DID carry a term was already a search', () => {
+  // Unchanged behaviour, asserted so the new branch cannot swallow it.
+  const shape = goalShape({
+    intent_type: 'direct_navigation',
+    task_description: 'search_general',
+    target_site: 'fnac.com',
+    parameters: { query: 'PC gamer' },
+  });
+  assert.strictEqual(shape, 'search');
+});
+
+check('two or more sub-goals are still reported as multi', () => {
+  const shape = goalShape({
+    intent_type: 'direct_navigation',
+    task_description: 'search_general',
+    target_site: 'wikipedia.org',
+    parameters: {},
+    sub_goals: [
+      { order: 1, action: 'search', what: 'Rome wars', done: false },
+      { order: 2, action: 'open_result', what: 'premier lien', done: false },
+    ],
+  });
+  assert.strictEqual(shape, 'multi');
+});
+
+check('an unreadable sub-goal cannot turn a navigation into a search', () => {
+  // `usableSubGoals` drops entries with an unknown action; a shape decision
+  // must read the same filtered list, not the raw one.
+  const shape = goalShape({
+    intent_type: 'direct_navigation',
+    task_description: 'search_general',
+    target_site: 'fnac.com',
+    parameters: {},
+    sub_goals: [{ order: 1, action: 'teleport', what: '???', done: false }],
+  });
+  assert.strictEqual(shape, 'navigate');
+});
+
 console.log(`\n${checks} checks passed`);

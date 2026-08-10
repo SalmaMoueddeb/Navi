@@ -30,8 +30,10 @@
     "host_permissions": [
       "http://127.0.0.1:8000/*",
       "http://127.0.0.1:8001/*",
+      "http://127.0.0.1:8002/*",
       "http://localhost:8000/*",
       "http://localhost:8001/*",
+      "http://localhost:8002/*",
       "http://*/*",
       "https://*/*"
     ],
@@ -39,7 +41,8 @@
       "storage",
       "tabs",
       "activeTab",
-      "scripting"
+      "scripting",
+      "sidePanel"
     ],
     "commands": {
       "toggle-widget": {
@@ -47,7 +50,7 @@
           "default": "Ctrl+Shift+Y",
           "mac": "Command+Shift+Y"
         },
-        "description": "Ouvrir / fermer le widget Navi"
+        "description": "Ouvrir le panneau Navi"
       }
     }
   }

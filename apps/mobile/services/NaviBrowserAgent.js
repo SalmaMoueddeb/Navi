@@ -82,7 +82,11 @@ import {
   hitBudget,
   RECOVERY_RESERVE,
 } from '@/services/calculations/stepAccounting';
-import { allComplete, updateSubGoals } from '@/services/calculations/subGoalProgress';
+import {
+  allComplete,
+  looksLikeSearchUrl,
+  updateSubGoals,
+} from '@/services/calculations/subGoalProgress';
 import {
   normalizeTask,
   allSubGoalsComplete,
@@ -98,9 +102,13 @@ import {
 import { bindFields, boundRefForValue } from '@/services/calculations/fieldBinding';
 import {
   detectCheapestIntent,
+  detectPriceSortIntent,
+  detectBrandFilterIntent,
+  isFilterPanelOpen,
   normalizeShoppingFollowUp,
   suggestShoppingAction,
   marksSearchSubmitted,
+  looksLikeResultsUrl,
 } from '@/services/calculations/shoppingHeuristics';
 import {
   actionKey,
@@ -134,7 +142,11 @@ import { waitForSnapshot } from '@/services/calculations/snapshotReadiness';
 import { frenchTaskLabel } from '@/services/calculations/taskLabels';
 import {
   ACTION_RESULT_CHANNEL,
+  DEBUG_EVENT_CHANNEL,
+  DEBUG_TARGET_CHANNEL,
   SNAPSHOT_CHANNEL,
+  SORT_DOM_DEBUG_CHANNEL,
+  APPLY_BUTTON_DEBUG_CHANNEL,
   clearHighlightJs,
   highlightJs,
   performActionJs,
@@ -184,6 +196,16 @@ export const ASK_BUDGET = 6;
 // watching the page, and a still screen reads as a hang. Missing the deadline
 // costs the first step its page analysis, nothing more.
 const ANALYSIS_WAIT_MS = 5000;
+
+/**
+ * How long the analysis may spend waiting for the page to have content.
+ *
+ * Deliberately a fraction of `ANALYSIS_WAIT_MS`, not a value of its own: the
+ * snapshot, the network call and the settle race are one budget, and the first
+ * leg cannot be allowed to eat it. At the default 15 s the race above was
+ * unwinnable by construction.
+ */
+const ANALYSIS_SNAPSHOT_BUDGET_MS = Math.round(ANALYSIS_WAIT_MS * 0.6);
 /** Consecutive planner `wait` actions before asking the user clearly. */
 const MAX_CONSECUTIVE_WAITS = 3;
 
@@ -346,6 +368,7 @@ export class NaviBrowserAgent {
     this._shoppingQueryTyped = false;
     this._shoppingSearchSubmitted = false;
     this._shoppingHeuristicDisabled = false;
+    this._activeBrandFilter = null;
     this._wrongFieldRedirected = false;
     this._metrics = createSessionMetrics();
     this._metricsEmitted = false;
@@ -843,6 +866,28 @@ export class NaviBrowserAgent {
       return true;
     }
 
+    if (
+      payload.channel === DEBUG_EVENT_CHANNEL ||
+      payload.channel === DEBUG_TARGET_CHANNEL ||
+      payload.channel === SORT_DOM_DEBUG_CHANNEL ||
+      payload.channel === APPLY_BUTTON_DEBUG_CHANNEL ||
+      payload.channel === 'navi_debug_event' ||
+      payload.channel === 'navi_debug_target' ||
+      payload.channel === 'navi_sort_dom_debug' ||
+      payload.channel === 'navi_apply_button_debug'
+    ) {
+      const event = String(payload.channel).replace(/^navi_/, '');
+      const data = payload.data;
+      if (Array.isArray(data)) {
+        this._debug(event, { count: data.length, nodes: data });
+      } else if (data && typeof data === 'object') {
+        this._debug(event, data);
+      } else {
+        this._debug(event, { data });
+      }
+      return true;
+    }
+
     return false;
   }
 
@@ -917,10 +962,14 @@ export class NaviBrowserAgent {
    *
    * Returns the snapshot, or null when the page never became scriptable.
    */
-  _snapshotWhenReady(mode = 'elements', { quiet = false, isUsable = null } = {}) {
+  _snapshotWhenReady(
+    mode = 'elements',
+    { quiet = false, isUsable = null, budgetMs = undefined } = {}
+  ) {
     return waitForSnapshot({
       attempt: (timeoutMs) => this._requestSnapshot(mode, timeoutMs),
       isUsable,
+      ...(budgetMs ? { budgetMs } : {}),
       isStopped: () => this._stopped,
       // A page that already failed to load will not become scriptable, so the
       // retry budget buys nothing but a longer wait before the same answer.
@@ -974,6 +1023,21 @@ export class NaviBrowserAgent {
       const snapshot = await this._snapshotWhenReady('analysis', {
         quiet: true,
         isUsable: (snap) => hasAnalysableContent(snap?.html),
+        // THE WAIT HAS TO FIT INSIDE THE WAIT THAT IS WAITING FOR IT.
+        //
+        // `_settleAnalysis` races this whole chain against ANALYSIS_WAIT_MS
+        // (5 s). The default snapshot budget is 15 s and the network leg
+        // another 15 s, so the race could not be won on any page that was not
+        // instantly full — every step of the fnac session logged
+        // `analysis_settle_miss waitedMs 5000`, and the analysis never arrived
+        // at all.
+        //
+        // Waiting for CONTENT rather than for an answer was the right call — it
+        // is what stopped the empty-page 502s — but it made this leg the long
+        // one. Capping it below the settle budget leaves the network its share.
+        // A page still hydrating after this long simply does not get analysed
+        // this round; the next snapshot will catch it.
+        budgetMs: ANALYSIS_SNAPSHOT_BUDGET_MS,
       });
       if (!snapshot || snapshot.error || !snapshot.html) {
         // The page never filled in within the budget. Not an analysis that
@@ -1020,6 +1084,34 @@ export class NaviBrowserAgent {
       });
       return null;
     }
+  }
+
+  /**
+   * The same element, under whatever number it answers to now.
+   *
+   * Takes a fresh snapshot, feeds it to the world model, and looks the element
+   * up by the fingerprint it had when the planner chose it. Returns the element
+   * with its CURRENT ref, or null when the page genuinely no longer has it.
+   *
+   * Null is a real answer: a page that dropped the search box has dropped it,
+   * and retrying a guessed ref would type into whatever now sits at that number
+   * — which is the one outcome worse than failing.
+   */
+  async _reviveRef(action) {
+    const ref = action?.ref;
+    if (!ref) return null;
+
+    const before = this._worldModel.getElementByRef(ref);
+    const fingerprint = before?.fingerprint;
+    if (!fingerprint) return null;
+
+    const fresh = await this._snapshotWhenReady('elements', { quiet: true });
+    if (!fresh || fresh.error || !(fresh.elements || []).length) return null;
+
+    this._worldModel.update(fresh, this._analysis);
+    const now = this._worldModel.getElement(fingerprint);
+    if (!now || !now.ref || String(now.ref) === String(ref)) return null;
+    return now;
   }
 
   /**
@@ -1199,17 +1291,24 @@ export class NaviBrowserAgent {
       let timer = null;
       let settled = false;
 
-      const mayNavigateEarly = (() => {
-        if (!action) return false;
-        if (action.type === 'navigate' || action.type === 'submit') return true;
-        if (action.type === 'click') {
-          const why = String(action.why || '');
-          if (/href|lien|link|navigat|ouvr|submit|recherch|search/i.test(why)) {
-            return true;
-          }
-        }
-        return false;
-      })();
+      // ANY click or submit can navigate — this used to be a keyword match on
+      // `action.why` ("href", "submit", "recherch"…), and every button whose
+      // text described what it did rather than where it went missed the
+      // watcher. "Afficher les résultats filtrés" (findApplyFilterButton)
+      // reloads the results with the new facet in the query string — a real
+      // navigation, just not one the keyword list happened to name. It missed
+      // this watcher, so the URL change that followed a few hundred ms later
+      // was never seen: the click was reported `no_effect`, `_goalSteps`
+      // never counted it as progress, and the NEXT step's "nothing has
+      // happened yet" guard fired on a page that already had the brand
+      // filter applied — asking the user about an unrelated footer field
+      // instead of finishing. Widening the keyword list again would only
+      // fix the next button whose phrasing was foreseen; watching every
+      // click/submit costs nothing when it does not navigate (the interval
+      // just never fires) and needs no maintenance for the next site's
+      // wording, in any language.
+      const mayNavigateEarly =
+        !!action && (action.type === 'navigate' || action.type === 'submit' || action.type === 'click');
 
       // A flag rather than an identity check on `_pendingAction`: `handleMessage`
       // nulls that field before calling it, so comparing against it would make
@@ -1226,7 +1325,39 @@ export class NaviBrowserAgent {
       const deliver = (payload) => settle(payload);
       this._pendingAction = deliver;
       if (action.ref) this.inject?.(highlightJs(action.ref, this.highlightColor));
-      this.inject?.(performActionJs(requestId, action));
+
+      // THE BOULANGER MARQUE MIS-CLICK. A ref that resolves on the device is
+      // not proof it is the element this action was planned against — stamp()
+      // wipes and reassigns every ref in the document, and a snapshot taken
+      // for ANY reason (Agent 6's background analysis is the frequent one)
+      // while this action is in flight silently repoints ref N to whatever
+      // now sits in that DOM-order position. That is exactly how a heuristic
+      // that correctly chose "Ouvrir le panneau de filtres" ended up clicking
+      // a breadcrumb link instead and navigating off the results page.
+      //
+      // `_lastSnapshot` is the elements array the action was actually planned
+      // against (set at the top of the step, before any heuristic or planner
+      // ran) — its fingerprint for this ref is what the live DOM must still
+      // match at click time. Best-effort: an action whose ref is not in it
+      // (e.g. one this method itself already retried once) is sent unguarded
+      // rather than blocked on a lookup that was never the point.
+      //
+      // A caller that already knows the right fingerprint — `_reviveRef`'s
+      // retry passes the one the world model just re-confirmed — sets
+      // `expectedFingerprint` itself, and that wins outright: `_lastSnapshot`
+      // is the PRE-revival snapshot at that point, so looking the revived ref
+      // up in it would compare against whatever unrelated element used to
+      // hold that same number, not the one just proven current.
+      let dispatched = action;
+      if (action?.ref != null && !action.expectedFingerprint) {
+        const planned = (this._lastSnapshot?.elements || []).find(
+          (el) => el && String(el.ref) === String(action.ref)
+        );
+        if (planned?.fingerprint) {
+          dispatched = { ...action, expectedFingerprint: planned.fingerprint };
+        }
+      }
+      this.inject?.(performActionJs(requestId, dispatched));
 
       // Cheap poll rather than new plumbing: the host already exposes the
       // current URL for `reused_page`, and this needs no extra callback wiring
@@ -1373,6 +1504,9 @@ export class NaviBrowserAgent {
       // ActionOutcome: the executor's explicit effect classification.
       // navigation | dom_change | value_change | visual_change | no_effect
       effect: result?.effect ?? null,
+      deferredTargetRef: result?.deferredTargetRef
+        ? String(result.deferredTargetRef)
+        : null,
       // Covered clicks: tell the planner WHAT is on top so it does not re-pick
       // the same ref (history used to say only `covered`).
       coveredBy: result?.coveredBy || null,
@@ -1466,6 +1600,16 @@ export class NaviBrowserAgent {
     };
   }
 
+  /** Keep planner payload parameters aligned with live `_task.parameters`. */
+  _syncAgent5ParametersFromTask() {
+    if (!this._task?.parameters) return;
+    this._agent5Output = {
+      ...(this._agent5Output || {}),
+      parameters: { ...this._task.parameters },
+      user_goal: this._task.userGoal || this._agent5Output?.user_goal,
+    };
+  }
+
   /**
    * Hand the agent what the user just said.
    *
@@ -1495,6 +1639,48 @@ export class NaviBrowserAgent {
       this._task.parameters = { ...this._task.parameters, tri: 'moins cher' };
       this._authorizeUserValue('moins cher');
     }
+    const sortDir = detectPriceSortIntent(trimmed);
+    if (sortDir && this._task?.parameters) {
+      this._task.parameters = {
+        ...this._task.parameters,
+        tri: sortDir === 'desc' ? 'prix décroissant' : 'prix croissant',
+        sort: sortDir,
+      };
+      this._authorizeUserValue(this._task.parameters.tri);
+    }
+    const brand = detectBrandFilterIntent(trimmed);
+    this._debug('followup_brand_parse', {
+      input: trimmed,
+      detectedBrand: brand || null,
+      beforeMarque: this._task?.parameters?.marque || null,
+      hasTask: !!this._task,
+      hasParameters: !!this._task?.parameters,
+    });
+    if (brand && this._task?.parameters) {
+      const nextParams = {
+        ...this._task.parameters,
+        marque: brand,
+        brand,
+      };
+      // Brand-only follow-up: drop stale sort intent so the planner does not
+      // keep clicking Prix croissant (sid jvytyk / marque=null runs).
+      if (!sortDir) {
+        delete nextParams.tri;
+        delete nextParams.sort;
+      }
+      this._task.parameters = nextParams;
+      this._authorizeUserValue(brand);
+      // Keep brand in userGoal so later steps still see it after pendingUserInput clears.
+      this._task.userGoal = trimmed;
+      this._activeBrandFilter = brand;
+      this._syncAgent5ParametersFromTask();
+      this._debug('followup_brand_applied', {
+        marque: this._task.parameters.marque,
+        brand: this._task.parameters.brand,
+        clearedSort: !sortDir,
+        agent5Marque: this._agent5Output?.parameters?.marque || null,
+      });
+    }
 
     this._pendingUserInput = trimmed;
     this._authorizeUserValue(trimmed);
@@ -1522,11 +1708,43 @@ export class NaviBrowserAgent {
   async _resume(instruction) {
     this._paused = false;
     this._pendingQuestion = null;
+    // Ensure the heuristic sees this turn even if a prior plan cleared pending.
+    this._pendingUserInput = String(instruction || '').trim() || this._pendingUserInput;
     try {
       const { getRecentTurns } = require('@/services/naviChatSession');
       this._conversationTurns = getRecentTurns(6);
     } catch {
       /* keep previous */
+    }
+    // Re-apply brand from the instruction here too — continueWithUserInput may
+    // have been skipped (chat/Agent 5 path) or parameters may have been stale.
+    const resumeBrand = detectBrandFilterIntent(instruction);
+    const resumeSort = detectPriceSortIntent(instruction);
+    this._debug('resume_brand_parse', {
+      input: String(instruction || '').slice(0, 160),
+      detectedBrand: resumeBrand || null,
+      beforeMarque: this._task?.parameters?.marque || null,
+    });
+    if (resumeBrand && this._task?.parameters) {
+      const nextParams = {
+        ...this._task.parameters,
+        marque: resumeBrand,
+        brand: resumeBrand,
+      };
+      if (!resumeSort) {
+        delete nextParams.tri;
+        delete nextParams.sort;
+      }
+      this._task.parameters = nextParams;
+      this._authorizeUserValue(resumeBrand);
+      this._task.userGoal = String(instruction || '').trim() || this._task.userGoal;
+      this._activeBrandFilter = resumeBrand;
+      this._syncAgent5ParametersFromTask();
+      this._debug('resume_brand_applied', {
+        marque: this._task.parameters.marque,
+        clearedSort: !resumeSort,
+        agent5Marque: this._agent5Output?.parameters?.marque || null,
+      });
     }
     // A fresh allowance per user turn. Carrying the old count over would mean
     // the second instruction in a conversation gets whatever the first left,
@@ -1637,6 +1855,7 @@ export class NaviBrowserAgent {
     this._shoppingQueryTyped = false;
     this._shoppingSearchSubmitted = false;
     this._shoppingHeuristicDisabled = false;
+    this._activeBrandFilter = null;
     this._wrongFieldRedirected = false;
     this._metrics = createSessionMetrics();
     this._metricsEmitted = false;
@@ -1684,7 +1903,20 @@ export class NaviBrowserAgent {
     // `continueWithUserInput` now re-enters in place with a budget sized for the
     // follow-up. Planning with nothing to type produced empty_value at step 0
     // and burned rate-limit quota for no gain.
-    if (goalShape(agent5Output) === 'navigate') {
+    //
+    // FILET: `goalShape` only sees raw Agent5 output. Admit may have recovered
+    // `query` / search subGoals from `user_goal` — those mean the request is
+    // NOT a bare navigation even when the model said `direct_navigation`.
+    const admittedHasQuery = !!(
+      this._task?.parameters?.query && String(this._task.parameters.query).trim()
+    );
+    const admittedSearchStep = (this._task?.subGoals || []).some(
+      (g) =>
+        g &&
+        (g.action === 'search' || g.action === 'filter' || g.action === 'sort')
+    );
+    const shapeIsNavigate = goalShape(agent5Output) === 'navigate';
+    if (shapeIsNavigate && !admittedHasQuery && !admittedSearchStep) {
       this._setStatus('running', `J’ouvre ${this._task.targetSite}…`);
       await this._openTargetSite();
       this._setStatus(
@@ -1738,6 +1970,28 @@ export class NaviBrowserAgent {
     }
     this.navigate?.(startUrl);
     await sleep(SETTLE_MS * 2);
+  }
+
+  /**
+   * A navigate to SearchResult already performed the search — mark it done so
+   * the planner does not try to type the query into the header box next.
+   */
+  _markSearchSubGoalDone(url) {
+    if (!this._task?.subGoals?.length) return;
+    const next = this._task.subGoals.map((sg) => {
+      if (!sg || sg.done) return sg;
+      if (sg.action !== 'search') return sg;
+      return {
+        ...sg,
+        done: true,
+        done_by: DONE_BY.DEVICE,
+        evidence: String(url || '').slice(0, 200),
+      };
+    });
+    this._task.subGoals = next;
+    this._debug('search_subgoal_done_via_navigate', {
+      url: String(url || '').slice(0, 120),
+    });
   }
 
   /**
@@ -1852,6 +2106,10 @@ export class NaviBrowserAgent {
             } = require('@/components/webview/naviAdaptationScripts');
             this.inject?.(buildClutterOnlyScript());
             this._debug('clutter_only_inject', { url: pageUrl.slice(0, 120) });
+            // Re-stamp refs after clutter — otherwise the planner types into
+            // refs from the pre-inject snapshot (Fnac: type → ref_not_found).
+            await sleep(SETTLE_MS);
+            continue;
           } catch (err) {
             this._debug('clutter_only_skip', {
               error: String(err?.message || err).slice(0, 80),
@@ -1886,6 +2144,7 @@ export class NaviBrowserAgent {
           this._emptyRetries = 0;
           this._emptyVisionPlanned = false;
           this._emptyAskedUser = false;
+          this._emptyUndoTried = false;
         }
         if (this._consentTriedFor !== consentKey) {
           const consent = findConsentButton(snapshot.elements || []);
@@ -1924,6 +2183,7 @@ export class NaviBrowserAgent {
             this._emptyRetries = 0;
             this._emptyVisionPlanned = false;
             this._emptyAskedUser = false;
+            this._emptyUndoTried = false;
           }
           if (this._emptyRetries < 4) {
             this._emptyRetries += 1;
@@ -1947,12 +2207,54 @@ export class NaviBrowserAgent {
             await sleep(SETTLE_MS * 2);
             continue;
           }
+          // OUR OWN DECLUTTER IS A SUSPECT BEFORE THE SITE IS.
+          //
+          // `buildClutterOnlyScript` runs on arrival and hides the built-in
+          // clutter list. When that list matches a container holding the page,
+          // the WebView goes white — and every snapshot after it is empty, which
+          // is indistinguishable from a site that never rendered. On the
+          // fnac.com run the log reads `page_ack {"hidden":4}` and then four
+          // empty snapshots. Undoing it costs one injection and rules out the
+          // one cause we are responsible for.
+          if (!this._emptyUndoTried) {
+            this._emptyUndoTried = true;
+            try {
+              const {
+                clearAdaptationJs,
+              } = require('@/components/webview/naviAdaptationScripts');
+              this.inject?.(clearAdaptationJs());
+              this._debug('empty_snapshot_undo_clutter', { url: pageUrl.slice(0, 120) });
+              await sleep(SETTLE_MS);
+              continue;
+            } catch (err) {
+              this._debug('empty_snapshot_undo_failed', {
+                error: String(err?.message || err).slice(0, 80),
+              });
+            }
+          }
+
           if (!this._emptyVisionPlanned) {
             this._emptyVisionPlanned = true;
             this._forceVisionNextPlan = true;
             this._debug('empty_snapshot_force_vision', {
               retries: this._emptyRetries,
             });
+          } else {
+            // RETRIED, UNDONE, LOOKED AT — AND STILL NOTHING.
+            //
+            // Planning against a page with no elements produces a ref the device
+            // cannot find, which is the `ref_not_found` in that same log. The
+            // loop then waited in silence until the user pressed Stop, and an
+            // agent waiting silently is indistinguishable from one that crashed.
+            this._debug('empty_snapshot_dead_end', {
+              retries: this._emptyRetries,
+              url: pageUrl.slice(0, 120),
+            });
+            this._setStatus(
+              'stuck',
+              'Cette page ne s’affiche pas — voulez-vous que je réessaie ?'
+            );
+            break;
           }
         }
 
@@ -2076,8 +2378,16 @@ export class NaviBrowserAgent {
         // planner round-trip — fixes Boulanger "où cliquer ?" and filter stalls.
         const heuristic = suggestShoppingAction({
           elements: snapshot.elements || [],
-          parameters: this._task?.parameters || {},
-          userInput: this._pendingUserInput,
+          parameters: {
+            ...(this._task?.parameters || {}),
+            ...(this._activeBrandFilter
+              ? {
+                  marque: this._task?.parameters?.marque || this._activeBrandFilter,
+                  brand: this._task?.parameters?.brand || this._activeBrandFilter,
+                }
+              : {}),
+          },
+          userInput: this._pendingUserInput || this._task?.userGoal || null,
           history: this._history,
           steps: this._steps,
           queryTyped: !!this._shoppingQueryTyped,
@@ -2085,7 +2395,64 @@ export class NaviBrowserAgent {
           bindings: binding.bound || [],
           taskDescription: this._task?.taskDescription || null,
           disabled: !!this._shoppingHeuristicDisabled,
+          pageUrl: snapshot?.url || '',
+          targetSite: this._task?.targetSite || null,
+          // Covered refs already failed hit-testing on this URL — do not
+          // re-propose them from the heuristic (that caused Boulanger sort stalls).
+          avoidRefs: [...(this._coveredRefs || [])],
         });
+        if (
+          !heuristic &&
+          (this._task?.parameters?.marque ||
+            this._task?.parameters?.brand ||
+            this._activeBrandFilter ||
+            detectBrandFilterIntent(
+              this._pendingUserInput || this._task?.userGoal || ''
+            ))
+        ) {
+          const els = snapshot.elements || [];
+          this._debug('shopping_heuristic_brand_miss', {
+            marque:
+              this._task?.parameters?.marque || this._activeBrandFilter || null,
+            panelOpen: isFilterPanelOpen(els),
+            hasFiltrer: !!els.find(
+              (el) =>
+                el &&
+                el.ref != null &&
+                /\bfiltr(er|e)?\b/i.test(
+                  `${el.label || ''} ${el.id || ''} ${el.className || ''}`
+                )
+            ),
+            filtrerRef:
+              els.find(
+                (el) =>
+                  el &&
+                  (String(el.id || '').toLowerCase() === 'filterbtn' ||
+                    /^\s*filtr(er|e)?\s*$/i.test(String(el.label || '')))
+              )?.ref || null,
+            hasMarqueSummary: !!els.find(
+              (el) =>
+                el &&
+                String(el.tag || '').toLowerCase() === 'summary' &&
+                /^\s*marque\s*$/i.test(String(el.label || ''))
+            ),
+            bekoLikeRef:
+              els.find((el) => {
+                if (!el || el.ref == null) return false;
+                const t = normalizeText(
+                  `${el.label || ''} ${el.name || ''}`
+                );
+                const want = normalizeText(
+                  this._activeBrandFilter ||
+                    this._task?.parameters?.marque ||
+                    ''
+                );
+                return want && t.includes(want);
+              })?.ref || null,
+            elementCount: els.length,
+            disabled: !!this._shoppingHeuristicDisabled,
+          });
+        }
         let plan;
         if (heuristic) {
           if (this._metrics) this._metrics.heuristicAttempts += 1;
@@ -2154,7 +2521,17 @@ export class NaviBrowserAgent {
                 // to `_agent5Output.sub_goals` there would hand the planner the
                 // previous instruction's steps with every `done` flag reset —
                 // telling it to redo work the user already watched happen.
-                task: { ...this._agent5Output, sub_goals: this._task?.subGoals || [] },
+                // Live device parameters (marque follow-ups, cleared sort, etc.)
+                // must win over the frozen Agent 5 snapshot — otherwise the
+                // planner keeps the old `sort` and never sees `marque`.
+                task: {
+                  ...this._agent5Output,
+                  parameters:
+                    this._task?.parameters || this._agent5Output?.parameters || {},
+                  user_goal:
+                    this._task?.userGoal || this._agent5Output?.user_goal || '',
+                  sub_goals: this._task?.subGoals || [],
+                },
                 page: {
                   url: snapshot.url || '',
                   title: snapshot.title || '',
@@ -2248,6 +2625,36 @@ export class NaviBrowserAgent {
           break;
         }
 
+        // Planner often confuses « Filtrer par Prix croissant » with sort.
+        // When the current sub-goal is sort, reject that mis-click and re-plan.
+        if (
+          action.type === 'click' &&
+          action.ref &&
+          /sort/i.test(String(this._currentSubGoal || ''))
+        ) {
+          const target = (snapshot.elements || []).find(
+            (el) => String(el?.ref) === String(action.ref)
+          );
+          const label = [target?.label, target?.name, target?.ariaLabel, action.why]
+            .filter(Boolean)
+            .join(' ');
+          if (/\bfiltr/i.test(label) && /\bprix/i.test(label)) {
+            this._debug('reject_filtrer_as_sort', {
+              ref: action.ref,
+              why: String(action.why || '').slice(0, 80),
+            });
+            this._recordStep(action, { ok: false, error: 'wrong_control' }, {
+              blocked: 'filtrer_not_sort',
+            });
+            this._coveredRefs = this._coveredRefs || new Set();
+            this._coveredRefs.add(String(action.ref));
+            this._chargeStep('recovery');
+            this._forceVisionNextPlan = true;
+            unchangedStreak = 0;
+            continue;
+          }
+        }
+
         this._runner.actionPlanned(action);
         this._debug('plan', {
           steps: this._steps,
@@ -2329,6 +2736,29 @@ export class NaviBrowserAgent {
           continue;
         }
 
+        // Covered refs BEFORE repeat detection. Otherwise the planner re-proposes
+        // a blacklisted ref, trackRepeat fires repeat_stall, and we never reach
+        // the avoid_covered skip that would have re-planned cleanly.
+        if (
+          action.ref &&
+          this._coveredRefs?.has(String(action.ref)) &&
+          (action.type === 'click' ||
+            action.type === 'type' ||
+            action.type === 'submit' ||
+            action.type === 'select' ||
+            action.type === 'openAndPick' ||
+            action.type === 'scrollTo')
+        ) {
+          this._debug('avoid_covered_ref', { ref: action.ref, type: action.type, phase: 'pre_repeat' });
+          this._recordStep(action, { ok: false, error: 'stale_ref' }, {
+            blocked: 'covered_ref',
+          });
+          this._chargeStep('recovery');
+          this._forceVisionNextPlan = true;
+          // Do not count toward repeat streak — the action was never executed.
+          continue;
+        }
+
         // REPEATING YOURSELF IS A STALL, even when every call succeeds.
         //
         // Checked before the guard so a loop is caught whatever the verdict would
@@ -2399,6 +2829,7 @@ export class NaviBrowserAgent {
           elements: guardElements,
           task: this._task,
           bindings: binding.bound,
+          currentSubGoal: this._currentSubGoal,
         });
         this._logStep('guard', {
           action,
@@ -2471,6 +2902,7 @@ export class NaviBrowserAgent {
                   elements: snapshot.elements || [],
                   task: this._task,
                   bindings: binding.bound,
+                  currentSubGoal: this._currentSubGoal,
                 });
                 if (again.verdict === 'allow') {
                   if (this._metrics) this._metrics.loopAutoResolved += 1;
@@ -2603,12 +3035,65 @@ export class NaviBrowserAgent {
           this._scrollRecoveryCount = 0;
           // Navigation is progress even before the next snapshot proves it.
           unchangedStreak = 0;
-          this._setStatus('running', action.why || `Navigation vers ${action.url}`);
+          // SAY IT BEFORE THE PAGE JUMPS.
+          //
+          // Searching by URL skips the part the user could follow — Navi typing
+          // into the box — and lands them on results with no visible cause. For
+          // someone who needs this app, an unexplained jump is disorienting in
+          // exactly the way the product exists to avoid. The term is named
+          // because it is the one thing they can check we got right.
+          const query = this._task?.parameters?.query;
+          const jumpedToResults =
+            looksLikeSearchUrl(action.url) || looksLikeResultsUrl(action.url);
+          if (jumpedToResults) {
+            this._shoppingSearchSubmitted = true;
+            this._markSearchSubGoalDone(action.url);
+          }
+          this._setStatus(
+            'running',
+            jumpedToResults && query
+              ? `Je vais directement aux résultats pour « ${query} ».`
+              : action.why || `Navigation vers ${action.url}`
+          );
           await sleep(SETTLE_MS * 2);
           // Force Agent 6 refresh on the next snapshot for the new URL.
           this._analysis = null;
           this._analysisUrl = null;
           this._analysisPromise = this._fetchAnalysis();
+
+          // A SEARCH TEMPLATE CAN GO STALE, AND A SITE WILL NOT WARN US.
+          //
+          // These URLs are a table checked by hand plus a Firecrawl-derived
+          // guess. A site that changes its search route leaves us navigating to
+          // a 404 — and the agent would then plan against an error page as
+          // though it were results. One look at what actually loaded costs a
+          // snapshot we were about to take anyway.
+          if (jumpedToResults) {
+            const landed = await this._snapshotWhenReady('elements', { quiet: true });
+            const emptyish = !landed || landed.error || !(landed.elements || []).length;
+            if (emptyish) {
+              this._debug('search_url_dead_end', {
+                url: String(action.url || '').slice(0, 120),
+              });
+              // Back to the site itself, and let the planner use the search box
+              // the way it always has. Better a slower path that works than a
+              // fast one that lands nowhere.
+              //
+              // Nothing needs to remember this: the planner stops offering the
+              // shortcut on its own once a successful `navigate` is in the
+              // history (`_search_already_ran`), so the retry takes the box.
+              this.navigate?.(
+                this._task?.targetSite?.startsWith('http')
+                  ? this._task.targetSite
+                  : `https://${this._task?.targetSite || ''}`
+              );
+              this._setStatus(
+                'running',
+                'Cette page de résultats ne s’ouvre pas — je passe par la recherche du site.'
+              );
+              await sleep(SETTLE_MS * 2);
+            }
+          }
           continue;
         }
 
@@ -2783,8 +3268,16 @@ export class NaviBrowserAgent {
           ref: action.ref || null,
           ok: !!result?.ok,
           error: result?.error || null,
+          coveredBy: result?.coveredBy || null,
+          coveredBySelector: result?.coveredBySelector || null,
+          coveredByRef: result?.coveredByRef || null,
+          coveredByText: result?.coveredByText
+            ? String(result.coveredByText).slice(0, 60)
+            : null,
           typedLength:
             typeof result?.typedLength === 'number' ? result.typedLength : null,
+          domValueLength:
+            typeof result?.domValueLength === 'number' ? result.domValueLength : null,
         });
 
         // DID IT ACHIEVE ANYTHING? `ok` only says the call ran. The answer needs
@@ -2933,6 +3426,57 @@ export class NaviBrowserAgent {
             continue;
           }
 
+          if (recovery?.strategy === 'clear_coverer' && recovery.ref) {
+            // Accordion / details sitting on the real control — click the coverer
+            // to collapse it, then re-plan (do not re-click the covered target yet).
+            this._debug('recovery_clear_coverer', { ref: recovery.ref });
+            const clearResult = await this._performAction({
+              type: 'click',
+              ref: String(recovery.ref),
+              why: 'Fermer le panneau qui masque le contrôle',
+              source: 'covered_recovery',
+            });
+            this._recordStep(
+              {
+                type: 'click',
+                ref: String(recovery.ref),
+                source: 'covered_recovery',
+                why: 'Fermer le panneau qui masque le contrôle',
+              },
+              clearResult
+            );
+            // Coverer handled — allow retrying the target that was underneath.
+            if (action?.ref) this._coveredRefs?.delete(String(action.ref));
+            this._chargeStep('recovery');
+            // Fresh attempt: do not inherit the pre-recovery repeat streak.
+            repeatStreak = 0;
+            lastActionKey = '';
+            unchangedStreak = 0;
+            await sleep(SETTLE_MS);
+            continue;
+          }
+
+          if (recovery?.strategy === 'scroll_to_target' && recovery.ref) {
+            this._debug('recovery_scroll_to_target', { ref: recovery.ref });
+            const scrollResult = await this._performAction({
+              type: 'scrollTo',
+              ref: String(recovery.ref),
+              source: 'covered_recovery',
+            });
+            this._recordStep(
+              { type: 'scrollTo', ref: String(recovery.ref), source: 'covered_recovery' },
+              scrollResult
+            );
+            if (action?.ref) this._coveredRefs?.delete(String(action.ref));
+            this._chargeStep('recovery');
+            // Scroll changed geometry — next click of the same ref is not a stall.
+            repeatStreak = 0;
+            lastActionKey = '';
+            unchangedStreak = 0;
+            await sleep(SETTLE_MS);
+            continue;
+          }
+
           if (recovery?.strategy === 'dismiss_overlay') {
             this._debug('recovery_dismiss_overlay', {
               coveredBy: result?.coveredBySelector || result?.coveredBy || null,
@@ -3020,6 +3564,38 @@ export class NaviBrowserAgent {
         }
 
         if (!result?.ok && result?.error === 'ref_not_found') {
+          // THE REF DIED WHILE THE PLANNER WAS THINKING.
+          //
+          // `step_log` puts thirteen to thirty-four seconds between the plan
+          // request and the action on fnac.com — that is the LLM round trip.
+          // The site re-renders in that window, every `data-navi-ref` stamp goes
+          // with it, and the element the planner chose from a list it was
+          // correctly given no longer answers to that number.
+          //
+          // Scrolling was the only response, and it cannot help: the element is
+          // not off-screen, its NAME changed. The world model keeps a
+          // fingerprint per element for exactly this — tag, role, label, rough
+          // position — and it was being computed and used only for logging.
+          const revived = await this._reviveRef(action);
+          if (revived) {
+            this._debug('ref_revived', {
+              from: action.ref,
+              to: revived.ref,
+              type: action.type,
+            });
+            const retry = await this._performAction({
+              ...action,
+              ref: revived.ref,
+              expectedFingerprint: revived.fingerprint,
+            });
+            this._recordStep({ ...action, ref: revived.ref, source: 'ref_revived' }, retry);
+            this._chargeStep('recovery');
+            if (retry?.ok) {
+              unchangedStreak = 0;
+              await sleep(SETTLE_MS);
+              continue;
+            }
+          }
           await this._tryScrollRecovery('act_ref_not_found');
           await sleep(SETTLE_MS);
           continue;

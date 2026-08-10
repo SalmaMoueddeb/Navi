@@ -40,6 +40,16 @@ const TRACK_SELECTORS = [
   '[class*="swiper"]',
   '[class*="slick"]',
   '[class*="glide"]',
+  '[class*="splide"]',
+  '[class*="embla"]',
+  '[class*="keen"]',
+  '[class*="owl"]',
+  '[class*="slideshow"]',
+  '[class*="hero"]',
+  '[class*="banner"]',
+  '[class*="rotator"]',
+  '[class*="f-visual"]',
+  '[class*="f-home"]',
   '[data-carousel]',
 ];
 
@@ -65,7 +75,7 @@ const CONTROL_SELECTORS = [
 const TRACK_HINTS = ['track', 'wrapper', 'inner', 'slides', 'list', 'items', 'container'];
 
 /** Names that mean "this is one slide". */
-const SLIDE_HINTS = ['slide', 'item', 'cell', 'panel'];
+const SLIDE_HINTS = ['slide', 'item', 'cell', 'panel', 'tile', 'visual', 'banner', 'picture', 'card'];
 
 function classNameOf(element) {
   if (!element) return '';
@@ -85,7 +95,7 @@ function isCarouselRoot(element) {
     return true;
   }
   if (element.getAttribute && element.getAttribute('data-carousel') != null) return true;
-  return /carousel|slider|swiper|slick|glide/.test(name);
+  return /carousel|slider|swiper|slick|glide|splide|embla|keen|owl|slideshow|hero|banner|rotator|f-visual|f-home/.test(name);
 }
 
 /**
@@ -136,4 +146,13 @@ module.exports = {
   isTrack,
   isSlide,
   partitionSlides,
+  CAROUSEL_FREEZE_JS: `
+    var TRACK_HINTS = ${JSON.stringify(TRACK_HINTS)};
+    var SLIDE_HINTS = ${JSON.stringify(SLIDE_HINTS)};
+    ${classNameOf.toString()}
+    ${isCarouselRoot.toString()}
+    ${isTrack.toString()}
+    ${isSlide.toString()}
+    ${partitionSlides.toString()}
+  `,
 };

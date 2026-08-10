@@ -4,33 +4,27 @@ import NaviAuthScreen from '@/components/NaviAuthScreen';
 import NaviFloatingMic from '@/components/NaviFloatingMic';
 import NaviTouchCapture from '@/components/NaviTouchCapture';
 import NaviUserStateBackground from '@/components/NaviUserStateBackground';
-import NaviWelcomeScreen from '@/components/NaviWelcomeScreen';
 import naviVoice from '@/components/NaviVoice';
+import NaviWelcomeScreen from '@/components/NaviWelcomeScreen';
 import { NaviAdaptationProvider, useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { supabase } from '@/lib/supabase';
+import { saveResultsLocally } from '@/services/MiniGamesResultsService';
+import { createMiniGamesSessionStore } from '@/services/MiniGamesSessionStore';
 import { submitUserTurn } from '@/services/NaviBrowserConversation';
 import { capabilitiesFromMiniGames } from '@/services/NaviCapabilitySync';
-import { createMiniGamesSessionStore } from '@/services/MiniGamesSessionStore';
-import { saveResultsLocally } from '@/services/MiniGamesResultsService';
-import naviNarrator from '@/services/NaviNarrator';
-import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
-import { claimAnonymousSync, startNaviSync } from '@/services/naviSyncClient';
+import { getNaviContextManager } from '@/services/NaviContextManager';
+import { interpretCommand, isCompoundBrowseUtterance } from '@/services/naviIntentClassifier';
 import { subscribeMiniGamesReplay } from '@/services/naviMiniGamesReplay';
+import naviNarrator from '@/services/NaviNarrator';
+import { claimAnonymousSync, startNaviSync } from '@/services/naviSyncClient';
+import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import {
   classifyPreAuthIntent,
   markVoicePreferred,
 } from '@/services/naviVoiceSession';
-import { interpretCommand } from '@/services/naviIntentClassifier';
-import { getNaviContextManager } from '@/services/NaviContextManager';
 import { correctUtterance } from '@/services/voice/correctUtterance';
-import { loadVoicePreferences } from '@/services/voice/voicePreferences';
 import { isExpoGo } from '@/services/voice/voiceDiagnostics';
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Stack, router } from 'expo-router';
-import * as SplashScreen from 'expo-splash-screen';
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Text, View } from 'react-native';
-import { useFonts } from 'expo-font';
+import { loadVoicePreferences } from '@/services/voice/voicePreferences';
 import {
   Manrope_400Regular,
   Manrope_500Medium,
@@ -44,6 +38,15 @@ import {
   Sora_600SemiBold,
   Sora_700Bold,
 } from '@expo-google-fonts/sora';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useFonts } from 'expo-font';
+import { Stack, router } from 'expo-router';
+import * as SplashScreen from 'expo-splash-screen';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, Text, View } from 'react-native';
+
+import { Ionicons } from '@expo/vector-icons';
+import { TouchableOpacity } from 'react-native';
 
 /**
  * THE ACCESSIBILITY TYPEFACES — OpenDyslexic and Atkinson Hyperlegible.
@@ -122,6 +125,7 @@ function RootNavigator() {
   const authRef = useRef(null);
   const { applyLocalAdaptation, tokens } = useNaviTheme();
   const { colors, font } = tokens;
+  const [dismissedVoiceNotice, setDismissedVoiceNotice] = useState(false);
 
   useEffect(() => {
     stepRef.current = step;
@@ -226,6 +230,8 @@ function RootNavigator() {
     }
 
     decideFirstStep();
+
+    
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       if (session) {
@@ -386,7 +392,14 @@ function RootNavigator() {
           return;
         }
 
-        if (action?.type === 'navigate' && action.url) {
+        // Pure « va sur fnac.com » may shortcut. Compound « va sur … et chercher »
+        // must keep the full utterance — rewriting to « Va sur https://… » was
+        // dropping search/filter and early-exiting with « est ouvert ».
+        if (
+          action?.type === 'navigate' &&
+          action.url &&
+          !isCompoundBrowseUtterance(trimmed)
+        ) {
           const site = action.site || action.url;
           getNaviContextManager().switchSite(site, action.url);
           await naviVoice.speak(`J'ouvre ${site}`);
@@ -396,6 +409,19 @@ function RootNavigator() {
           });
           if (result?.started === 'handoff') router.push('/(tabs)/');
           return;
+        }
+
+        if (isCompoundBrowseUtterance(trimmed)) {
+          const siteMatch = trimmed.match(/\b([a-z0-9-]+\.(com|fr|net|org|io))\b/i);
+          const brand = /\bfnac\b/i.test(trimmed)
+            ? 'fnac.com'
+            : /\bboulanger\b/i.test(trimmed)
+              ? 'boulanger.com'
+              : null;
+          const domain = siteMatch?.[1]?.toLowerCase() || brand;
+          if (domain) {
+            getNaviContextManager().switchSite(domain, `https://${domain}`);
+          }
         }
 
         const result = await submitUserTurn(trimmed, {
@@ -448,26 +474,39 @@ function RootNavigator() {
       ) : null}
 
       {step === 'app' ? (
-        <>
-          {voiceLimited ? (
-            <View
-              style={{
-                position: 'absolute',
-                top: 48,
-                left: 16,
-                right: 16,
-                zIndex: 10000,
-                backgroundColor: colors.textPrimary,
-                borderRadius: 16,
-                padding: 12,
-              }}
-              accessibilityRole="alert"
-            >
-              <Text style={{ color: colors.background, fontSize: font(13) }}>
-                Voix limitée — installe l&apos;application (pas Expo Go) pour « Hey Navi » et la dictée.
-              </Text>
-            </View>
-          ) : null}
+  <>
+    {voiceLimited && !dismissedVoiceNotice ? (
+      <View
+        style={{
+          position: 'absolute',
+          top: 48,
+          left: 16,
+          right: 16,
+          zIndex: 10000,
+          backgroundColor: colors.textPrimary,
+          borderRadius: 16,
+          padding: 12,
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 10,
+        }}
+        accessibilityRole="alert"
+      >
+        <Text style={{ color: colors.background, fontSize: font(13), flex: 1 }}>
+          Voix limitée — installe l&apos;application (pas Expo Go) pour « Hey Navi » et la dictée.
+        </Text>
+
+        <TouchableOpacity
+          onPress={() => setDismissedVoiceNotice(true)}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          accessibilityLabel="Fermer l'avertissement"
+          accessibilityRole="button"
+        >
+          <Ionicons name="close" size={18} color={colors.background} />
+        </TouchableOpacity>
+      </View>
+    ) : null}
           <NaviTouchCapture>
             <Stack screenOptions={{ headerShown: false }}>
               <Stack.Screen name="(tabs)" options={{ headerShown: false }} />

@@ -31,11 +31,69 @@ FORBIDDEN_HIDE = {
     "video", "audio", "canvas", "*", ":root",
 }
 
+# Layout shells that ARE the page on Drupal / DSFR (BOFiP, etc.). The clutter
+# map ranks them by area; the model then "hides clutter" and the screen goes
+# beige. Refused even when present on the map.
+STRUCTURAL_SHELL_RE = re.compile(
+    r"(?:"
+    r"dialog-off-canvas-main-canvas"
+    r"|off-canvas-main"
+    r"|layout-container"
+    # Drupal BOFiP: the article column. Hiding it leaves header+search on cream.
+    r"|main-container"
+    r"|js-quickedit-main-content"
+    r"|block-system-main"
+    r"|region-content"
+    r"|\.fr-container\b"
+    r"|fr-grid-row"
+    r"|#main-content\b"
+    r"|#main\b"
+    r"|\[role\s*=\s*[\"']?main[\"']?\]"
+    r"|#page-wrapper\b"
+    r"|#wrapper\b"
+    r"|site-wrapper"
+    r"|page-wrapper"
+    r")",
+    re.IGNORECASE,
+)
+
+# Static blocks covering this much of the viewport are the page, not furniture.
+# Fixed/sticky overlays may still be offered (consent walls, promos).
+LARGE_CONTENT_AREA_PCT = 28.0
+
 MAX_SELECTOR_CHARS = 120
 MAX_HIDE_SELECTORS = 40
 MAX_CSS_CHARS = 8000
 
 VALID_READING_LEVELS = {"simple", "intermediaire", "standard"}
+
+
+def is_structural_shell_selector(selector: Any) -> bool:
+    """True when hiding this would remove the page shell, not furniture."""
+    if not isinstance(selector, str):
+        return False
+    return bool(STRUCTURAL_SHELL_RE.search(selector.strip()))
+
+
+def is_large_static_content_block(block: Any) -> bool:
+    """
+    True for big, in-flow blocks — almost always the article column.
+
+    On BOFiP the clutter map ranks `.main-container` near the top by area; the
+    model then "hides non-essential chrome" and the user is left with header +
+    search on a cream void. Overlays (fixed/sticky) are exempt: those are the
+    banners this map exists to remove.
+    """
+    if not isinstance(block, dict):
+        return False
+    pos = str(block.get("position") or "static").strip().lower()
+    if pos in ("fixed", "sticky"):
+        return False
+    try:
+        area = float(block.get("areaPct"))
+    except (TypeError, ValueError):
+        return False
+    return area >= LARGE_CONTENT_AREA_PCT
 
 
 def is_safe_hide_selector(selector: Any) -> bool:
@@ -58,6 +116,9 @@ def is_safe_hide_selector(selector: Any) -> bool:
         return False
 
     if text.lower() in FORBIDDEN_HIDE:
+        return False
+
+    if is_structural_shell_selector(text):
         return False
 
     return True
@@ -125,13 +186,23 @@ def _selector_on_map(candidate: str, offered: set[str]) -> Optional[str]:
     return None
 
 
-def _safe_hide_selectors(raw: Any, offered: Optional[set[str]] = None) -> list[str]:
+def _safe_hide_selectors(
+    raw: Any,
+    offered: Optional[set[str]] = None,
+    protected: Optional[set[str]] = None,
+) -> list[str]:
     """
     `is_safe_hide_selector` answers "would this be harmful".
     `offered` answers "does this correspond to anything on the page".
+    `protected` answers "is this a reading root we must keep".
     """
     if not isinstance(raw, list):
         return []
+    protected_norm = {
+        _norm_attr_quotes(str(p).strip())
+        for p in (protected or set())
+        if str(p or "").strip()
+    }
     seen: set[str] = set()
     out: list[str] = []
     for item in raw:
@@ -144,6 +215,21 @@ def _safe_hide_selectors(raw: Any, offered: Optional[set[str]] = None) -> list[s
                 print(f"[page_adapter] refused selector not on the page: {text[:60]}")
                 continue
             text = mapped
+        text_n = _norm_attr_quotes(text)
+        if text_n in protected_norm or text in (protected or set()):
+            print(f"[page_adapter] refused hide of reading root: {text[:60]}")
+            continue
+        # Also refuse hides that are an ancestor-looking match of a protected id.
+        blocked = False
+        for prot in protected_norm:
+            if prot and (prot in text_n or text_n in prot):
+                # Only when both look like the same node family (#main-content).
+                if prot.startswith("#") or text_n.startswith("#"):
+                    blocked = True
+                    break
+        if blocked:
+            print(f"[page_adapter] refused hide overlapping reading root: {text[:60]}")
+            continue
         if text in seen:
             continue
         seen.add(text)
@@ -267,11 +353,131 @@ def build_page_outline(structure: dict[str, Any]) -> list[str]:
     return out
 
 
+FOCUS_ROOT_FORBIDDEN = {"html", "body", "*", ":root", "div", "span"}
+
+SITE_RULE_LIST_LIMITS = {
+    "carouselTracks": 8,
+    "carouselSlides": 8,
+    "singleRotators": 5,
+    "focusRoots": 4,
+    "faintSelectors": 10,
+    "readingColumns": 4,
+}
+
+
+def _safe_site_rule_selector(selector: Any, offered: Optional[set[str]] = None) -> Optional[str]:
+    """Selector for siteRules — same injection safety as hides, map-constrained."""
+    if not is_safe_hide_selector(selector):
+        return None
+    text = str(selector).strip()
+    if offered is not None:
+        if text not in offered:
+            mapped = _selector_on_map(text, offered)
+            if mapped is None:
+                print(f"[page_adapter] refused siteRules selector not on the page: {text[:60]}")
+                return None
+            text = mapped
+    return text
+
+
+def _safe_site_rule_list(
+    raw: Any,
+    offered: Optional[set[str]],
+    max_items: int,
+) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        text = _safe_site_rule_selector(item, offered)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _safe_focus_roots(raw: Any, offered: Optional[set[str]]) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if not text or len(text) > MAX_SELECTOR_CHARS:
+            continue
+        bare = text.lower().split("[", 1)[0].strip()
+        if bare in FOCUS_ROOT_FORBIDDEN:
+            continue
+        if re.search(r"[{}<>;]", text) or "@" in text:
+            continue
+        if offered is not None:
+            if text not in offered:
+                mapped = _selector_on_map(text, offered)
+                if mapped is None:
+                    continue
+                text = mapped
+        if text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+        if len(out) >= SITE_RULE_LIST_LIMITS["focusRoots"]:
+            break
+    return out
+
+
+def _safe_reading_columns(raw: Any, offered: Optional[set[str]]) -> list[str]:
+    return _safe_focus_roots(raw, offered)
+
+
+def sanitize_site_rules(
+    raw: Any,
+    offered: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """Model siteRules reduced to selectors present on the feature map."""
+    data = raw if isinstance(raw, dict) else {}
+    if offered is not None and not offered:
+        return {}
+
+    rules: dict[str, Any] = {}
+    for key in ("carouselTracks", "carouselSlides", "singleRotators", "faintSelectors"):
+        picked = _safe_site_rule_list(
+            data.get(key),
+            offered,
+            SITE_RULE_LIST_LIMITS[key],
+        )
+        if picked:
+            rules[key] = picked
+
+    focus = _safe_focus_roots(data.get("focusRoots"), offered)
+    if focus:
+        rules["focusRoots"] = focus
+
+    reading_cols = _safe_reading_columns(data.get("readingColumns"), offered)
+    if reading_cols:
+        rules["readingColumns"] = reading_cols
+
+    footer_raw = data.get("footerDark")
+    if isinstance(footer_raw, str) and footer_raw.strip():
+        footer = _safe_site_rule_selector(footer_raw.strip(), offered)
+        if footer:
+            rules["footerDark"] = footer
+
+    return rules
+
+
 def sanitize_adaptation(
     parsed: Any,
     offered: Optional[set[str]] = None,
     *,
     page_outline: Optional[list[str]] = None,
+    offered_features: Optional[set[str]] = None,
+    protected_roots: Optional[set[str]] = None,
 ) -> dict:
     """A model's proposal, reduced to what may safely be injected."""
     data = parsed if isinstance(parsed, dict) else {}
@@ -301,9 +507,15 @@ def sanitize_adaptation(
         },
         "cssOverrides": _safe_css(data.get("cssOverrides")),
         "elementsToHideSelectors": _safe_hide_selectors(
-            data.get("elementsToHideSelectors"), offered
+            data.get("elementsToHideSelectors"),
+            offered,
+            protected=protected_roots,
         ),
         "pageOutline": list(page_outline or []),
+        "siteRules": sanitize_site_rules(
+            data.get("siteRules"),
+            offered_features,
+        ),
     }
 
 
@@ -330,10 +542,24 @@ Ton travail :
 4. elementsToHideSelectors — UNIQUEMENT des sélecteurs présents dans la CARTE
    fournie. N'invente aucun sélecteur. Les bandeaux de consentement déjà traités
    côté client (Didomi, etc.) n'ont pas besoin d'être re-proposés.
+5. siteRules — règles de page structurées, UNIQUEMENT à partir de la CARTE DES
+   FONCTIONNALITÉS (feature_map) :
+   - carouselTracks / carouselSlides : carrousels animés (role carousel)
+   - singleRotators : bannière hero à une seule image qui change
+   - footerDark : pied de page sombre (role footer)
+   - faintSelectors : adresses ou texte gris (role address)
+   - focusRoots / readingColumns : colonnes de lecture (role readingRoot)
+   Ne propose siteRules que si le profil indique reduceMotion, hesitation_rate
+   élevé, ou reading_comfort bas. Sinon renvoie siteRules: {}.
 
 RÈGLES ABSOLUES :
 - Ne masque JAMAIS body, main, h1, ni le contenu principal (isLandmark / main).
+- Ne masque JAMAIS les coques de page : .layout-container,
+  .dialog-off-canvas-main-canvas, .fr-container, .fr-grid-row, #main-content.
+  Ce sont des structures Drupal/DSFR — les masquer vide l'écran.
 - Préfère masquer les blocs fixed/sticky à fort areaPct et les modales.
+- Un gros areaPct sur un bloc static n'est PAS une raison de le masquer : c'est
+  souvent le contenu lui-même.
 - Dans le doute, propose MOINS. Une page un peu chargée reste utilisable ;
   une page vide ne l'est pas."""
 
@@ -387,6 +613,12 @@ def _render_clutter_map(blocks: list[dict[str, Any]]) -> str:
         sel = str(block.get("selector") or "").strip()
         if not sel:
             continue
+        # Structural shells stay off the hide menu; listing them invited BOFiP
+        # blanking when areaPct was huge. Same for large in-flow content blocks.
+        if is_structural_shell_selector(sel) or not is_safe_hide_selector(sel):
+            continue
+        if is_large_static_content_block(block):
+            continue
         area = block.get("areaPct")
         pos = block.get("position") or "static"
         role = block.get("role") or block.get("tag") or "?"
@@ -398,15 +630,32 @@ def _render_clutter_map(blocks: list[dict[str, Any]]) -> str:
     return "\n".join(lines) or "  (carte vide — masque peu ou rien)"
 
 
+def _render_feature_map(blocks: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for block in blocks[:40]:
+        if not isinstance(block, dict):
+            continue
+        sel = str(block.get("selector") or "").strip()
+        if not sel:
+            continue
+        role = str(block.get("role") or "?")
+        area = block.get("areaPct")
+        sample = str(block.get("textSample") or "")[:100].replace("\n", " ")
+        lines.append(f"  - {sel} | {role} | {area}% | « {sample} »")
+    return "\n".join(lines) or "  (carte vide — pas de siteRules)"
+
+
 def build_prompt(
     url: str,
     structure: dict[str, Any],
     profile: dict[str, Any],
     clutter_map: Optional[list[dict[str, Any]]] = None,
+    feature_map: Optional[list[dict[str, Any]]] = None,
 ) -> str:
     headings = (structure.get("headings") or [])[:10]
     text = str(structure.get("main_content_text") or "")[:1500]
     blocks = clutter_map if isinstance(clutter_map, list) else []
+    features = feature_map if isinstance(feature_map, list) else []
 
     return f"""PAGE : {url}
 
@@ -415,6 +664,9 @@ PROFIL D'ACCESSIBILITÉ (mesures réelles) :
 
 CARTE DES BLOCS (choisis UNIQUEMENT parmi ces sélecteurs pour masquer) :
 {_render_clutter_map(blocks)}
+
+CARTE DES FONCTIONNALITÉS (choisis UNIQUEMENT parmi ces sélecteurs pour siteRules) :
+{_render_feature_map(features)}
 
 STRUCTURE (résumé) :
   titres : {headings}
@@ -434,6 +686,7 @@ def adapt_page(
     structure: dict[str, Any],
     profile: dict[str, Any],
     clutter_map: Optional[list[dict[str, Any]]] = None,
+    feature_map: Optional[list[dict[str, Any]]] = None,
 ) -> dict:
     """
     Structure + optional clutter map + profile -> a safe adaptation.
@@ -444,17 +697,43 @@ def adapt_page(
     # Only omit the map (None) for legacy callers → harmfulness check alone.
     if isinstance(clutter_map, list):
         blocks = clutter_map
+        # Do not offer structural shells to the model — largest-area ranking
+        # otherwise invites blanking Drupal/DSFR pages (BOFiP beige screen).
         offered = {
             str(b.get("selector") or "").strip()
             for b in blocks
-            if isinstance(b, dict) and str(b.get("selector") or "").strip()
+            if isinstance(b, dict)
+            and str(b.get("selector") or "").strip()
+            and is_safe_hide_selector(str(b.get("selector") or "").strip())
+            and not is_large_static_content_block(b)
         }
     else:
         blocks = []
         offered = None
 
+    if isinstance(feature_map, list):
+        feature_blocks = feature_map
+        offered_features = {
+            str(b.get("selector") or "").strip()
+            for b in feature_blocks
+            if isinstance(b, dict) and str(b.get("selector") or "").strip()
+        }
+        protected_roots = {
+            str(b.get("selector") or "").strip()
+            for b in feature_blocks
+            if isinstance(b, dict)
+            and str(b.get("role") or "").lower() in ("readingroot", "main", "article")
+            and str(b.get("selector") or "").strip()
+        }
+    else:
+        offered_features = None
+        protected_roots = set()
+        feature_blocks = []
+
     system = SYSTEM_PROMPT
-    user = build_prompt(url, structure, profile, clutter_map=blocks)
+    user = build_prompt(
+        url, structure, profile, clutter_map=blocks, feature_map=feature_blocks
+    )
 
     # The cascade lives in `llm_chain` — see its docstring for why three copies
     # of it was a bug and not just duplication.
@@ -474,5 +753,11 @@ def adapt_page(
     # error. `sanitize_adaptation` turns it into an empty-but-valid adaptation,
     # and the device still applies its deterministic clutter pass on top.
     outline = build_page_outline(structure)
-    result = sanitize_adaptation(parsed, offered=offered, page_outline=outline)
+    result = sanitize_adaptation(
+        parsed,
+        offered=offered,
+        page_outline=outline,
+        offered_features=offered_features,
+        protected_roots=protected_roots,
+    )
     return result

@@ -5,26 +5,26 @@
  * On welcome/auth: one-shot wake + dictation so host guides (speakThenListen) own the mic.
  */
 
+import { useVoiceStatus } from '@/hooks/useVoiceStatus';
+import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
+import { markVoicePreferred } from '@/services/naviVoiceSession';
+import { messageForDictationError } from '@/services/voice/voiceMicHandler';
 import { Ionicons } from '@expo/vector-icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
+  Dimensions,
+  PanResponder,
   StyleSheet,
   Text,
   View,
-  PanResponder,
-  Dimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { useVoiceStatus } from '@/hooks/useVoiceStatus';
+import naviVoice from './NaviVoice';
 import NaviListeningOverlay from './ui/NaviListeningOverlay';
 import NaviOrb from './ui/NaviOrb';
 import { naviMicSlot, naviTabBarHeight } from './ui/NaviTabBar';
-import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
-import { markVoicePreferred } from '@/services/naviVoiceSession';
-import { messageForDictationError } from '@/services/voice/voiceMicHandler';
-import naviVoice from './NaviVoice';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 const ECHO_MS = 2200;
@@ -278,7 +278,7 @@ export default function NaviFloatingMic({
         setIsListening(false);
         setMicReady(false);
         setHeard('');
-        flash('Micro en veille');
+        
       },
       onUtterance: async (text) => {
         const trimmed = String(text || '').trim();

@@ -157,6 +157,53 @@ def test_a_refused_selector_does_not_take_the_good_ones_with_it():
     assert kept == ["nav", "aside", "footer"]
 
 
+def test_bofip_structural_shells_are_never_hidden():
+    """THE BEIGE SCREEN. Model hid Drupal/DSFR wrappers ranked largest on the map."""
+    shells = [
+        ".dialog-off-canvas-main-canvas",
+        ".layout-container",
+        ".main-container",
+        "div.main-container",
+        ".js-quickedit-main-content",
+        "div.fr-container",
+        "section.fr-container",
+        "div.fr-grid-row",
+        "#main-content",
+    ]
+    for sel in shells:
+        assert page_adapter.is_structural_shell_selector(sel), sel
+        assert not page_adapter.is_safe_hide_selector(sel), sel
+
+    offered = set(shells) | {"#didomi-host", ".cookie-banner"}
+    out = page_adapter.sanitize_adaptation(
+        {"elementsToHideSelectors": shells + ["#didomi-host"]},
+        offered=offered,
+    )
+    assert out["elementsToHideSelectors"] == ["#didomi-host"]
+
+
+def test_large_static_content_blocks_are_not_offered():
+    assert page_adapter.is_large_static_content_block(
+        {"selector": ".main-container", "areaPct": 55, "position": "static"}
+    )
+    assert not page_adapter.is_large_static_content_block(
+        {"selector": "#didomi-host", "areaPct": 80, "position": "fixed"}
+    )
+    assert not page_adapter.is_large_static_content_block(
+        {"selector": ".side-promo", "areaPct": 12, "position": "static"}
+    )
+
+def test_reading_root_from_feature_map_cannot_be_hidden():
+    out = page_adapter.sanitize_adaptation(
+        {"elementsToHideSelectors": ["#main-content", "nav"]},
+        offered={"#main-content", "nav"},
+        protected_roots={"#main-content"},
+    )
+    # #main-content is also a structural shell; either way it must not survive.
+    assert "#main-content" not in out["elementsToHideSelectors"]
+    assert out["elementsToHideSelectors"] == ["nav"]
+
+
 def test_duplicates_collapse_and_the_list_is_bounded():
     parsed = {"elementsToHideSelectors": ["nav"] * 10 + [f".ad-{i}" for i in range(100)]}
     kept = page_adapter.sanitize_adaptation(parsed)["elementsToHideSelectors"]
@@ -192,6 +239,7 @@ def test_no_model_answer_still_yields_a_usable_object():
             "cssOverrides",
             "elementsToHideSelectors",
             "pageOutline",
+            "siteRules",
         }
 
 
@@ -333,20 +381,11 @@ def test_adapt_page_empty_clutter_map_list_fail_closes(monkeypatch):
     """Client sent clutter_map=[] — offered is empty set, invented hides dropped."""
     invented = {"elementsToHideSelectors": ["nav", "aside", ".cookie-banner"]}
 
-    class _Gemini:
-        @staticmethod
-        def gemini_cooling_down():
-            return False
-
-        @staticmethod
-        def gemini_configured_for(_agent):
-            return True
-
-        @staticmethod
-        def complete_json(*_a, **_k):
-            return invented
-
-    monkeypatch.setitem(sys.modules, "gemini_client", _Gemini())
+    monkeypatch.setattr(
+        page_adapter.llm_chain,
+        "complete_json",
+        lambda *a, **k: (invented, "test"),
+    )
 
     out = page_adapter.adapt_page(
         "https://example.com",
@@ -436,3 +475,63 @@ def test_single_quoted_data_navi_block_maps_to_device_stamp():
         page_adapter._selector_on_map("[data-navi-block='b7']", OFFERED)
         == '[data-navi-block="b7"]'
     )
+
+
+FEATURE_OFFERED = {
+    "#FnacFooter",
+    ".hero-slider",
+    ".hero-slide",
+    "main",
+    "address.store-line",
+}
+
+
+def test_site_rules_refuse_selectors_not_on_feature_map():
+    raw = {
+        "siteRules": {
+            "carouselTracks": [".invented-carousel", ".hero-slider"],
+            "footerDark": "#FnacFooter",
+            "focusRoots": ["body"],
+        }
+    }
+    out = page_adapter.sanitize_adaptation(
+        raw, offered=set(), offered_features=FEATURE_OFFERED
+    )
+    rules = out["siteRules"]
+    assert rules.get("carouselTracks") == [".hero-slider"]
+    assert rules.get("footerDark") == "#FnacFooter"
+    assert "focusRoots" not in rules
+
+
+def test_site_rules_empty_when_feature_map_empty():
+    raw = {
+        "siteRules": {
+            "carouselTracks": [".hero-slider"],
+            "faintSelectors": ["address.store-line"],
+        }
+    }
+    out = page_adapter.sanitize_adaptation(
+        raw, offered=set(), offered_features=set()
+    )
+    assert out["siteRules"] == {}
+
+
+def test_site_rules_accepts_fnac_like_carousel_and_address():
+    raw = {
+        "siteRules": {
+            "carouselTracks": [".hero-slider"],
+            "carouselSlides": [".hero-slide"],
+            "faintSelectors": ["address.store-line"],
+            "focusRoots": ["main"],
+            "readingColumns": ["main"],
+        }
+    }
+    out = page_adapter.sanitize_adaptation(
+        raw, offered=set(), offered_features=FEATURE_OFFERED
+    )
+    rules = out["siteRules"]
+    assert rules["carouselTracks"] == [".hero-slider"]
+    assert rules["carouselSlides"] == [".hero-slide"]
+    assert rules["faintSelectors"] == ["address.store-line"]
+    assert rules["focusRoots"] == ["main"]
+    assert rules["readingColumns"] == ["main"]

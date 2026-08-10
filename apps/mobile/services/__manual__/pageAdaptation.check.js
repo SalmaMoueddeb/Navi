@@ -190,6 +190,41 @@ check('THE ONE THAT MATTERS: body and bare tags are dropped in-page', () => {
   assert.ok(rule.includes('nav') && rule.includes('aside'), 'the useful ones survive');
 });
 
+check('Drupal/DSFR page shells never become permanent CSS hides', () => {
+  const { css } = runInFakeDom(
+    buildAdaptationScript(
+      {
+        elementsToHideSelectors: [
+          '.dialog-off-canvas-main-canvas',
+          '.layout-container',
+          '.main-container',
+          'div.fr-container',
+          '#main-content',
+          'nav.cookie',
+        ],
+      },
+      {}
+    )
+  );
+  const rule = hideRule(css);
+  for (const bad of [
+    'dialog-off-canvas-main-canvas',
+    'layout-container',
+    'main-container',
+    'fr-container',
+    '#main-content',
+  ]) {
+    assert.ok(!rule.includes(bad), `shell reached the page: ${bad}`);
+  }
+  assert.ok(rule.includes('nav.cookie'), 'non-shell model hide still applies');
+});
+
+check('injected script refuses hides that touch the reading root', () => {
+  const script = buildAdaptationScript({}, {});
+  assert.ok(script.includes('hideTouchesReadingRoot'), 'reading-root hide guard');
+  assert.ok(script.includes('main-container'), 'BOFiP main-container in shell list');
+});
+
 check('a selector carrying its own rules is refused', () => {
   const { css } = runInFakeDom(
     buildAdaptationScript(
@@ -224,7 +259,10 @@ check('neutral profile still gets a visible reading floor', () => {
   assert.ok(css.includes('#1A1A1A'), 'dark text');
   assert.ok(css.includes('letter-spacing'), 'letter spacing on reading column');
   assert.ok(css.includes('max-width: 38rem'), 'reading column');
-  assert.ok(css.includes('a, a:visited'), 'global link restyle for visibility');
+  assert.ok(
+    /a,\s*[^\{]*a:visited|a:visited/.test(css) && css.includes('text-decoration: underline'),
+    'link restyle for visibility (scoped to reading roots)'
+  );
   assert.ok(!css.includes('p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th, label {'), 'no global text restyle');
   // Body must not carry line-height / letter-spacing (that overflows chrome).
   assert.ok(!/body[^\{]*\{[^}]*line-height/i.test(css), 'no body line-height');
@@ -276,6 +314,12 @@ check('Compte Grand / large scale activates Atkinson in Adapter', () => {
     buildAdaptationScript({}, { fontScale: 1.25 }, { fontFamily: 'system' })
   );
   assert.ok(byScale.includes('Atkinson Hyperlegible'), 'fontScale ≥ 1.25 → Atkinson');
+  const byFloorScript = buildAdaptationScript(
+    {},
+    { fontScale: 1.15, textSize: 'normal' },
+    { fontFamily: 'system' }
+  );
+  assert.ok(byFloorScript.includes('Atkinson Hyperlegible'), 'reading floor 1.15 → Atkinson');
 });
 
 check('profile floors raise above the base 1.15', () => {
@@ -306,8 +350,91 @@ check('muted selectors force ink colour in generated CSS', () => {
   const { css } = runInFakeDom(buildAdaptationScript({}, { fontScale: 1 }));
   assert.ok(css.includes('[class*="muted"]'), 'muted class in CSS');
   assert.ok(css.includes('[class*="gray"]') || css.includes('[class*="grey"]'), 'gray class');
-  assert.ok(/main span/.test(css) || /main[^\{]*span/.test(css) || css.includes('main span'), 'span ink in column');
   assert.ok(css.includes('#1A1A1A'), 'ink colour');
+});
+
+check('injected script includes WCAG faint-text pass (naviNeedsInk)', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(script.includes('naviNeedsInk'), 'contrast helper injected');
+  assert.ok(script.includes('faintCandidates'), 'page-wide faint scan');
+  assert.ok(script.includes('repainted'), 'repaint counter');
+});
+
+check('injected script pauses video/audio and marquee', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(script.includes('__naviHold'), 'play listener hold');
+  assert.ok(script.includes('player.pause()'), 'pause players');
+  assert.ok(script.includes('marquees[mq].stop()'), 'stop marquee');
+});
+
+check('clearAdaptationJs removes media hold listeners', () => {
+  const undo = clearAdaptationJs();
+  assert.ok(undo.includes('removeEventListener(\'play\', player.__naviHold)'));
+  assert.ok(undo.includes('delete player.__naviHold'));
+});
+
+check('the ribbon carries a close button the reader can actually hit', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(script.includes('data-navi-ribbon-close'), 'close button');
+  assert.ok(script.includes("close.setAttribute('aria-label'"), 'labelled for screen readers');
+  assert.ok(script.includes('width:44px!important;height:44px!important'), 'target size');
+  // The ribbon itself stays transparent to taps so it never eats a link under
+  // it — the button is the one child that takes them back.
+  assert.ok(script.includes('pointer-events:auto!important'), 'button takes taps');
+});
+
+check('THE DISMISSAL STICKS: no ribbon, and no band of empty page either', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  // The SPA re-hide pass and every A+ / A- re-injection call ensureRibbon.
+  assert.ok(script.includes('if (window.__naviRibbonDismissed) return;'), 'ensureRibbon guard');
+  assert.ok(script.includes('if (!ribbonOff) setImportant('), 'inline clearance guard');
+  // Clearance lives in the permanent stylesheet as !important, so removing the
+  // inline value alone would leave 2.75rem of nothing above the article.
+  assert.ok(
+    script.includes("'html:not([data-navi-ribbon-off]) body, '"),
+    'stylesheet clearance is scoped to a ribbon that exists'
+  );
+  const backgroundRule = script.includes(
+    "'body, #__next, #root, #app { background: ' + bg + ' !important; '"
+  );
+  assert.ok(backgroundRule, 'background rule still stands on its own');
+  assert.ok(
+    !/#app \{ background[^}]*padding-top/.test(script),
+    'clearance must not ride along with the background rule'
+  );
+});
+
+check('Retablir takes the dismissal marker but not the reader decision', () => {
+  const undo = clearAdaptationJs();
+  assert.ok(undo.includes("removeAttribute('data-navi-ribbon-off')"), 'marker cleared');
+  // Kept on purpose: this undo runs before every A+ / A- re-injection, and the
+  // re-injection re-stamps the marker from the flag.
+  assert.ok(!/__naviRibbonDismissed\s*=/.test(undo), 'the flag survives the undo');
+  assert.ok(!/delete\s+window\.__naviRibbonDismissed/.test(undo), 'the flag is not deleted');
+});
+
+check('faint pass handles leaf wrappers and fnac footer', () => {
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(script.includes('nodeVisibleText'), 'leaf text helper');
+  assert.ok(script.includes('naviBgIsDark'), 'dark surface detection');
+  assert.ok(script.includes('#FnacFooter'), 'fnac footer selector');
+  assert.ok(script.includes('footer[role="contentinfo"]'), 'contentinfo footer');
+  assert.ok(script.includes("setImportant(footer, 'background', bg)"), 'dark footer → cream');
+});
+
+check('siteRules drive carousel, faint, and footer inject', () => {
+  const script = buildAdaptationScript(
+    {
+      siteRules: {
+        carouselTracks: ['.site-carousel'],
+        footerDark: '#FnacFooter',
+        faintSelectors: ['address'],
+      },
+    },
+    { fontScale: 1 }
+  );
+  assert.ok(script.includes('.site-carousel'));
+  assert.ok(script.includes('repaintFaintNode'));
 });
 
 check('linearise is opt-in: an unmeasured profile keeps the page layout', () => {
@@ -572,7 +699,92 @@ check('THE SILENT HOLE: reading area is summed over text blocks', () => {
     !/roots\[i\]\.getClientRects\(\)/.test(script),
     'the roots own rect must no longer be what is measured'
   );
+  assert.ok(
+    /getComputedStyle\(nodes\[b\]\)\.position/.test(script) &&
+      script.includes("pos === 'fixed'") &&
+      script.includes("pos === 'sticky'"),
+    'fixed/sticky blocks are excluded from keptRatio baseline'
+  );
+  assert.ok(script.includes('isChromeHide'), 'chrome hides skip auto-undo');
+  assert.ok(script.includes('readingArea(safeHides)'), 'baseline excludes intentional hides');
 });
 
+
+// --- the two locks that let fnac.com go white -------------------------------
+//
+// The emptiness net reads `keptRatio < 0.45 && <candidates>.length`, and during
+// an agent session BOTH halves were dead:
+//
+//   1. the candidate list held only the model's selectors, and
+//      `buildClutterOnlyScript` passes the built-in list as both `hides` and
+//      `knownClutter` — so the filter excluded all of it and the list was empty;
+//   2. `readingArea` measured inside main/article, and the Fnac homepage has
+//      neither, so `keptRatio` was null and the check was skipped outright.
+//
+// The log said it in one line: `page_ack {"hidden":4,"keptRatio":null}`, then
+// four empty snapshots and a user pressing Stop. These assert the source, which
+// is all a check can do without a DOM — the runtime behaviour needs a device.
+
+check('the undo pool is no longer restricted to the model’s picks', () => {
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../components/webview/naviAdaptationScripts.js'),
+    'utf8'
+  );
+  // The guard must key on the full pool, not on modelApplied — and must fire
+  // when keptRatio is null (BOFiP beige) as well as when it is low.
+  assert.ok(
+    /mustUndoBlank/.test(source) &&
+      /keptRatio\s*===\s*null/.test(source) &&
+      /modelApplied\.length\s*>\s*0/.test(source) &&
+      /hidden\s*>\s*0/.test(source),
+    'emptiness guard must treat keptRatio null as blank only when model hid nodes'
+  );
+  assert.ok(
+    /var undoCandidates = modelApplied\.concat\(everyHide\)/.test(source),
+    'built-in hides must be undoable too, after the model’s'
+  );
+  assert.ok(
+    /isStructuralShell|structuralShell/.test(source),
+    'Drupal/DSFR page shells must be refused at inject time'
+  );
+});
+
+check('the model’s picks are still sacrificed FIRST', () => {
+  // Order is the priority of what to give up: the least trustworthy hides go
+  // before the deterministic ones, so a page that only needed one rollback
+  // keeps its declutter.
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../components/webview/naviAdaptationScripts.js'),
+    'utf8'
+  );
+  const concat = source.indexOf('modelApplied.concat(everyHide)');
+  assert.ok(concat > -1);
+  assert.ok(
+    source.indexOf('everyHide.concat(modelApplied)') === -1,
+    'built-ins must not be rolled back before the model’s guesses'
+  );
+});
+
+check('a page with no main/article can still be measured', () => {
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../components/webview/naviAdaptationScripts.js'),
+    'utf8'
+  );
+  assert.ok(
+    /if \(!roots\.length && document\.body\) roots = \[document\.body\];/.test(source),
+    'readingArea gives up on exactly the page shape most likely to go blank'
+  );
+});
+
+check('the injected script still parses with both changes in it', () => {
+  // The guard that caught this three times: a backtick in a comment inside the
+  // template literal truncates the whole program.
+  const script = buildAdaptationScript(
+    { elementsToHideSelectors: ['.promo'], layout: {} },
+    { reduceMotion: true },
+    {}
+  );
+  assert.doesNotThrow(() => new (require('vm').Script)(`(function(){${script}})`));
+});
 
 console.log(`\n${checks} checks passed.`);

@@ -31,6 +31,10 @@ import {
   ACTION_RESULT_CHANNEL,
   NAVI_AGENT_SCRIPT,
   SNAPSHOT_CHANNEL,
+  DEBUG_EVENT_CHANNEL,
+  DEBUG_TARGET_CHANNEL,
+  SORT_DOM_DEBUG_CHANNEL,
+  APPLY_BUTTON_DEBUG_CHANNEL,
   requestSnapshotJs,
 } from '@/components/webview/naviAgentScripts';
 import {
@@ -39,6 +43,8 @@ import {
   READER_EXTRACT_CHANNEL,
   READER_EXTRACT_SCRIPT,
   CLUTTER_MAP_SCRIPT,
+  FEATURE_MAP_CHANNEL,
+  FEATURE_MAP_SCRIPT,
 } from '@/components/webview/naviInjectedScripts';
 import { FONT_LABELS } from '@/constants/accessibleFonts';
 import { BRAND_COLORS } from '@/constants/brandColors';
@@ -52,11 +58,14 @@ import {
   originOf,
   rememberAdaptationChoice,
 } from '@/services/NaviPageAdaptation';
+import { applySiteRules } from '@/services/calculations/siteRulesMerge';
 import {
   ADAPTATION_CHANNEL,
   buildAdaptationScript,
   clearAdaptationJs,
   fontFaceJs,
+  readingFloorFromProfile,
+  resolveReadingSettings,
 } from '@/components/webview/naviAdaptationScripts';
 import NaviReaderView from '@/components/NaviReaderView';
 import { useVoiceStatus } from '@/hooks/useVoiceStatus';
@@ -294,6 +303,7 @@ export default function BrowserScreen() {
   // than state because resolving it must not wait for a re-render.
   const pendingSnapshot = useRef(null);
   const pendingClutterMap = useRef(null);
+  const pendingFeatureMap = useRef(null);
   const pendingReader = useRef(null);
   const spokenBlockRef = useRef(null);
   // Bumped on every stop. A chained read checks it between blocks, which is
@@ -317,6 +327,8 @@ export default function BrowserScreen() {
   /** Adaptation payload for A+/Police re-inject without re-fetching the model. */
   const lastAdaptPayloadRef = useRef(null);
   const adaptationOnRef = useRef(false);
+  const isAdaptingRef = useRef(false);
+  const pendingOverlapPairsRef = useRef(null);
   useEffect(() => {
     adaptReadTextRef.current = adaptReadText;
   }, [adaptReadText]);
@@ -326,6 +338,9 @@ export default function BrowserScreen() {
   useEffect(() => {
     adaptationOnRef.current = adaptationOn;
   }, [adaptationOn]);
+  useEffect(() => {
+    isAdaptingRef.current = isAdapting;
+  }, [isAdapting]);
 
   // Filter suggestions based on input
   useEffect(() => {
@@ -579,6 +594,16 @@ export default function BrowserScreen() {
       // live. Hand those off before the one-shot explain-page waiter sees them.
       if (agentRef.current?.handleMessage(payload)) return;
 
+      if (
+        payload.channel === DEBUG_EVENT_CHANNEL ||
+        payload.channel === DEBUG_TARGET_CHANNEL ||
+        payload.channel === SORT_DOM_DEBUG_CHANNEL ||
+        payload.channel === APPLY_BUTTON_DEBUG_CHANNEL
+      ) {
+        console.log(`[${payload.channel}]`, payload.data);
+        return;
+      }
+
       // A snapshot is only ever produced in response to a request this screen
       // made, so it is routed to whoever is waiting rather than broadcast.
       if (payload.channel === SNAPSHOT_CHANNEL) {
@@ -591,6 +616,13 @@ export default function BrowserScreen() {
       if (payload.channel === CLUTTER_MAP_CHANNEL) {
         const resolve = pendingClutterMap.current;
         pendingClutterMap.current = null;
+        resolve?.(Array.isArray(payload.blocks) ? payload.blocks : []);
+        return;
+      }
+
+      if (payload.channel === FEATURE_MAP_CHANNEL) {
+        const resolve = pendingFeatureMap.current;
+        pendingFeatureMap.current = null;
         resolve?.(Array.isArray(payload.blocks) ? payload.blocks : []);
         return;
       }
@@ -667,7 +699,14 @@ export default function BrowserScreen() {
             })(),
           });
           if (typeof payload.overlapPairs === 'number') {
-            setAdaptOverlapPairs(payload.overlapPairs);
+            // Mid-pipeline acks (instant_reading → model_merged) used to bump
+            // overlapPairs and trigger reinjectAdaptation → clearAdaptationJs,
+            // which undid thousands of CSSOM writes between injects.
+            if (isAdaptingRef.current) {
+              pendingOverlapPairsRef.current = payload.overlapPairs;
+            } else {
+              setAdaptOverlapPairs(payload.overlapPairs);
+            }
           }
           if (payload.suggestReader) {
             setSuggestReader(true);
@@ -720,6 +759,20 @@ export default function BrowserScreen() {
       setTimeout(() => {
         if (pendingClutterMap.current === resolve) {
           pendingClutterMap.current = null;
+          resolve([]);
+        }
+      }, SNAPSHOT_TIMEOUT_MS);
+    });
+  }, []);
+
+  /** Carousel, footer, address, reading-root candidates for siteRules. */
+  const captureFeatureMap = useCallback(() => {
+    return new Promise((resolve) => {
+      pendingFeatureMap.current = resolve;
+      webViewRef.current?.injectJavaScript(FEATURE_MAP_SCRIPT);
+      setTimeout(() => {
+        if (pendingFeatureMap.current === resolve) {
+          pendingFeatureMap.current = null;
           resolve([]);
         }
       }, SNAPSHOT_TIMEOUT_MS);
@@ -894,7 +947,15 @@ export default function BrowserScreen() {
       fontFamily: font,
       textSize: tokens.textSize,
     });
-    const scale = Math.min(2, Math.max(1, (base.fontScale || 1) + adaptFontScaleOffset * 0.1));
+    const floor = readingFloorFromProfile({
+      textSize: tokens.textSize,
+      fontScale: tokens.fontScale,
+      adaptationFontScale: tokens.adaptationFontScale,
+    });
+    const scale = Math.min(
+      2,
+      Math.max(floor, base.fontScale || 1, 1) + adaptFontScaleOffset * 0.1
+    );
     return capDenseSitePresentation(
       {
         ...base,
@@ -902,7 +963,12 @@ export default function BrowserScreen() {
         fontScale: scale,
       },
       {
-        overlapPairs: adaptOverlapPairs,
+        // Prefer mid-pipeline ack over stale state so model_merged gets dense
+        // caps without a post-adapt reinject (which cleared + auto-undid).
+        overlapPairs:
+          typeof pendingOverlapPairsRef.current === 'number'
+            ? pendingOverlapPairsRef.current
+            : adaptOverlapPairs,
         textSize: tokens.textSize,
         fontScale: tokens.fontScale,
       }
@@ -917,6 +983,9 @@ export default function BrowserScreen() {
   }, [tokens.fontFamily, capabilitiesTick]);
 
   const reinjectAdaptation = useCallback(() => {
+    // Mid-pipeline (instant_reading → model_merged): clear+reinject fights the
+    // injects and logs as undo_restored storms. User A+/A−/Police only.
+    if (isAdaptingRef.current) return;
     const payload = lastAdaptPayloadRef.current;
     if (!payload || !adaptationOnRef.current || !webViewRef.current) return;
     const presentation = {
@@ -941,10 +1010,14 @@ export default function BrowserScreen() {
     });
   }, [readingPresentation, adaptFontFamily, adaptOverlapPairs]);
 
+  // Overlap from page_ack must NOT reinject — that re-cleared after model_merged
+  // and re-triggered adapt_auto_undo in a loop. Dense-site caps use the overlap
+  // already stored when building the next user-driven reinject / Adapter pass.
   useEffect(() => {
     if (!adaptationOn) return;
+    if (isAdaptingRef.current) return;
     reinjectAdaptation();
-  }, [adaptFontScaleOffset, adaptFontFamily, adaptOverlapPairs, adaptationOn, reinjectAdaptation]);
+  }, [adaptFontScaleOffset, adaptFontFamily, adaptationOn, reinjectAdaptation]);
 
   const speakAdaptText = useCallback((text) => {
     const spoken = String(text || '').trim();
@@ -1087,6 +1160,8 @@ export default function BrowserScreen() {
     }
 
     setIsAdapting(true);
+    isAdaptingRef.current = true;
+    pendingOverlapPairsRef.current = null;
     setPageSummary(null);
     let profileFont = adaptFontFamily;
     if (profileFont === 'system') {
@@ -1119,8 +1194,24 @@ export default function BrowserScreen() {
       fontFamily: tokens.fontFamily,
       highContrast: !!tokens.highContrast,
     };
+    // Mirror buildAdaptationScript: Adapter reading floor / large text → Atkinson
+    // even when Compte Police says system (button label may still say Système).
+    let injectFontFamily = presentation.fontFamily || 'system';
+    if (
+      injectFontFamily === 'system' &&
+      (String(adaptTokens.textSize || '').toLowerCase() === 'large' ||
+        String(adaptTokens.textSize || '').toLowerCase() === 'xlarge' ||
+        Number(presentation.fontScale) >= 1.15)
+    ) {
+      injectFontFamily = 'atkinson';
+    }
+    const presentationForInject = {
+      ...presentation,
+      fontFamily: injectFontFamily,
+    };
     adaptLog('presentation', {
       fontScale: presentation.fontScale,
+      effectiveFontScale: resolveReadingSettings(adaptTokens, presentation).fontScale,
       simplify: presentation.simplify,
       speak: true,
       reduceMotion: true,
@@ -1131,6 +1222,7 @@ export default function BrowserScreen() {
       // real French sites is the only place they can actually be judged — a
       // check can prove the rule fired, not that the page reads better for it.
       fontFamily: presentation.fontFamily,
+      injectFontFamily,
       focusMode: presentation.focusMode,
       linearize: presentation.linearize,
       theme: presentation.theme,
@@ -1138,7 +1230,16 @@ export default function BrowserScreen() {
 
     const injectAdaptation = (adaptation, label) => {
       const hides = adaptation?.elementsToHideSelectors || [];
-      const script = buildAdaptationScript(adaptation, adaptTokens, presentation);
+      // Rebuild presentation each inject so pending overlapPairs from page_ack
+      // feed dense-site caps on model_merged without a clear+reinject.
+      const livePresentation = {
+        ...readingPresentation(injectFontFamily),
+        speak: false,
+        speakOnFocus: false,
+        reduceMotion: true,
+        fontFamily: injectFontFamily,
+      };
+      const script = buildAdaptationScript(adaptation, adaptTokens, livePresentation);
       lastAdaptationScriptRef.current = script;
       lastAdaptPayloadRef.current = { adaptation, adaptTokens };
       if (!webViewRef.current) {
@@ -1156,7 +1257,7 @@ export default function BrowserScreen() {
       // which is exactly the flicker a reader with low reading_comfort should
       // not have to absorb. Idempotent, so the second injectAdaptation of this
       // flow costs nothing.
-      webViewRef.current.injectJavaScript(fontFaceJs(presentation.fontFamily));
+      webViewRef.current.injectJavaScript(fontFaceJs(injectFontFamily));
       webViewRef.current.injectJavaScript(script);
       webViewRef.current.injectJavaScript(NAVI_AGENT_SCRIPT);
       setAdaptationOn(true);
@@ -1173,7 +1274,10 @@ export default function BrowserScreen() {
 
     try {
       adaptLog('clutter_map_request');
-      const clutterMap = await captureClutterMap();
+      const [clutterMap, featureMap] = await Promise.all([
+        captureClutterMap(),
+        captureFeatureMap(),
+      ]);
       adaptLog('clutter_map', {
         blocks: clutterMap.length,
         sample: clutterMap.slice(0, 3).map((b) => ({
@@ -1182,13 +1286,24 @@ export default function BrowserScreen() {
           pos: b?.position,
         })),
       });
+      adaptLog('feature_map', {
+        blocks: featureMap.length,
+        sample: featureMap.slice(0, 3).map((b) => ({
+          sel: b?.selector,
+          role: b?.role,
+        })),
+      });
 
       if (!clutterMap.length) {
         // Empty map → reading + local only; server refuses model hides (fail closed).
         adaptLog('map_empty_local_only');
       }
 
-      const instant = localClutterAdaptation(clutterMap);
+      const instant = applySiteRules(
+        localClutterAdaptation(clutterMap),
+        currentUrlRef.current || '',
+        true
+      );
       injectAdaptation(instant, 'instant_local');
 
       adaptLog('snapshot_request');
@@ -1207,10 +1322,15 @@ export default function BrowserScreen() {
       const resolvedTitle = String(snapshot.title || '').trim();
 
       const caps = getSharedNaviUserStateAgent()?.getLastCapabilities?.() || [];
-      adaptLog('model_request', { caps: caps.length, clutter: clutterMap.length });
+      adaptLog('model_request', {
+        caps: caps.length,
+        clutter: clutterMap.length,
+        features: featureMap.length,
+      });
       // Always send clutter_map (even []) so the server fail-closes invents hides.
       const result = await adaptPage(snapshot, {
         clutterMap,
+        featureMap,
         tokens: adaptTokens,
         capabilities: caps,
       });
@@ -1232,6 +1352,9 @@ export default function BrowserScreen() {
         fromCache: !!result.fromCache,
         localOnly: !!result.localOnly,
         hides: result.adaptation?.elementsToHideSelectors?.length || 0,
+        siteRules: result.adaptation?.siteRules
+          ? Object.keys(result.adaptation.siteRules)
+          : [],
         outlineItems: result.adaptation?.pageOutline?.length || 0,
         summaryChars: String(result.adaptation?.simplifiedSummary || '').length,
         readingLevel: result.adaptation?.readingLevel,
@@ -1256,14 +1379,21 @@ export default function BrowserScreen() {
       adaptWarn('exception', err?.message || String(err));
       setAdaptationOn(true);
     } finally {
+      const pendingOverlap = pendingOverlapPairsRef.current;
+      pendingOverlapPairsRef.current = null;
+      isAdaptingRef.current = false;
       setIsAdapting(false);
-      adaptLog('done', { adaptationOn: true });
+      if (typeof pendingOverlap === 'number') {
+        setAdaptOverlapPairs(pendingOverlap);
+      }
+      adaptLog('done', { adaptationOn: true, overlapPairs: pendingOverlap });
     }
   }, [
     adaptationOn,
     agentBusy,
     cacheAdaptOutline,
     captureClutterMap,
+    captureFeatureMap,
     captureSnapshot,
     isAdapting,
     readingPresentation,

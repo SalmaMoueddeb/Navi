@@ -77,3 +77,29 @@ check('effacer la saisie is not forbidden on search control', () => {
   );
   assert.strictEqual(guard.verdict, 'allow');
 });
+
+check('compound fnac phrase extracts PC Gamer before puis', () => {
+  const phrase =
+    'va sur le site web Fnac.com et puis chercher un PC Gamer et puis filtrer selon le prix';
+  const q = extractSearchQuery(phrase);
+  assert.ok(q);
+  assert.ok(/pc\s*gamer/i.test(q), q);
+  assert.ok(!/filtrer/i.test(q), q);
+});
+
+check('admitTask recovers query from user_goal when parameters empty', () => {
+  const admitted = admitTask({
+    status: 'feasible',
+    intent_type: 'direct_navigation',
+    target_site: 'fnac.com',
+    task_description: 'search_general',
+    parameters: {},
+    confidence: 0.9,
+    user_goal:
+      'va sur le site web Fnac.com et puis chercher un PC Gamer et puis filtrer selon le prix',
+  });
+  assert.ok(admitted.admitted);
+  assert.ok(admitted.task.parameters.query, JSON.stringify(admitted.task.parameters));
+  assert.ok(/gamer/i.test(admitted.task.parameters.query));
+  assert.ok(admitted.task.allowedValues.has('pc gamer') || [...admitted.task.allowedValues].some((v) => /gamer/i.test(v)));
+});

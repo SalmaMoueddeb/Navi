@@ -196,6 +196,31 @@ function evaluateActionResult(action, result, beforeSnapshot, afterSnapshot) {
         changes.url ||
         changes.title)
     ) {
+      // WHEN THE EXECUTOR SAYS THE CLICK DID NOTHING, IT DID NOTHING.
+      //
+      // This branch was written before the ActionOutcome contract and reads only
+      // the snapshot diff, so a URL change won outright — `impact: major`,
+      // `recovery: null`. On fnac.com that scored two wrong clicks as goal
+      // progress:
+      //
+      //     effect: "no_effect", changed: false, impact: "major"
+      //
+      // once for « Trouver mon magasin » clicked instead of the search box, once
+      // for a product card clicked instead of the sort control. Four of six
+      // budget steps went on the detour, the sub-goals were marked done, and
+      // Navi announced it had finished — from the store locator.
+      //
+      // Something moved the page; it was not this click. `significant` keeps the
+      // next plan working against the page that is actually there, while
+      // `chargeKind` bills it to the recovery reserve rather than the goal, and
+      // the recovery reason tells the agent its click missed.
+      if (result?.effect === 'no_effect') {
+        return {
+          impact: 'significant',
+          changes,
+          recovery: { needsStrategy: true, reason: 'silent_action' },
+        };
+      }
       return {
         impact: changes.url ? 'major' : 'significant',
         changes,
@@ -223,8 +248,29 @@ function evaluateActionResult(action, result, beforeSnapshot, afterSnapshot) {
     };
   }
 
+  // THE EXECUTOR'S VERDICT OUTRANKS THE SNAPSHOT DIFF.
+  //
+  // `no_effect` means the in-page executor watched the click land and saw it do
+  // nothing. When the URL then changes anyway, something moved the page — the
+  // site's own router, a pending redirect, a stray handler — but not this
+  // action, and crediting it is how two wrong clicks became a declared success
+  // on fnac.com:
+  //
+  //     effect: "no_effect", changed: false, impact: "major"
+  //
+  // Once, on « Trouver mon magasin » clicked instead of the search box. Again on
+  // a product card clicked instead of the sort control. Both billed as goal
+  // progress, four of six budget steps spent, sub-goals marked done, and Navi
+  // announcing it had finished from the store locator.
+  //
+  // `significant` rather than `none`: the page really is different and the next
+  // plan must be made against it. But it is not this action's achievement, and
+  // `chargeKind` bills it to the recovery reserve instead of the goal budget.
+  const silentButMoved = executorEffect === 'no_effect';
+
   let impact = 'none';
-  if (changes.url) impact = 'major';
+  if (changes.url && silentButMoved) impact = 'significant';
+  else if (changes.url) impact = 'major';
   else if (executorEffect === 'navigation') impact = 'major';
   else if (changes.elementDelta > SIGNIFICANT_ELEMENT_DELTA) impact = 'significant';
   else if (executorEffect === 'dom_change' || executorEffect === 'value_change') impact = 'minor';

@@ -20,6 +20,21 @@
  * descriptions of elements. Walking the real tree stays in the injected script.
  */
 
+/**
+ * Selectors for what is considered a text block unit.
+ */
+const FOCUS_BLOCK_SELECTORS = [
+  'p', 'li', 'h1', 'h2', 'h3', 'h4', 'blockquote', 'td',
+  'article section', '[role="article"]', '[class*="card"]', '[class*="store"]', 'address', 'figcaption'
+];
+
+/**
+ * Selectors for interactive controls that should be focus units on their own.
+ */
+const FOCUS_INTERACTIVE_SELECTORS = [
+  'button', 'a[href]', 'input', 'select', 'textarea', '[role="button"]', '[role="link"]'
+];
+
 /** Class fragments that name a card in every framework worth naming. */
 const CARD_HINTS = ['card', 'item', 'result', 'tile', 'product', 'entry', 'cell', 'row'];
 
@@ -167,6 +182,62 @@ function focusContainerFor(
   return candidates[candidates.length - 1];
 }
 
+/** Check if an element matches a selector list. */
+function matchesAny(element, selectors) {
+  if (!element || typeof element.matches !== 'function') return false;
+  for (var i = 0; i < selectors.length; i++) {
+    if (element.matches(selectors[i])) return true;
+  }
+  return false;
+}
+
+/**
+ * Identify the logical unit the reader tapped.
+ * Ascends until it hits an interactive element, a text block, or (if on a list page) a card container.
+ */
+function naviFocusUnit(element, opts) {
+  opts = opts || {};
+  var granularity = opts.granularity || 'block';
+  var parentOf = opts.parentOf;
+  var siblingsOf = opts.siblingsOf || null;
+  var isRoot = opts.isRoot || function() { return false; };
+
+  if (!element || typeof parentOf !== 'function') return element || null;
+  
+  var node = element;
+  var steps = 0;
+  while (node && steps < 12) {
+    if (isRoot(node) || STOP_TAGS.indexOf(tagOf(node)) !== -1) break;
+    
+    // Interactive element: stops here
+    if (matchesAny(node, FOCUS_INTERACTIVE_SELECTORS)) {
+      return node;
+    }
+    
+    // Text block: stops here IF not looking for cards
+    if (granularity !== 'card' && matchesAny(node, FOCUS_BLOCK_SELECTORS)) {
+      return node;
+    }
+    
+    // Card container
+    if (granularity === 'card') {
+      var cardContainer = focusContainerFor(node, { parentOf: parentOf, siblingsOf: siblingsOf, isRoot: isRoot, maxDepth: 4 });
+      if (cardContainer && cardContainer !== node) {
+         return cardContainer;
+      } else if (looksLikeCard(node)) {
+         return node;
+      }
+    }
+    
+    var next = parentOf(node);
+    if (!next || next === node) break;
+    node = next;
+    steps += 1;
+  }
+  
+  return element;
+}
+
 /**
  * The same decisions, as source, for injection into the WebView.
  *
@@ -177,6 +248,8 @@ function focusContainerFor(
  * calls; the DOM accessors are bound here so the caller passes plain elements.
  */
 const FOCUS_TARGETS_JS = [
+  `var FOCUS_BLOCK_SELECTORS = ${JSON.stringify(FOCUS_BLOCK_SELECTORS)};`,
+  `var FOCUS_INTERACTIVE_SELECTORS = ${JSON.stringify(FOCUS_INTERACTIVE_SELECTORS)};`,
   `var CARD_HINTS = ${JSON.stringify(CARD_HINTS)};`,
   `var CARD_TAGS = ${JSON.stringify(CARD_TAGS)};`,
   `var STOP_TAGS = ${JSON.stringify(STOP_TAGS)};`,
@@ -187,6 +260,8 @@ const FOCUS_TARGETS_JS = [
   shapeOf.toString(),
   focusGranularity.toString(),
   focusContainerFor.toString(),
+  matchesAny.toString(),
+  naviFocusUnit.toString(),
   'function naviFocusGranularity(containers) {',
   '  try { return focusGranularity(containers); } catch (e) { return "block"; }',
   '}',
@@ -203,9 +278,21 @@ const FOCUS_TARGETS_JS = [
   '    });',
   '  } catch (e) { return node; }',
   '}',
+  'function naviGetFocusUnit(node, granularity) {',
+  '  try {',
+  '    return naviFocusUnit(node, {',
+  '      granularity: granularity,',
+  '      parentOf: function (n) { return n.parentElement; },',
+  '      siblingsOf: function (n) { return n.parentElement ? Array.prototype.slice.call(n.parentElement.children) : [n]; },',
+  '      isRoot: function (n) { return !!(n.getAttribute && n.getAttribute("data-navi-reading-root")); }',
+  '    });',
+  '  } catch (e) { return node; }',
+  '}',
 ].join('\n');
 
 module.exports = {
+  FOCUS_BLOCK_SELECTORS,
+  FOCUS_INTERACTIVE_SELECTORS,
   CARD_HINTS,
   CARD_TAGS,
   STOP_TAGS,
@@ -216,5 +303,7 @@ module.exports = {
   shapeOf,
   focusGranularity,
   focusContainerFor,
+  matchesAny,
+  naviFocusUnit,
   FOCUS_TARGETS_JS,
 };

@@ -646,4 +646,73 @@ check('openAndPick is a known action type', () => {
   assert.ok(ACTION_TYPES.has('openAndPick'));
 });
 
+check('blocks Filtrer par Prix as sort target during sort subgoal', () => {
+  const { isFakePriceSortTarget } = require('../calculations/agentGuards');
+  const el = element({
+    ref: '15',
+    tag: 'button',
+    label: 'Filtrer par Prix croissant',
+  });
+  assert.strictEqual(isFakePriceSortTarget(el), true);
+  const task = admittedTask({
+    target_site: 'boulanger.com',
+    task_description: 'search_general',
+    parameters: { query: 'aspirateur', sort: 'prix croissant' },
+  });
+  task.subGoals = [
+    { order: 1, action: 'search', done: true },
+    { order: 2, action: 'sort', done: false },
+  ];
+  const verdict = checkAction(
+    { type: 'click', ref: '15', why: 'Filtrer par Prix croissant' },
+    {
+      elements: [el],
+      task,
+      currentSubGoal: '2:sort',
+    }
+  );
+  assert.strictEqual(verdict.verdict, 'block');
+  assert.strictEqual(verdict.reason, 'filter_label_not_sort_option');
+});
+
+check('allows Prix croissant radio even if why says filtrer', () => {
+  // Boulanger sid 4iq6pc: vision picked correct ref 15 but why said "filtrer",
+  // and the guard blocked the real sort radio. Element text only — never why.
+  const { isFakePriceSortTarget } = require('../calculations/agentGuards');
+  const el = element({
+    ref: '15',
+    tag: 'DIV',
+    role: 'radio',
+    label: 'Prix croissant',
+  });
+  assert.strictEqual(
+    isFakePriceSortTarget(el, {
+      why: "L'utilisateur a demandé de filtrer par prix croissant, et l'élément 15 correspond à 'Filtrer par Prix croissant'.",
+    }),
+    false
+  );
+  const task = admittedTask({
+    target_site: 'boulanger.com',
+    task_description: 'search_general',
+    parameters: { query: 'aspirateur', sort: 'prix croissant' },
+  });
+  task.subGoals = [
+    { order: 1, action: 'search', done: true },
+    { order: 2, action: 'sort', done: false },
+  ];
+  const verdict = checkAction(
+    {
+      type: 'click',
+      ref: '15',
+      why: "L'utilisateur a demandé de filtrer par prix croissant, et l'élément 15 correspond à 'Filtrer par Prix croissant'.",
+    },
+    {
+      elements: [el],
+      task,
+      currentSubGoal: '2:sort',
+    }
+  );
+  assert.strictEqual(verdict.verdict, 'allow');
+});
+
 console.log(`\n${checks} checks passed`);

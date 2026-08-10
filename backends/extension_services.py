@@ -115,5 +115,5 @@ def voxtral_speak(text: str, voice_id: str = DEFAULT_TTS_VOICE) -> Optional[byte
             return base64.b64decode(data)
         return None
     except Exception as exc:  # noqa: BLE001
-        log.error("TTS failed: %s", type(exc).__name__)
+        log.error("TTS failed: %s: %s", type(exc).__name__, exc)
         return None

@@ -212,4 +212,86 @@ check('garbage input never throws', () => {
   }
 });
 
+// --- "the page changed" is not "we got closer" ------------------------------
+//
+// THE LINE IN THE fnac LOG THAT MADE TWO WRONG CLICKS LOOK LIKE A SUCCESS:
+//
+//     effect: "no_effect",  changed: false,  impact: "major"
+//
+// The executor had already classified the click as having done nothing. The
+// snapshot diff then saw a different URL and overruled it, because `changes.url`
+// was tested first and won outright. Both wrong clicks — "Trouver mon magasin"
+// instead of the search box, and a product card instead of the sort control —
+// were billed as goal progress. Four of six budget steps went on a detour, the
+// sub-goals were marked done, and Navi announced « j'ai terminé ce que vous avez
+// demandé » from the store locator.
+//
+// A navigation the action did not cause is still a navigation. It is just not
+// this action's achievement, and it must not be scored as one.
+
+const clicked = { type: 'click', ref: '8' };
+
+check('THE REGRESSION: no_effect with a URL change is not major progress', () => {
+  const before = snap({ url: 'https://www.fnac.com/' });
+  const after = snap({ url: 'https://www.fnac.com/localiser-magasin-fnac/w-4' });
+
+  const evaluated = evaluateActionResult(
+    clicked,
+    { ok: true, changed: false, effect: 'no_effect' },
+    before,
+    after
+  );
+
+  assert.notStrictEqual(evaluated.impact, 'major', 'a silent click cannot be major');
+});
+
+check('and it still asks for a recovery strategy', () => {
+  // The agent has to know the click missed, or it plans its next step as though
+  // the last one worked.
+  const evaluated = evaluateActionResult(
+    clicked,
+    { ok: true, changed: false, effect: 'no_effect' },
+    snap({ url: 'https://www.fnac.com/' }),
+    snap({ url: 'https://www.fnac.com/localiser-magasin-fnac/w-4' })
+  );
+  assert.ok(evaluated.recovery?.needsStrategy, JSON.stringify(evaluated));
+});
+
+check('a real navigation is still major', () => {
+  // The case this must not break: the executor saw the click work.
+  const evaluated = evaluateActionResult(
+    clicked,
+    { ok: true, changed: true, effect: 'navigation' },
+    snap({ url: 'https://www.fnac.com/' }),
+    snap({ url: 'https://www.fnac.com/SearchResult/ResultList.aspx?Search=PC+gamer' })
+  );
+  assert.strictEqual(evaluated.impact, 'major');
+  assert.strictEqual(evaluated.recovery, null);
+});
+
+check('a URL change with no executor verdict at all is still major', () => {
+  // Older snapshots carry no `effect`. Absence of an opinion is not a verdict
+  // of "nothing happened", and treating it as one would flatten every action
+  // taken before the ActionOutcome contract existed.
+  const evaluated = evaluateActionResult(
+    clicked,
+    { ok: true, changed: true },
+    snap({ url: 'https://a.test/' }),
+    snap({ url: 'https://a.test/results' })
+  );
+  assert.strictEqual(evaluated.impact, 'major');
+});
+
+check('no_effect with nothing moving at all stays none', () => {
+  // The pre-existing path, unchanged.
+  const evaluated = evaluateActionResult(
+    clicked,
+    { ok: true, changed: false, effect: 'no_effect' },
+    snap(),
+    snap()
+  );
+  assert.strictEqual(evaluated.impact, 'none');
+  assert.strictEqual(evaluated.recovery.reason, 'silent_action');
+});
+
 console.log(`\n${checks} checks passed`);

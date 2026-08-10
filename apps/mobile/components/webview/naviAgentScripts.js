@@ -46,7 +46,7 @@ const NAVI_AGENT_BODY = `
   // pattern, which is common enough on the sites that most need help that
   // ignoring it would make the agent useless on them.
   var INTERACTIVE = [
-    'a[href]', 'button', 'input', 'select', 'textarea',
+    'a[href]', 'button', 'input', 'select', 'textarea', 'summary', 'bl-button',
     '[role="button"]', '[role="link"]', '[role="checkbox"]', '[role="radio"]',
     '[role="tab"]', '[role="menuitem"]', '[role="combobox"]', '[role="searchbox"]',
     '[onclick]', '[contenteditable="true"]'
@@ -76,9 +76,439 @@ const NAVI_AGENT_BODY = `
     return r.bottom > 0 && r.top < (view.innerHeight || 0);
   }
 
+  /**
+   * True when the element is mostly on-screen (enough to click without scrolling).
+   * Scrolling an already-visible Trier par under a sticky facets panel is what
+   * produced false covered failures on Boulanger.
+   */
+  function mostlyVisible(el) {
+    var r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    var view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    var vh = view.innerHeight || 0;
+    var vw = view.innerWidth || 0;
+    if (vh <= 0 || vw <= 0) return inViewport(el);
+    var visibleH = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+    var visibleW = Math.min(r.right, vw) - Math.max(r.left, 0);
+    if (visibleH <= 0 || visibleW <= 0) return false;
+    var area = r.width * r.height;
+    return area > 0 && (visibleH * visibleW) / area >= 0.6;
+  }
+
+  /**
+   * Boulanger filter popin scrolls inside an overflow container. Plain
+   * scrollIntoView moves the page behind the sheet while Prix croissant /
+   * Marque rows stay at negative Y inside the popin (sid szsot2).
+   */
+  function scrollElementIntoClickView(el) {
+    if (!el) return;
+    try {
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    } catch (e) {}
+    try {
+      var node = el.parentElement;
+      var guard = 0;
+      while (node && node !== document.body && node !== document.documentElement && guard < 12) {
+        guard++;
+        var st = null;
+        try {
+          st = window.getComputedStyle(node);
+        } catch (eSt) {}
+        if (st) {
+          var oy = String(st.overflowY || '');
+          var ox = String(st.overflowX || '');
+          var scrollableY =
+            (oy === 'auto' || oy === 'scroll' || oy === 'overlay') &&
+            node.scrollHeight > node.clientHeight + 4;
+          var scrollableX =
+            (ox === 'auto' || ox === 'scroll' || ox === 'overlay') &&
+            node.scrollWidth > node.clientWidth + 4;
+          if (scrollableY || scrollableX) {
+            var er = el.getBoundingClientRect();
+            var pr = node.getBoundingClientRect();
+            if (scrollableY && (er.top < pr.top + 8 || er.bottom > pr.bottom - 8)) {
+              node.scrollTop += er.top - pr.top - pr.height / 2 + er.height / 2;
+            }
+            if (scrollableX && (er.left < pr.left + 8 || er.right > pr.right - 8)) {
+              node.scrollLeft += er.left - pr.left - pr.width / 2 + er.width / 2;
+            }
+          }
+        }
+        node = node.parentElement;
+      }
+    } catch (e2) {}
+  }
+
+  /**
+   * Hit-test several points on the element. Center-only falsely reports covered
+   * when a sticky accordion overlaps the middle but an edge is still clickable.
+   * Returns { x, y } for a clear point, or { covered: true, onTop } if all fail.
+   */
+  function findClearClickPoint(el) {
+    var box = el.getBoundingClientRect();
+    var ratios = [
+      [0.5, 0.5],
+      [0.25, 0.5],
+      [0.75, 0.5],
+      [0.5, 0.25],
+      [0.5, 0.75],
+      [0.2, 0.2],
+      [0.8, 0.2],
+      [0.2, 0.8],
+      [0.8, 0.8],
+    ];
+    var coverSample = null;
+    for (var i = 0; i < ratios.length; i++) {
+      var x = box.left + box.width * ratios[i][0];
+      var y = box.top + box.height * ratios[i][1];
+      var onTop = null;
+      try {
+        onTop = document.elementFromPoint(x, y);
+      } catch (e) {
+        continue;
+      }
+      if (!onTop || onTop === el || el.contains(onTop) || onTop.contains(el)) {
+        return { x: x, y: y, covered: false };
+      }
+      if (!coverSample) coverSample = onTop;
+    }
+    return { covered: true, onTop: coverSample };
+  }
+
+  /** Sticky site header / nav sitting over Filtrer (Boulanger header__content-navigation). */
+  function looksLikeStickyChrome(node) {
+    if (!node) return false;
+    var cur = node;
+    for (var depth = 0; depth < 6 && cur; depth++) {
+      try {
+        var tag = (cur.tagName || '').toLowerCase();
+        var id = (cur.id || '') + '';
+        var cls = typeof cur.className === 'string' ? cur.className : '';
+        if (tag === 'header' || tag === 'nav') return true;
+        if (/header|navigation|sticky|masthead|toolbar|navi-adapt/i.test(id + ' ' + cls)) {
+          return true;
+        }
+        var st = window.getComputedStyle(cur);
+        if (st && (st.position === 'fixed' || st.position === 'sticky') && tag !== 'body') {
+          var r = cur.getBoundingClientRect();
+          if (r.top <= 8 && r.height > 20 && r.height < (window.innerHeight || 800) * 0.45) {
+            return true;
+          }
+        }
+      } catch (e) {}
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  /** Push the target just below a sticky coverer, then re-hit-test. */
+  function clearStickyCoverThenHit(el, coverNode) {
+    try {
+      var coverBottom = 0;
+      if (coverNode && coverNode.getBoundingClientRect) {
+        coverBottom = coverNode.getBoundingClientRect().bottom;
+      }
+      var box = el.getBoundingClientRect();
+      var gap = coverBottom + 16 - box.top;
+      if (gap > 0) {
+        window.scrollBy(0, Math.ceil(gap));
+      } else {
+        el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      }
+    } catch (e) {
+      try {
+        el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      } catch (e2) {}
+    }
+    return findClearClickPoint(el);
+  }
+
+  /**
+   * Target may exist in the DOM inside a CLOSED <details> (Boulanger "Trier par").
+   * Rects can be non-zero while elementFromPoint hits a sibling accordion.
+   */
+  function findClosedDetailsAncestor(el) {
+    try {
+      var details = el && el.closest ? el.closest('details') : null;
+      if (details && !details.open) return details;
+    } catch (e) {}
+    return null;
+  }
+
+  function directSummary(details) {
+    if (!details || !details.children) return null;
+    try {
+      for (var i = 0; i < details.children.length; i++) {
+        var child = details.children[i];
+        if (child && String(child.tagName || '').toLowerCase() === 'summary') {
+          return child;
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  /**
+   * Prefer the real interactive ancestor over a stamped label/span child.
+   * Clicking the span under a button is a common no_effect failure.
+   */
+  function resolveClickableTarget(el) {
+    if (!el) return el;
+    var selector = [
+      'button',
+      'a[href]',
+      'summary',
+      'label',
+      'input',
+      'select',
+      '[role="button"]',
+      '[role="option"]',
+      '[role="menuitem"]',
+      '[role="radio"]',
+      '[role="checkbox"]',
+      '[role="combobox"]',
+      '[role="listbox"]'
+    ].join(',');
+    try {
+      if (el.matches && el.matches(selector)) return el;
+      var parent = el.closest && el.closest(selector);
+      if (parent) return parent;
+    } catch (e) {}
+    return el;
+  }
+
+  /**
+   * Boulanger sort options are role=radio DIVs. Promoting to the parent LI made
+   * synthetic clicks land on a non-ARIA host (debug_target tag=LI) → no_effect
+   * while ariaChecked stayed false. Prefer the radio itself — NOT the inner
+   * label span (sid qdej1d: label clicks often leave aria-checked unchanged).
+   */
+  function resolveRadioClickTarget(el) {
+    if (!el) return el;
+    var role = '';
+    try {
+      role = String(
+        (el.getAttribute && el.getAttribute('role')) || ''
+      ).toLowerCase();
+    } catch (e) {}
+
+    if (role === 'radio') return el;
+
+    try {
+      var radio = el.closest && el.closest('[role="radio"]');
+      if (radio) return radio;
+    } catch (e3) {}
+
+    try {
+      var cls = (typeof el.className === 'string' ? el.className : '') || '';
+      if (/facets-items__link--sort/.test(cls)) return el;
+    } catch (e4) {}
+
+    return el;
+  }
+
+  function readAriaChecked(node) {
+    if (!node) return null;
+    try {
+      var direct = node.getAttribute && node.getAttribute('aria-checked');
+      if (direct != null) return direct;
+    } catch (e) {}
+    try {
+      var radio =
+        (node.getAttribute && node.getAttribute('role') === 'radio' && node) ||
+        (node.querySelector && node.querySelector('[role="radio"]'));
+      if (radio && radio.getAttribute) return radio.getAttribute('aria-checked');
+    } catch (e2) {}
+    return null;
+  }
+
+  function findRadioRoot(el) {
+    if (!el) return null;
+    try {
+      if (el.getAttribute && el.getAttribute('role') === 'radio') return el;
+      if (el.getAttribute && el.getAttribute('role') === 'checkbox') return el;
+      var inner =
+        el.querySelector &&
+        el.querySelector('[role="radio"], [role="checkbox"]');
+      if (inner) return inner;
+      var outer =
+        el.closest && el.closest('[role="radio"], [role="checkbox"]');
+      if (outer) return outer;
+    } catch (e) {}
+    return el;
+  }
+
+  function debugInteraction(el) {
+    if (!el) return;
+    var events = [
+      'pointerdown',
+      'mousedown',
+      'pointerup',
+      'mouseup',
+      'click',
+      'change',
+      'input'
+    ];
+    events.forEach(function (type) {
+      try {
+        el.addEventListener(
+          type,
+          function (e) {
+            try {
+              post('navi_debug_event', {
+                type: type,
+                trusted: !!(e && e.isTrusted),
+                tag: el.tagName || null,
+                role: el.getAttribute && el.getAttribute('role'),
+                text: ((el.innerText || el.textContent || '') + '')
+                  .replace(/\\s+/g, ' ')
+                  .trim()
+                  .slice(0, 60)
+              });
+            } catch (_) {}
+          },
+          { once: true, capture: true }
+        );
+      } catch (_) {}
+    });
+  }
+
+  function postDebugTarget(el) {
+    if (!el) return;
+    try {
+      var parent = el.parentElement;
+      post('navi_debug_target', {
+        tag: el.tagName || null,
+        id: el.id || null,
+        role: el.getAttribute && el.getAttribute('role'),
+        type: el.getAttribute && el.getAttribute('type'),
+        className:
+          typeof el.className === 'string' ? el.className.slice(0, 150) : null,
+        text: ((el.innerText || el.textContent || '') + '')
+          .replace(/\\s+/g, ' ')
+          .trim()
+          .slice(0, 100),
+        parentTag: parent && parent.tagName ? parent.tagName : null,
+        parentRole:
+          parent && parent.getAttribute ? parent.getAttribute('role') : null,
+        parentText: parent
+          ? ((parent.innerText || parent.textContent || '') + '')
+              .replace(/\\s+/g, ' ')
+              .trim()
+              .slice(0, 100)
+          : null,
+        ref: el.getAttribute && el.getAttribute(REF_ATTR)
+      });
+    } catch (_) {}
+  }
+
+  function debugSortDom() {
+    try {
+      var nodes = document.querySelectorAll('*');
+      var out = [];
+      for (var i = 0; i < nodes.length; i++) {
+        var n = nodes[i];
+        var text = ((n.innerText || n.textContent || '') + '')
+          .replace(/\\s+/g, ' ')
+          .trim();
+        if (
+          !text ||
+          !/(trier par|prix croissant|prix decroissant|pertinence)/i.test(
+            text
+          )
+        ) {
+          continue;
+        }
+        if (text.length > 120) continue;
+        var r = n.getBoundingClientRect();
+        var hidden = false;
+        try {
+          var st = getComputedStyle(n);
+          hidden =
+            !!n.hidden ||
+            st.display === 'none' ||
+            st.visibility === 'hidden';
+        } catch (_) {}
+        out.push({
+          tag: n.tagName,
+          text: text.slice(0, 120),
+          id: n.id || null,
+          className:
+            typeof n.className === 'string' ? n.className.slice(0, 120) : null,
+          role: n.getAttribute('role'),
+          type: n.getAttribute('type'),
+          ariaExpanded: n.getAttribute('aria-expanded'),
+          ariaSelected: n.getAttribute('aria-selected'),
+          ariaChecked: n.getAttribute('aria-checked'),
+          hidden: hidden,
+          rect: {
+            x: Math.round(r.x),
+            y: Math.round(r.y),
+            width: Math.round(r.width),
+            height: Math.round(r.height)
+          },
+          ref: n.getAttribute(REF_ATTR)
+        });
+        if (out.length >= 30) break;
+      }
+      post('navi_sort_dom_debug', out);
+    } catch (e) {}
+  }
+
+  function debugApplyButtons() {
+    try {
+      var nodes = document.querySelectorAll(
+        'button, a, [role="button"], bl-button'
+      );
+      var out = [];
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        var text = ((el.innerText || el.textContent || '') + '')
+          .replace(/\\s+/g, ' ')
+          .trim();
+        if (!text || !/afficher|resultat|résultat|appliquer|apply|show\\s+\\d+/i.test(text)) {
+          continue;
+        }
+        if (text.length > 120) continue;
+        var rect = el.getBoundingClientRect();
+        out.push({
+          tag: el.tagName,
+          text: text.slice(0, 100),
+          role: el.getAttribute('role'),
+          id: el.id || null,
+          className:
+            typeof el.className === 'string' ? el.className.slice(0, 120) : null,
+          ref: el.getAttribute(REF_ATTR),
+          rect: {
+            x: Math.round(rect.x),
+            y: Math.round(rect.y),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height)
+          }
+        });
+        if (out.length >= 20) break;
+      }
+      post('navi_apply_button_debug', out);
+    } catch (e) {}
+  }
+
+  function maybeDebugSortDom() {
+    try {
+      var sample =
+        ((document.body && document.body.innerText) || '').slice(0, 80000);
+      if (!/trier par|prix croissant|pertinence/i.test(sample)) return;
+      debugSortDom();
+      if (/afficher\\s+les?\\s+\\d+|appliquer|show\\s+\\d+\\s+results/i.test(sample)) {
+        debugApplyButtons();
+      }
+    } catch (e) {}
+  }
+
   var STABLE_DEBOUNCE_MS = 400;
   var STABLE_MAX_MS = 2500;
-  var MAX_STAMP = 100;
+  var MAX_STAMP = 120;
+  // Afficher CTA + Marque/facet options reserved after the main walk.
+  var APPLY_STAMP_RESERVE = 12;
 
   /**
    * Wait until the DOM stops mutating (SPA settle), then call done.
@@ -276,13 +706,183 @@ const NAVI_AGENT_BODY = `
     }
   }
 
+  /**
+   * Preferential stamp for sticky filter apply CTAs (Boulanger
+   * facets-popin__btn-search). Without a reserved pass, MAX_STAMP fills with
+   * earlier chrome and Afficher les N résultats stays ref=null.
+   */
+  function stampApplyFilterButtons(out, state) {
+    if (!out || !state) return;
+    var nodes;
+    try {
+      nodes = document.querySelectorAll(
+        'bl-button, button, a, [role="button"]'
+      );
+    } catch (e) {
+      return;
+    }
+    var i;
+    for (i = 0; i < nodes.length; i++) {
+      if (out.length >= state.max) return;
+      var el = nodes[i];
+      if (!el || alreadyStamped(el) || !isVisible(el)) continue;
+      var text = ((el.innerText || el.textContent || '') + '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      if (!text) continue;
+      var cls =
+        typeof el.className === 'string' ? el.className : '';
+      var isApply =
+        /(afficher|voir)\\s+(les?\\s+)?\\d+\\s+r[eé]sultats?/i.test(text) ||
+        /\\bappliquer\\b|\\bapply\\b|show\\s+\\d+\\s+results?/i.test(text) ||
+        /facets-popin__btn-search/.test(cls);
+      if (!isApply) continue;
+      var refStr = String(state.next++);
+      try {
+        el.setAttribute(REF_ATTR, refStr);
+      } catch (err) {
+        continue;
+      }
+      state.byRef[refStr] = el;
+      out.push({
+        ref: refStr,
+        el: el,
+        inFrame: false,
+        inShadow: false,
+        customHost: false
+      });
+    }
+  }
+
+  /** Preferential stamp for the results-page « Filtrer » opener (#filterBtn). */
+  function stampFilterOpenButtons(out, state) {
+    if (!out || !state) return;
+    var nodes;
+    try {
+      nodes = document.querySelectorAll(
+        '#filterBtn, button.button--filter, button.js-open-facet-popin, ' +
+          'bl-button.button--filter, [class*="open-facet"]'
+      );
+    } catch (e) {
+      return;
+    }
+    var i;
+    for (i = 0; i < nodes.length; i++) {
+      if (out.length >= state.max) return;
+      var el = nodes[i];
+      if (!el || alreadyStamped(el) || !isVisible(el)) continue;
+      var text = ((el.innerText || el.textContent || '') + '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      var id = (el.id || '') + '';
+      var cls = typeof el.className === 'string' ? el.className : '';
+      var isOpen =
+        id === 'filterBtn' ||
+        /button--filter|js-open-facet-popin|open-facet/.test(cls) ||
+        (/^filtr(er|e)?$/i.test(text) && text.length < 16);
+      if (!isOpen) continue;
+      var refStr = String(state.next++);
+      try {
+        el.setAttribute(REF_ATTR, refStr);
+      } catch (err) {
+        continue;
+      }
+      state.byRef[refStr] = el;
+      out.push({
+        ref: refStr,
+        el: el,
+        inFrame: false,
+        inShadow: false,
+        customHost: false
+      });
+    }
+  }
+
+  /**
+   * Preferential stamp for facet accordion titles (Marque / Trier par) and
+   * checkbox / radio options inside the filter popin — brand follow-ups need
+   * these refs before MAX_STAMP fills with product cards.
+   */
+  function stampFacetFilterControls(out, state) {
+    if (!out || !state) return;
+    var nodes;
+    try {
+      nodes = document.querySelectorAll(
+        'summary, details > summary, [role="checkbox"], [role="radio"], ' +
+          'input[type="checkbox"], .facets-items__link, .facets-items__title, ' +
+          '.facets-items__item, .facets-items__label, ' +
+          '#facets-selected, .facets-selected, .facets-selected__items, ' +
+          '.js-facets-selected-sort'
+      );
+    } catch (e) {
+      return;
+    }
+    var i;
+    for (i = 0; i < nodes.length; i++) {
+      if (out.length >= state.max) return;
+      var el = nodes[i];
+      if (!el || alreadyStamped(el)) continue;
+      // Options inside a CLOSED <details> fail isVisible — still stamp them so
+      // the heuristic can click BEKO (actuator opens the accordion first).
+      var inClosedDetails = false;
+      try {
+        var det = el.closest && el.closest('details');
+        inClosedDetails = !!(det && !det.open);
+      } catch (eDet) {}
+      var text = ((el.innerText || el.textContent || '') + '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      if (!text || text.length > 80) continue;
+      var tag = (el.tagName || '').toLowerCase();
+      var role = (el.getAttribute && el.getAttribute('role')) || '';
+      var cls = typeof el.className === 'string' ? el.className : '';
+      var isMarqueTitle =
+        tag === 'summary' && /^(marque|brand|trier\\s+par)\\b/i.test(text);
+      var isFacetOption =
+        role === 'checkbox' ||
+        role === 'radio' ||
+        (el.type && String(el.type).toLowerCase() === 'checkbox') ||
+        /facets-items__link|facets-items__item|facets-items__label/.test(cls);
+      var isSelectedChip =
+        (el.id && String(el.id).toLowerCase() === 'facets-selected') ||
+        /facets-selected/.test(cls) ||
+        /js-facets-selected-sort/.test(cls);
+      if (!isMarqueTitle && !isFacetOption && !isSelectedChip) continue;
+      // Skip giant "Marque ADLER AEG …" blobs — stamp the leaf row instead.
+      if (isFacetOption && text.length > 48 && !/facets-items__link|facets-items__label/.test(cls) && role !== 'checkbox') {
+        continue;
+      }
+      // Options in closed <details> and selected chips may fail isVisible.
+      if (!isVisible(el) && !inClosedDetails && !isSelectedChip) continue;
+      var refStr = String(state.next++);
+      try {
+        el.setAttribute(REF_ATTR, refStr);
+      } catch (err) {
+        continue;
+      }
+      state.byRef[refStr] = el;
+      out.push({
+        ref: refStr,
+        el: el,
+        inFrame: false,
+        inShadow: false,
+        customHost: false
+      });
+    }
+  }
+
   /** Stamp a fresh ref on every interactive element, and return them in order. */
   function stamp() {
     clearRefsInRoot(document);
     var out = [];
-    var state = { next: 1, byRef: {}, max: MAX_STAMP };
+    var state = { next: 1, byRef: {}, max: Math.max(20, MAX_STAMP - APPLY_STAMP_RESERVE) };
     walkRoot(document, out, state, false, false);
     stampCustomHosts(out, state);
+    // Restore full budget and stamp apply / facet CTAs the walk may have missed.
+    state.max = MAX_STAMP;
+    stampFilterOpenButtons(out, state);
+    stampApplyFilterButtons(out, state);
+    stampFacetFilterControls(out, state);
     if (window.__navi) window.__navi._byRef = state.byRef;
     return out;
   }
@@ -301,6 +901,26 @@ const NAVI_AGENT_BODY = `
     } catch (e) {
       return null;
     }
+  }
+
+  /**
+   * Same node, same fingerprint — tag + role + label + a scroll-stable
+   * position bucket. Extracted out of describe() so act() can recompute it
+   * fresh at click time against whatever a ref resolves to RIGHT NOW, not
+   * only report it for a snapshot payload. See the act() use below for why
+   * that distinction is the whole point.
+   */
+  function fingerprintOf(el) {
+    if (!el) return '';
+    var tag = el.tagName ? el.tagName.toLowerCase() : '';
+    var role = el.getAttribute ? el.getAttribute('role') : '';
+    var label = labelFor(el);
+    var positionBucket = '0';
+    try {
+      var rect = el.getBoundingClientRect();
+      positionBucket = String(Math.round((rect.top + window.scrollY) / 200));
+    } catch (e) {}
+    return [tag, role || '', (label || '').slice(0, 60).toLowerCase(), positionBucket].join('|');
   }
 
   function describe(entry) {
@@ -325,19 +945,20 @@ const NAVI_AGENT_BODY = `
 
     // STABLE FINGERPRINT — the same element across two snapshots gets the same
     // fingerprint, so the verifier and planner can track identity without refs.
-    // Fuzzy by design: position bucket changes when the page scrolls, but
-    // tag+role+label does not.
-    var positionBucket = '0';
+    var fingerprint = fingerprintOf(el);
+
+    var parentDetails = null;
     try {
-      var rect = el.getBoundingClientRect();
-      positionBucket = String(Math.round((rect.top + window.scrollY) / 200));
+      parentDetails = el.closest ? el.closest('details') : null;
     } catch (e) {}
-    var fingerprint = [
-      tag,
-      role || '',
-      (label || '').slice(0, 60).toLowerCase(),
-      positionBucket,
-    ].join('|');
+    var detailsOpen = parentDetails ? !!parentDetails.open : null;
+    var insideClosedDetails = !!parentDetails && !parentDetails.open;
+    var detailsLabel = null;
+    if (parentDetails) {
+      try {
+        detailsLabel = labelFor(directSummary(parentDetails) || parentDetails);
+      } catch (e) {}
+    }
 
     return {
       ref: entry.ref,
@@ -348,6 +969,14 @@ const NAVI_AGENT_BODY = `
       name: el.getAttribute('name') || null,
       label: label,
       placeholder: ph ? String(ph).slice(0, 120) : null,
+      // Boulanger sort radios: prefer unchecked "Prix croissant" over Pertinence.
+      ariaChecked: el.getAttribute ? el.getAttribute('aria-checked') : null,
+      ariaExpanded: el.getAttribute ? el.getAttribute('aria-expanded') : null,
+      ariaSelected: el.getAttribute ? el.getAttribute('aria-selected') : null,
+      // DOM presence ≠ interactability: closed <details> children still stamp.
+      insideClosedDetails: insideClosedDetails,
+      detailsOpen: detailsOpen,
+      detailsLabel: detailsLabel ? String(detailsLabel).slice(0, 80) : null,
       // The length, never the content. A planner needs to know whether a field
       // still needs filling; it never needs to know what is in it.
       filled: value.length > 0,
@@ -440,6 +1069,42 @@ const NAVI_AGENT_BODY = `
     el.dispatchEvent(new Ev('input', { bubbles: true }));
     el.dispatchEvent(new Ev('change', { bubbles: true }));
     return String(el.value == null ? (el.textContent || '') : el.value).length > 0;
+  }
+
+  /** Press Enter on a field; also requestSubmit when a surrounding form exists. */
+  function pressEnter(el) {
+    if (!el) return false;
+    var view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    try { el.focus(); } catch (e) {}
+    var KE = view.KeyboardEvent || KeyboardEvent;
+    var opts = {
+      key: 'Enter',
+      code: 'Enter',
+      keyCode: 13,
+      which: 13,
+      bubbles: true,
+      cancelable: true,
+    };
+    try {
+      el.dispatchEvent(new KE('keydown', opts));
+      el.dispatchEvent(new KE('keypress', opts));
+      el.dispatchEvent(new KE('keyup', opts));
+    } catch (e) {}
+    var form = el.form || (el.closest && el.closest('form'));
+    if (form) {
+      try {
+        if (typeof form.requestSubmit === 'function') form.requestSubmit();
+        else form.submit();
+      } catch (e2) {}
+      return true;
+    }
+    return true;
+  }
+
+  function domValueLength(el) {
+    if (!el) return 0;
+    if (el.isContentEditable) return String(el.textContent || '').length;
+    return String(el.value == null ? '' : el.value).length;
   }
 
   /** The text a person would use to refer to this control. */
@@ -544,17 +1209,17 @@ const NAVI_AGENT_BODY = `
    * nothing at all AND REPORTS SUCCESS — the loop reads it as progress, the page
    * does not move, and the planner is blamed for a failure in the hands.
    *
-   * tunisiebooking's destination field is exactly that shape, and it never
-   * opened.
-   *
-   * Falls back to el.click() at the end regardless: some elements only respond
-   * to the native method, and firing both is harmless — a second click on a
-   * widget that already opened is idempotent in practice.
+   * ONE CLICK ONLY. We dispatch pointer/mouse down+up so widgets that listen
+   * there still open, then call el.click() once for normal activation.
+   * Emitting a synthetic click event AND el.click() used to toggle Boulanger's
+   * Trier par open then shut — snapshot unchanged, then repeat_stall.
    */
-  function realClick(el) {
+  function realClick(el, point) {
     var box = el.getBoundingClientRect();
-    var cx = box.left + box.width / 2;
-    var cy = box.top + box.height / 2;
+    var cx =
+      point && typeof point.x === 'number' ? point.x : box.left + box.width / 2;
+    var cy =
+      point && typeof point.y === 'number' ? point.y : box.top + box.height / 2;
     var shared = {
       bubbles: true,
       cancelable: true,
@@ -578,9 +1243,8 @@ const NAVI_AGENT_BODY = `
       el.dispatchEvent(new PointerEvent('pointerup', Object.assign({}, shared, pointer, { buttons: 0 })));
     } catch (e) {}
     try { el.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, shared, { buttons: 0 }))); } catch (e) {}
-    try { el.dispatchEvent(new MouseEvent('click', Object.assign({}, shared, { buttons: 0 }))); } catch (e) {}
 
-    // And the native one, for anything that only listens to that.
+    // ONE click — native activation only. Do not also dispatch MouseEvent(click).
     try { el.click(); } catch (e) {}
   }
 
@@ -840,6 +1504,7 @@ const NAVI_AGENT_BODY = `
             payload.html = document.documentElement.outerHTML;
           }
           post('navi_snapshot', payload);
+          maybeDebugSortDom();
         } catch (e) {
           post('navi_snapshot', { requestId: requestId, error: String(e && e.message || e) });
         }
@@ -857,13 +1522,76 @@ const NAVI_AGENT_BODY = `
             post('navi_action_result', result);
             return;
           }
+          // A REF THAT RESOLVES IS NOT PROOF IT IS THE SAME ELEMENT. stamp()
+          // clears every data-navi-ref in the document and reassigns them all
+          // in DOM order — so a snapshot taken for ANY reason (Agent 6's
+          // background page analysis, most often) while a planned action is
+          // in flight silently repoints every ref number, including this
+          // one. resolveRef() then returns a real, connected, on-screen
+          // element — just not the one the plan was actually made against —
+          // and nothing about "the ref resolved" tells them apart. The
+          // caller attaches the fingerprint of whatever ref N pointed to at
+          // plan time; comparing it against the SAME ref's fingerprint right
+          // now, on the live DOM, is the only place that distinction is
+          // still visible. A mismatch is treated exactly like ref_not_found —
+          // the caller already knows to re-snapshot and re-plan for that.
+          if (action.expectedFingerprint) {
+            var actualFingerprint = fingerprintOf(el);
+            if (actualFingerprint !== action.expectedFingerprint) {
+              result.error = 'stale_ref';
+              post('navi_action_result', result);
+              return;
+            }
+          }
         }
 
         var hrefBefore = window.location.href;
 
         switch (action.type) {
           case 'click': {
-            el.scrollIntoView({ block: 'center', behavior: 'instant' });
+            // Prefer button/summary ancestor over a stamped span/label child.
+            el = resolveClickableTarget(el);
+            // Boulanger sort: LI / label often activates when the radio DIV does not.
+            var radioRoot = findRadioRoot(el);
+            el = resolveRadioClickTarget(el);
+            postDebugTarget(el);
+
+            // Target may live in a CLOSED <details> (Boulanger "Trier par"):
+            // DOM-stamped radios are not physically clickable yet — open first.
+            // Skip when the summary has no box (filter popin closed — sid ve0isr):
+            // forcing details.open there is a false opened_container.
+            var closedDetails = findClosedDetailsAncestor(radioRoot || el);
+            if (closedDetails) {
+              var summary = directSummary(closedDetails);
+              if (summary) {
+                var deferredRef = String(action.ref || '');
+                if (!mostlyVisible(summary)) {
+                  scrollElementIntoClickView(summary);
+                }
+                var sumBox = summary.getBoundingClientRect();
+                if (sumBox.width === 0 || sumBox.height === 0) {
+                  result.error = 'not_visible';
+                  break;
+                }
+                postDebugTarget(summary);
+                maybeDebugSortDom();
+                debugInteraction(summary);
+                realClick(summary);
+                result.ok = true;
+                result.changed = true;
+                result.effect = 'opened_container';
+                result.deferredTargetRef = deferredRef;
+                break;
+              }
+            }
+
+            // Do not scroll when already visible — scrolling Trier par under a
+            // sticky facets accordion is how Boulanger produced false covered.
+            // When off-screen inside the facets popin, scroll that container
+            // (sid szsot2: Prix croissant at y≈-505 while Afficher stays put).
+            if (!mostlyVisible(el)) {
+              scrollElementIntoClickView(el);
+            }
 
             // A CLICK THAT LANDS ON A COOKIE BANNER REPORTS ok AND DOES NOTHING.
             //
@@ -882,48 +1610,172 @@ const NAVI_AGENT_BODY = `
               break;
             }
 
-            var cx = box.left + box.width / 2;
-            var cy = box.top + box.height / 2;
-            var onTop = document.elementFromPoint(cx, cy);
-            // contains() in both directions: the point may resolve to a child
-            // (an icon inside the button) or to an ancestor, and neither is an
-            // overlay. Only an unrelated node means something is covering it.
-            if (onTop && onTop !== el && !el.contains(onTop) && !onTop.contains(el)) {
+            var hit = findClearClickPoint(el);
+            // Sticky Boulanger header over Filtrer: nudge below chrome and retry
+            // once before reporting covered (sid et9dl5).
+            if (hit && hit.covered && looksLikeStickyChrome(hit.onTop)) {
+              hit = clearStickyCoverThenHit(el, hit.onTop);
+            }
+            if (hit && hit.covered) {
+              var onTop = hit.onTop;
               result.error = 'covered';
-              result.coveredBy = (onTop.tagName || '').toLowerCase();
+              result.coveredBy = onTop && onTop.tagName ? onTop.tagName.toLowerCase() : 'unknown';
               try {
-                var coverRef = onTop.getAttribute && onTop.getAttribute(REF_ATTR);
-                if (coverRef) result.coveredByRef = String(coverRef);
-                var coverId = onTop.id ? String(onTop.id).slice(0, 40) : '';
-                var coverCls = '';
-                if (onTop.className && typeof onTop.className === 'string') {
-                  coverCls = onTop.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).join('.');
+                if (onTop) {
+                  var coverRef = onTop.getAttribute && onTop.getAttribute(REF_ATTR);
+                  if (coverRef) result.coveredByRef = String(coverRef);
+                  var coverId = onTop.id ? String(onTop.id).slice(0, 40) : '';
+                  var coverCls = '';
+                  if (onTop.className && typeof onTop.className === 'string') {
+                    coverCls = onTop.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2).join('.');
+                  }
+                  result.coveredBySelector = (
+                    result.coveredBy +
+                    (coverId ? '#' + coverId : '') +
+                    (coverCls ? '.' + coverCls : '')
+                  ).slice(0, 80);
+                  var coverText = (onTop.innerText || onTop.textContent || '')
+                    .replace(/\\s+/g, ' ')
+                    .trim()
+                    .slice(0, 60);
+                  if (coverText) result.coveredByText = coverText;
                 }
-                result.coveredBySelector = (
-                  result.coveredBy +
-                  (coverId ? '#' + coverId : '') +
-                  (coverCls ? '.' + coverCls : '')
-                ).slice(0, 80);
-                var coverText = (onTop.innerText || onTop.textContent || '')
-                  .replace(/\\s+/g, ' ')
-                  .trim()
-                  .slice(0, 60);
-                if (coverText) result.coveredByText = coverText;
               } catch (coverErr) {}
               break;
             }
 
-            realClick(el);
+            // Snapshot menu / expanded state BEFORE the click so opening a
+            // dropdown (Trier par) counts as progress — URL and node identity
+            // alone miss it and recovery treats a successful open as no_effect.
+            var expandedBefore = null;
+            try { expandedBefore = el.getAttribute('aria-expanded'); } catch (e) {}
+            var detailsBefore = null;
+            try {
+              detailsBefore = el.closest ? el.closest('details') : null;
+            } catch (e) {}
+            var detailsOpenBefore = !!(detailsBefore && detailsBefore.open);
+            var popupCountBefore = 0;
+            try {
+              popupCountBefore = document.querySelectorAll(
+                '[role="listbox"],[role="menu"],[role="listbox"] [role="option"],[aria-expanded="true"]'
+              ).length;
+            } catch (e) {}
+
+            var checkedBefore = readAriaChecked(radioRoot || el);
+
+            maybeDebugSortDom();
+            debugInteraction(el);
+            realClick(el, hit && !hit.covered ? hit : null);
+
+            // Boulanger facet <summary> (Marque / Trier par) often ignores
+            // untrusted clicks (sid ys1mhj → no_effect). Force the <details> open.
+            try {
+              var sumTag = String(el.tagName || '').toLowerCase();
+              var sumText = ((el.innerText || el.textContent || '') + '')
+                .replace(/\\s+/g, ' ')
+                .trim();
+              if (
+                detailsBefore &&
+                sumTag === 'summary' &&
+                /^(marque|brand|trier\\s+par)\\b/i.test(sumText)
+              ) {
+                if (!detailsBefore.open) {
+                  detailsBefore.open = true;
+                }
+              }
+            } catch (forceOpenErr) {}
+
+            // If radio/checkbox still unchecked, try the radio root then the label span.
+            var checkedMid = readAriaChecked(radioRoot || el);
+            if (
+              radioRoot &&
+              checkedBefore !== 'true' &&
+              checkedMid !== 'true'
+            ) {
+              var fallbacks = [];
+              try {
+                if (radioRoot !== el) fallbacks.push(radioRoot);
+                var lab =
+                  radioRoot.querySelector &&
+                  radioRoot.querySelector('.facets-items__label');
+                if (lab) fallbacks.push(lab);
+                var parentLi = radioRoot.closest && radioRoot.closest('li');
+                if (parentLi && parentLi !== el) fallbacks.push(parentLi);
+              } catch (fbErr) {}
+              var f;
+              for (f = 0; f < fallbacks.length; f++) {
+                if (readAriaChecked(radioRoot) === 'true') break;
+                try {
+                  realClick(fallbacks[f], null);
+                } catch (fbClick) {}
+              }
+              // Space/Enter often selects custom radios/checkboxes when pointer
+              // clicks are ignored (Boulanger marque facets).
+              if (readAriaChecked(radioRoot) !== 'true') {
+                try {
+                  radioRoot.focus();
+                  radioRoot.dispatchEvent(
+                    new KeyboardEvent('keydown', {
+                      key: ' ',
+                      code: 'Space',
+                      keyCode: 32,
+                      which: 32,
+                      bubbles: true,
+                      cancelable: true
+                    })
+                  );
+                  radioRoot.dispatchEvent(
+                    new KeyboardEvent('keyup', {
+                      key: ' ',
+                      code: 'Space',
+                      keyCode: 32,
+                      which: 32,
+                      bubbles: true,
+                      cancelable: true
+                    })
+                  );
+                } catch (keyErr) {}
+              }
+            }
+
             result.ok = true;
             // Synchronous evidence that something happened. The next snapshot is
-            // the real check, but a click that removed its own element or moved
-            // the page is worth reporting now.
+            // the real check, but a click that removed its own element, moved
+            // the page, or opened a menu is worth reporting now.
             var urlChanged = window.location.href !== hrefBefore;
             var elementGone = !el.isConnected;
-            result.changed = urlChanged || elementGone;
+            var expandedAfter = null;
+            try { expandedAfter = el.getAttribute('aria-expanded'); } catch (e) {}
+            var detailsOpenAfter = !!(detailsBefore && detailsBefore.isConnected && detailsBefore.open);
+            // If we forced Marque/Trier open above, count it even when the
+            // synthetic click alone left open=false briefly.
+            if (
+              detailsBefore &&
+              detailsBefore.isConnected &&
+              !detailsOpenBefore &&
+              detailsBefore.open
+            ) {
+              detailsOpenAfter = true;
+            }
+            var popupCountAfter = popupCountBefore;
+            try {
+              popupCountAfter = document.querySelectorAll(
+                '[role="listbox"],[role="menu"],[role="listbox"] [role="option"],[aria-expanded="true"]'
+              ).length;
+            } catch (e) {}
+            var menuOpened =
+              (expandedBefore !== 'true' && expandedAfter === 'true') ||
+              (!detailsOpenBefore && detailsOpenAfter) ||
+              popupCountAfter > popupCountBefore;
+            var checkedAfter = readAriaChecked(radioRoot || el);
+            var radioSelected =
+              checkedBefore !== 'true' && checkedAfter === 'true';
+            result.changed = urlChanged || elementGone || menuOpened || radioSelected;
             // Classify the effect so the verifier never sees undefined.
             if (urlChanged) result.effect = 'navigation';
             else if (elementGone) result.effect = 'dom_change';
+            else if (menuOpened) result.effect = 'opened_container';
+            else if (radioSelected) result.effect = 'dom_change';
             else result.effect = 'no_effect';
             break;
           }
@@ -948,6 +1800,7 @@ const NAVI_AGENT_BODY = `
                     result.effect = result.changed ? 'value_change' : 'no_effect';
                     result.ok = true;
                     result.typedLength = text.length;
+                    result.domValueLength = domValueLength(target);
                     result.viaCustomHost = true;
                   } else {
                     result.error = 'custom_host_no_input';
@@ -967,6 +1820,7 @@ const NAVI_AGENT_BODY = `
             result.effect = result.changed ? 'value_change' : 'no_effect';
             result.ok = true;
             result.typedLength = text.length;
+            result.domValueLength = domValueLength(el);
             break;
           }
 
@@ -1103,10 +1957,19 @@ const NAVI_AGENT_BODY = `
             break;
 
           case 'submit': {
+            // Prefer Enter on the field (SPA search boxes often have no <form>),
+            // then requestSubmit when a surrounding form exists.
+            pressEnter(el);
             var form = el && (el.form || (el.closest && el.closest('form')));
-            if (!form) { result.error = 'no_form'; break; }
-            if (typeof form.requestSubmit === 'function') form.requestSubmit();
-            else form.submit();
+            if (!form) {
+              // No form is fine when Enter was dispatched — many retail search
+              // widgets listen for keydown Enter without a native form.
+              result.ok = true;
+              var enterNav = window.location.href !== hrefBefore;
+              result.changed = enterNav;
+              result.effect = enterNav ? 'navigation' : 'dom_change';
+              break;
+            }
             result.ok = true;
             var submitNav = window.location.href !== hrefBefore;
             result.changed = submitNav;
@@ -1309,3 +2172,7 @@ export function clearHighlightJs() {
 
 export const SNAPSHOT_CHANNEL = 'navi_snapshot';
 export const ACTION_RESULT_CHANNEL = 'navi_action_result';
+export const DEBUG_EVENT_CHANNEL = 'navi_debug_event';
+export const DEBUG_TARGET_CHANNEL = 'navi_debug_target';
+export const SORT_DOM_DEBUG_CHANNEL = 'navi_sort_dom_debug';
+export const APPLY_BUTTON_DEBUG_CHANNEL = 'navi_apply_button_debug';

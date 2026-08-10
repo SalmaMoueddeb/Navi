@@ -223,21 +223,44 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
   // Carousel recognition. The decisions are the tested module's; only the DOM
   // walking below is new code, the same split pageClutter uses.
   let carousel = { TRACK_SELECTORS: [], CONTROL_SELECTORS: [], TRACK_HINTS: [], SLIDE_HINTS: [] };
+  let CAROUSEL_FREEZE_JS = '';
   try {
     carousel = require('../../services/calculations/carouselFreeze');
+    CAROUSEL_FREEZE_JS = carousel.CAROUSEL_FREEZE_JS || '';
   } catch {
     /* leave the empty shape: no selectors means no freeze pass */
   }
+
+  let mergeCarouselTracks;
+  let slideHintsFromSelectors;
+  try {
+    ({ mergeCarouselTracks, slideHintsFromSelectors } = require('../../services/calculations/siteRulesMerge'));
+  } catch {
+    mergeCarouselTracks = (defaults, rules) => [
+      ...new Set([...(defaults || []), ...((rules && rules.carouselTracks) || [])]),
+    ];
+    slideHintsFromSelectors = (sels, base) => [...new Set([...(base || [])])];
+  }
+
+  const siteRules =
+    adaptation && adaptation.siteRules && typeof adaptation.siteRules === 'object'
+      ? adaptation.siteRules
+      : {};
+  const carouselTracks = mergeCarouselTracks(carousel.TRACK_SELECTORS || [], siteRules);
+  const carouselSlideHints = slideHintsFromSelectors(
+    siteRules.carouselSlides || [],
+    carousel.SLIDE_HINTS || []
+  );
 
   // Adapter: prefer an accessible stack when Compte asks for Grand / Très grand
   // (or the DB scale already says so), even if the native UI stays on system.
   let fontKey = ['dyslexia', 'atkinson'].includes(presentation.fontFamily)
     ? presentation.fontFamily
     : 'system';
-  if (fontKey === 'system' && reading.readingMode) {
+    if (fontKey === 'system' && reading.readingMode) {
     const ts = String(tokens.textSize || '').toLowerCase();
     const scale = Math.max(Number(tokens.fontScale) || 0, Number(presentation.fontScale) || 0);
-    if (ts === 'large' || ts === 'xlarge' || scale >= 1.25) {
+    if (ts === 'large' || ts === 'xlarge' || scale >= 1.15) {
       fontKey = 'atkinson';
     }
   }
@@ -283,12 +306,13 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     // puts it under a measured contrast ratio rather than under memory.
     colours: reading.contrast === 'high' ? READING.highContrast : READING,
     styleId: ADAPTATION_STYLE_ID,
+    siteRules: siteRules,
     // How to recognise a carousel, from the tested module — never restated here.
     carousel: {
-      tracks: carousel.TRACK_SELECTORS || [],
+      tracks: carouselTracks,
       controls: carousel.CONTROL_SELECTORS || [],
       trackHints: carousel.TRACK_HINTS || [],
-      slideHints: carousel.SLIDE_HINTS || [],
+      slideHints: carouselSlideHints,
     },
   });
 
@@ -308,6 +332,33 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     var maxCol = a.layout && a.layout.columns === 2 ? '48rem' : '38rem';
     var space = !!(a.layout && a.layout.increasedSpacing);
     var forbidden = /^(html|body|main|article|section|div|span|h[1-6]|p|a|img|ul|ol|li|table|thead|tbody|tr|td|th|form|input|textarea|select|button|label|video|audio|canvas|\\*|:root)$/i;
+    // Drupal / DSFR page shells — hiding these blanks BOFiP etc. (beige screen).
+    // Double-escape \\b / \\. — this regex lives inside a template literal; a
+    // single \\b becomes a backspace character and never matches selectors.
+    var structuralShell = /dialog-off-canvas-main-canvas|off-canvas-main|layout-container|main-container|js-quickedit-main-content|block-system-main|region-content|\\.fr-container\\b|fr-grid-row|#main-content\\b|#main\\b|page-wrapper|site-wrapper|#wrapper\\b/i;
+
+    function isStructuralShell(sel) {
+      return structuralShell.test(String(sel || ''));
+    }
+
+    // Hide must not remove the reading column we just painted — that is how
+    // "Adaptation en cours" looked fine and the finished page went beige.
+    function hideTouchesReadingRoot(sel) {
+      try {
+        var nodes = document.querySelectorAll(sel);
+        for (var hi = 0; hi < nodes.length; hi++) {
+          var el = nodes[hi];
+          if (!el) continue;
+          if (el.getAttribute && el.getAttribute('data-navi-reading-root') === '1') return true;
+          if (el.closest && el.closest('[data-navi-reading-root="1"]')) return true;
+          if (el.querySelector && el.querySelector('[data-navi-reading-root="1"]')) return true;
+          try {
+            if (el.matches && el.matches('main, [role="main"], article')) return true;
+          } catch (eMatch) {}
+        }
+      } catch (eTouch) {}
+      return false;
+    }
 
     function rememberPrev(el, prop) {
       if (!el || !el.getAttribute) return;
@@ -464,7 +515,29 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       if (window.__naviFocusInstalled) return;
 
       try {
-        var textBlocks = document.querySelectorAll('p, li, h1, h2, h3, h4, blockquote, td');
+        var textBlocks = [];
+        var roots = [];
+        if (a.siteRules && a.siteRules.focusRoots && a.siteRules.focusRoots.length) {
+          for (var fr = 0; fr < a.siteRules.focusRoots.length; fr++) {
+            try {
+              var fsel = document.querySelectorAll(a.siteRules.focusRoots[fr]);
+              for (var fx = 0; fx < fsel.length; fx++) roots.push(fsel[fx]);
+            } catch (eFr) {}
+          }
+        }
+        if (!roots.length) roots = pickReadingRoots();
+        var combinedSelectors = (typeof FOCUS_BLOCK_SELECTORS !== 'undefined' ? FOCUS_BLOCK_SELECTORS.join(', ') : 'p, li, h1, h2, h3, h4, blockquote, td') + 
+                                ', ' + (typeof FOCUS_INTERACTIVE_SELECTORS !== 'undefined' ? FOCUS_INTERACTIVE_SELECTORS.join(', ') : 'button, a[href], input');
+        
+        if (roots && roots.length) {
+          for (var r = 0; r < roots.length; r++) {
+            var found = roots[r].querySelectorAll(combinedSelectors);
+            for (var f = 0; f < found.length; f++) textBlocks.push(found[f]);
+          }
+        } else {
+          textBlocks = Array.prototype.slice.call(document.querySelectorAll(combinedSelectors));
+        }
+
         if (!textBlocks.length) return;
         window.__naviFocusInstalled = true;
 
@@ -524,33 +597,31 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
             // A tint as well as opacity: opacity alone is invisible to someone
             // who already struggles to tell foreground from background.
             el.style.setProperty('background', a.colours.focusTint, 'important');
+            el.style.setProperty('pointer-events', 'auto', 'important');
           } catch (e3) {}
         }
 
         // Follows the finger. A reader who taps a paragraph has told us where
         // they are more reliably than any heuristic could guess.
         document.addEventListener('click', function(ev) {
-          var el = ev.target;
-          while (el && el !== document.body) {
-            if (/^(P|LI|H1|H2|H3|H4|BLOCKQUOTE|TD)$/.test(el.tagName)) {
-              // The same unit that was dimmed, or the tap lights something that
-              // is not what went dark and the card stays half dark.
-              if (granularity === 'card') {
-                var unitEl = naviFocusContainer(el);
-                if (unitEl && blocks.indexOf(unitEl) !== -1) el = unitEl;
-              }
+          if (typeof naviGetFocusUnit !== 'function') return;
+          // The bandeau is Navi's own chrome, not page content. Without this the
+          // close button would be lifted as a focus unit a moment before it
+          // removes itself, leaving the focus on a node no longer in the page.
+          try {
+            if (ev.target && ev.target.closest && ev.target.closest('#navi-adapt-ribbon')) return;
+          } catch (eOwnChrome) {}
+          var el = naviGetFocusUnit(ev.target, granularity);
+          if (el && el !== document.body && el !== document.documentElement) {
+            var isFocusable = false;
+            if (granularity === 'card' && typeof looksLikeCard === 'function' && looksLikeCard(el)) isFocusable = true;
+            else if (typeof matchesAny === 'function' && (matchesAny(el, FOCUS_BLOCK_SELECTORS) || matchesAny(el, FOCUS_INTERACTIVE_SELECTORS))) isFocusable = true;
+            
+            if (isFocusable) {
               lift(el);
 
-              // AND SAY IT. The same gesture that keeps the reader's place also
-              // reads the passage aloud, because they are one need: someone who
-              // loses their place in a paragraph is often someone who would
-              // rather hear it. A separate speaker control per paragraph would
-              // mean hundreds of new targets on the page.
-              //
-              // NOT ON A LINK. Tapping an anchor means "go there"; hijacking it
-              // to read the sentence would break navigation, so those fall
-              // through to the page.
-              if (a.speakOnFocus && (!el.closest || !el.closest('a'))) {
+              var isInteractive = typeof matchesAny === 'function' && matchesAny(el, FOCUS_INTERACTIVE_SELECTORS);
+              if (a.speakOnFocus && !isInteractive && (!el.closest || !el.closest('a, button'))) {
                 try {
                   var say = (el.innerText || '').replace(/\\s+/g, ' ').trim();
                   if (say) {
@@ -561,9 +632,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
                   }
                 } catch (e5) {}
               }
-              return;
             }
-            el = el.parentElement;
           }
         }, true);
 
@@ -573,26 +642,98 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       } catch (e) {}
     }
 
+    /**
+     * Take the bandeau away for good on this page.
+     *
+     * Three things have to go together, or the reader gets half a dismissal:
+     * the node itself, the inline clearance on body, and the same clearance in
+     * the permanent stylesheet — that one is !important, so removing the inline
+     * value alone would leave the strip of empty space the ribbon used to fill.
+     * The flag on window is what makes it stick: A+ / A- re-inject the whole
+     * adaptation, and without it the ribbon would come back on the next tap.
+     */
+    function dismissRibbon(ev) {
+      try {
+        if (ev) {
+          if (ev.preventDefault) ev.preventDefault();
+          if (ev.stopPropagation) ev.stopPropagation();
+        }
+      } catch (eEv) {}
+      try {
+        window.__naviRibbonDismissed = true;
+        try {
+          if (document.documentElement) {
+            document.documentElement.setAttribute('data-navi-ribbon-off', '1');
+          }
+        } catch (eAttr) {}
+        if (document.body) restorePrev(document.body, 'padding-top');
+        var node = document.getElementById('navi-adapt-ribbon');
+        if (node && node.parentNode) node.parentNode.removeChild(node);
+        try { console.log('[navi-adapt] ribbon_dismissed'); } catch (eLog) {}
+      } catch (eDismiss) {}
+    }
+
     function ensureRibbon() {
       try {
+        if (window.__naviRibbonDismissed) return;
         var ribbon = document.getElementById('navi-adapt-ribbon');
         if (!ribbon) {
           ribbon = document.createElement('div');
           ribbon.id = 'navi-adapt-ribbon';
           (document.documentElement || document.body).appendChild(ribbon);
         }
-        ribbon.textContent = high
-          ? 'Navi — grand texte, contraste, sans animation'
-          : 'Navi — grand texte, couleurs, sans animation';
         ribbon.setAttribute(
           'style',
           'position:fixed!important;top:0!important;left:0!important;right:0!important;' +
             'z-index:2147483647!important;background:' + a.colours.accent + '!important;' +
           'color:' + a.colours.onAccent + '!important;' +
-            'padding:10px 14px!important;text-align:center!important;font-size:15px!important;' +
+            'display:flex!important;align-items:center!important;' +
+            'padding:2px 4px 2px 14px!important;min-height:44px!important;box-sizing:border-box!important;' +
+            'text-align:center!important;font-size:15px!important;' +
             'font-family:sans-serif!important;line-height:1.3!important;pointer-events:none!important;'
         );
         ribbon.setAttribute('data-navi-adapted', '1');
+
+        var label = ribbon.querySelector('[data-navi-ribbon-label]');
+        if (!label) {
+          ribbon.textContent = '';
+          label = document.createElement('span');
+          label.setAttribute('data-navi-ribbon-label', '1');
+          ribbon.appendChild(label);
+        }
+        label.textContent = high
+          ? 'Navi — grand texte, contraste, sans animation'
+          : 'Navi — grand texte, couleurs, sans animation';
+        label.setAttribute(
+          'style',
+          'flex:1 1 auto!important;text-align:center!important;color:inherit!important;' +
+            'font:inherit!important;'
+        );
+
+        // 44x44 and pointer-events back on for this one child: the ribbon has
+        // to stay transparent to taps so it never steals a link underneath it,
+        // and a close affordance smaller than the target size is exactly the
+        // thing this whole feature exists to stop shipping.
+        var close = ribbon.querySelector('[data-navi-ribbon-close]');
+        if (!close) {
+          close = document.createElement('button');
+          close.setAttribute('type', 'button');
+          close.setAttribute('data-navi-ribbon-close', '1');
+          close.textContent = '\\u00D7';
+          close.addEventListener('click', dismissRibbon, true);
+          ribbon.appendChild(close);
+        }
+        close.setAttribute('aria-label', 'Masquer le bandeau Navi');
+        close.setAttribute('title', 'Masquer le bandeau Navi');
+        close.setAttribute(
+          'style',
+          'flex:0 0 auto!important;width:44px!important;height:44px!important;' +
+            'display:flex!important;align-items:center!important;justify-content:center!important;' +
+            'background:transparent!important;border:0!important;border-radius:8px!important;' +
+            'color:' + a.colours.onAccent + '!important;font-size:26px!important;line-height:1!important;' +
+            'font-family:sans-serif!important;padding:0!important;margin:0!important;' +
+            'cursor:pointer!important;pointer-events:auto!important;'
+        );
       } catch (ribbonErr) {}
     }
 
@@ -609,7 +750,8 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       var out = [];
       for (i = 0; i < sels.length; i++) {
         var sel = String(sels[i] || '').trim();
-        if (!sel || seen[sel] || forbidden.test(sel)) continue;
+        if (!sel || seen[sel] || forbidden.test(sel) || isStructuralShell(sel)) continue;
+        if (hideTouchesReadingRoot(sel)) continue;
         if (sel.length > 120 || /[{}<>;]/.test(sel) || sel.indexOf('@') !== -1) continue;
         seen[sel] = 1;
         out.push(sel);
@@ -722,11 +864,19 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       // still blew up fixed-height navs and cards.
       setImportant(root, 'font-size', Math.round(a.fontScale * 100) + '%');
       setImportant(root, 'background', bg);
+      // A dismissal outlives the injection that drew the ribbon — A+ / A- clear
+      // and re-inject everything, and the reader who closed the bandeau did not
+      // ask for it back. Re-stamping the marker here is what keeps the permanent
+      // stylesheet from re-adding the clearance for a ribbon that is not there.
+      var ribbonOff = !!window.__naviRibbonDismissed;
+      if (ribbonOff) {
+        try { root.setAttribute('data-navi-ribbon-off', '1'); } catch (eOff) {}
+      }
       if (body) {
         setImportant(body, 'background', bg);
         setImportant(body, 'background-color', bg);
         if (a.useDyslexiaFont) setImportant(body, 'font-family', a.readingFontStack || a.dyslexiaFont);
-        setImportant(body, 'padding-top', '2.75rem');
+        if (!ribbonOff) setImportant(body, 'padding-top', '2.75rem');
         if (high) setImportant(body, 'filter', 'none');
       }
 
@@ -740,8 +890,20 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
 
       ${READING_ROOTS_JS}
       ${TEXT_CONTRAST_JS}
+      ${CAROUSEL_FREEZE_JS}
+
 
       var columns = pickReadingRoots();
+      if (a.siteRules && a.siteRules.readingColumns && a.siteRules.readingColumns.length) {
+        columns = [];
+        for (var rc = 0; rc < a.siteRules.readingColumns.length; rc++) {
+          try {
+            var rfound = document.querySelectorAll(a.siteRules.readingColumns[rc]);
+            for (var rx = 0; rx < rfound.length; rx++) columns.push(rfound[rx]);
+          } catch (eRc) {}
+        }
+      }
+      if (!columns.length) columns = pickReadingRoots();
       var TEXT_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, span, small, td, th, dd, dt, label, figcaption, address, time';
       var MUTED_SEL = '[class*="muted"], [class*="secondary"], [class*="grey"], [class*="gray"], [class*="subtitle"], [class*="caption"], [class*="meta"]';
       for (var ci = 0; ci < columns.length; ci++) {
@@ -811,37 +973,102 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           ? document.body.querySelectorAll(TEXT_SEL + ', div, a, strong, em, b, i')
           : [];
         var repainted = 0;
-        for (var fi = 0; fi < faintCandidates.length && fi < 1500; fi++) {
-          var node = faintCandidates[fi];
-          if (!node || node.closest && node.closest('#' + a.styleId)) continue;
-          // Only elements holding their own words. A wrapper inherits its colour
-          // from a child we are about to fix anyway, and repainting it would
-          // override descendants that were fine.
+        function nodeVisibleText(node) {
           var own = '';
           for (var cn = 0; cn < node.childNodes.length; cn++) {
             if (node.childNodes[cn].nodeType === 3) own += node.childNodes[cn].nodeValue;
           }
-          if (!own || !own.trim()) continue;
-
+          own = (own || '').trim();
+          if (own) return own;
+          // Leaf wrappers (div around span) are skipped when a child already
+          // carries the words — the child is in faintCandidates too.
+          try {
+            var visible = (node.textContent || '').trim();
+            if (!visible) return '';
+            if (node.children && node.children.length) {
+              for (var ch = 0; ch < node.children.length; ch++) {
+                var child = node.children[ch];
+                if (child.nodeType === 1 && (child.textContent || '').trim()) return '';
+              }
+            }
+            return visible;
+          } catch (eVis) { return ''; }
+        }
+        function naviBgIsDark(bgCss) {
+          try {
+            var c = parseCssColor(bgCss);
+            if (!c) return false;
+            return relativeLuminance(c) < 0.2;
+          } catch (eDark) { return false; }
+        }
+        function repaintFaintNode(node) {
+          if (!node || node.closest && node.closest('#' + a.styleId)) return false;
+          if (!nodeVisibleText(node)) return false;
           var computed = null;
           try { computed = window.getComputedStyle(node); } catch (csErr) { computed = null; }
-          if (!computed) continue;
-          if (computed.visibility === 'hidden' || computed.display === 'none') continue;
-
+          if (!computed) return false;
+          if (computed.visibility === 'hidden' || computed.display === 'none') return false;
           var localBg = naviBackgroundFor(node, bg);
           var isLink = node.tagName === 'A';
           var wanted = isLink
             ? naviPickInk(localBg, a.colours.link, a.colours.linkOnDark)
             : naviPickInk(localBg, fg, a.colours.inkOnDark);
-
-          // A link is repainted whenever the surface disagrees with the default
-          // ink, not only when it fails the ratio: a teal link on black reads as
-          // "some dark thing", and the underline alone does not rescue it.
           if (isLink ? wanted !== a.colours.link : naviNeedsInk(computed.color, localBg)) {
             setImportant(node, 'color', wanted);
-            repainted += 1;
+            return true;
+          }
+          return false;
+        }
+        var faintPre = (a.siteRules && a.siteRules.faintSelectors) || [];
+        for (var fp = 0; fp < faintPre.length; fp++) {
+          var faintExtra;
+          try { faintExtra = document.querySelectorAll(faintPre[fp]); } catch (eFp) { continue; }
+          for (var fe = 0; fe < faintExtra.length && fe < 200; fe++) {
+            if (repaintFaintNode(faintExtra[fe])) repainted += 1;
           }
         }
+        for (var fi = 0; fi < faintCandidates.length && fi < 1500; fi++) {
+          var node = faintCandidates[fi];
+          if (repaintFaintNode(node)) repainted += 1;
+        }
+        // fnac.com footer: dark band — repaint to reading cream + ink (not only links).
+        try {
+          var footerQuery = (a.siteRules && a.siteRules.footerDark)
+            ? String(a.siteRules.footerDark)
+            : '#FnacFooter, footer[role="contentinfo"], footer';
+          var footerNodes = document.querySelectorAll(footerQuery);
+          for (var ft = 0; ft < footerNodes.length && ft < 8; ft++) {
+            var footer = footerNodes[ft];
+            if (!footer || !footer.querySelectorAll) continue;
+            var footerBg = naviBackgroundFor(footer, bg);
+            if (!naviBgIsDark(footerBg)) continue;
+            setImportant(footer, 'background', bg);
+            setImportant(footer, 'background-color', bg);
+            setImportant(footer, 'color', fg);
+            if (a.useDyslexiaFont) {
+              setImportant(footer, 'font-family', a.readingFontStack || a.dyslexiaFont);
+            }
+            var footerText = footer.querySelectorAll(
+              'a, p, li, span, small, dd, dt, address, div, h1, h2, h3, h4, h5, h6, label'
+            );
+            for (var fx = 0; fx < footerText.length && fx < 200; fx++) {
+              var fnode = footerText[fx];
+              if (!nodeVisibleText(fnode)) continue;
+              var fcomp = null;
+              try { fcomp = window.getComputedStyle(fnode); } catch (eFc) { fcomp = null; }
+              if (!fcomp || fcomp.display === 'none' || fcomp.visibility === 'hidden') continue;
+              var flink = fnode.tagName === 'A';
+              var fwanted = flink
+                ? a.colours.link
+                : fg;
+              setImportant(fnode, 'color', fwanted);
+              if (a.useDyslexiaFont) {
+                setImportant(fnode, 'font-family', a.readingFontStack || a.dyslexiaFont);
+              }
+              repainted += 1;
+            }
+          }
+        } catch (footerErr) {}
         if (repainted) applied += 1;
       } catch (faintErr) {}
 
@@ -906,75 +1133,104 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         }
       } catch (motionErr) {}
 
-      // CAROUSELS, WHICH ARE A TIMER AND NOT AN ANIMATION.
-      //
-      // Killing transition only removed the slide; the picture still swapped
-      // every few seconds, now as an abrupt jump — worse for someone trying to
-      // hold their place than the slide was. The timer belongs to the site and
-      // cannot be reached safely, so the TRACK is pinned instead: it keeps
-      // firing into an element that cannot move.
-      //
-      // The first slide is kept rather than the one marked active, because
-      // "active" is a class that same timer rewrites.
-      try {
-        var trackSel = (a.carousel && a.carousel.tracks) || [];
-        var slideHints = (a.carousel && a.carousel.slideHints) || [];
-        var trackHints = (a.carousel && a.carousel.trackHints) || [];
-        var frozen = 0;
+      function freezeCarousels() {
+        try {
+          var trackSel = (a.carousel && a.carousel.tracks) || [];
+          var frozen = 0;
 
-        function naviClassOf(node) {
-          if (!node) return '';
-          var raw = node.className;
-          if (typeof raw === 'string') return raw.toLowerCase();
-          if (raw && typeof raw.baseVal === 'string') return raw.baseVal.toLowerCase();
-          return '';
-        }
-        function naviHasHint(name, hints) {
-          for (var h = 0; h < hints.length; h++) {
-            if (name.indexOf(hints[h]) !== -1) return true;
-          }
-          return false;
-        }
+          for (var ts = 0; ts < trackSel.length; ts++) {
+            var found;
+            try { found = document.querySelectorAll(trackSel[ts]); } catch (selErr) { continue; }
+            for (var fx = 0; fx < found.length && fx < 30; fx++) {
+              var track = found[fx];
+              if (!track || track.__naviFrozen) continue;
+              
+              if (typeof isTrack === 'function' && !isTrack(track)) continue;
 
-        for (var ts = 0; ts < trackSel.length; ts++) {
-          var found;
-          try { found = document.querySelectorAll(trackSel[ts]); } catch (selErr) { continue; }
-          for (var fx = 0; fx < found.length && fx < 30; fx++) {
-            var track = found[fx];
-            if (!track || track.__naviFrozen) continue;
-            var trackName = naviClassOf(track);
-            // The outer container never moves; pinning it achieves nothing.
-            if (trackHints.length && !naviHasHint(trackName, trackHints)) continue;
+              var kids = track.children || [];
+              var part = typeof partitionSlides === 'function' ? partitionSlides(kids) : { keep: [kids[0]], hide: Array.prototype.slice.call(kids, 1) };
+              if (part.keep.length === 0 && part.hide.length === 0) continue;
 
-            var kids = track.children || [];
-            var slides = [];
-            for (var kd = 0; kd < kids.length; kd++) {
-              if (naviHasHint(naviClassOf(kids[kd]), slideHints)) slides.push(kids[kd]);
+              track.__naviFrozen = true;
+              setImportant(track, 'transform', 'none');
+              setImportant(track, 'transition', 'none');
+              setImportant(track, 'animation', 'none');
+              for (var sd = 0; sd < part.hide.length; sd++) {
+                if (part.hide[sd]) setImportant(part.hide[sd], 'display', 'none');
+              }
+              frozen += 1;
             }
-            // Nothing readable as a slide: leave it entirely alone. Hiding "all
-            // but the first" child here would empty real content, and the CSS
-            // has already stopped any animation it had.
-            if (slides.length < 2) continue;
+          }
 
-            track.__naviFrozen = true;
-            setImportant(track, 'transform', 'none');
-            setImportant(track, 'transition', 'none');
-            setImportant(track, 'animation', 'none');
-            for (var sd = 1; sd < slides.length; sd++) {
-              setImportant(slides[sd], 'display', 'none');
+          // Single-node rotators (hero banners changing img src)
+          var heroSel = '[class*="hero"], [class*="banner"], [class*="slideshow"]';
+          if (a.siteRules && a.siteRules.singleRotators && a.siteRules.singleRotators.length) {
+            heroSel = a.siteRules.singleRotators.join(', ');
+          }
+          var heroes = [];
+          try { heroes = document.querySelectorAll(heroSel); } catch (e) {}
+          var singleFrozen = 0;
+          for (var h = 0; h < heroes.length && singleFrozen < 5; h++) {
+            var hero = heroes[h];
+            if (hero.__naviFrozen) continue;
+            if (hero.tagName === 'IMG') {
+              hero.__naviFrozen = true;
+              hero.__naviOrigSrc = hero.src;
+              if (window.MutationObserver) {
+                var obsImg = new MutationObserver(function(muts) {
+                  for (var m = 0; m < muts.length; m++) {
+                    if (muts[m].type === 'attributes' && muts[m].attributeName === 'src') {
+                      var t = muts[m].target;
+                      if (t.src !== t.__naviOrigSrc) t.src = t.__naviOrigSrc;
+                    }
+                  }
+                });
+                obsImg.observe(hero, { attributes: true, attributeFilter: ['src'] });
+                hero.__naviObserver = obsImg;
+              }
+              singleFrozen += 1;
+              continue;
             }
-            frozen += 1;
+            var imgs = hero.querySelectorAll('img');
+            var visibleImgs = [];
+            for (var i = 0; i < imgs.length; i++) {
+              var rect = imgs[i].getBoundingClientRect();
+              if (rect.width > 0 && rect.height > 0) visibleImgs.push(imgs[i]);
+            }
+            if (visibleImgs.length === 1) {
+              var img = visibleImgs[0];
+              hero.__naviFrozen = true;
+              img.__naviOrigSrc = img.src;
+              if (window.MutationObserver) {
+                var obs = new MutationObserver(function(muts) {
+                  for (var m = 0; m < muts.length; m++) {
+                    if (muts[m].type === 'attributes' && muts[m].attributeName === 'src') {
+                      var t = muts[m].target;
+                      if (t.src !== t.__naviOrigSrc) {
+                        t.src = t.__naviOrigSrc;
+                      }
+                    }
+                  }
+                });
+                obs.observe(img, { attributes: true, attributeFilter: ['src'] });
+                img.__naviObserver = obs;
+              }
+              singleFrozen += 1;
+            }
           }
-        }
 
-        // Dots and arrows now point at nothing.
-        var controlSel = (a.carousel && a.carousel.controls) || [];
-        if (frozen) {
-          for (var cs = 0; cs < controlSel.length; cs++) {
-            try { hideSel(controlSel[cs]); } catch (ctlErr) {}
+          // Dots and arrows now point at nothing.
+          var controlSel = (a.carousel && a.carousel.controls) || [];
+          if (frozen || singleFrozen) {
+            for (var cs = 0; cs < controlSel.length; cs++) {
+              try { hideSel(controlSel[cs]); } catch (ctlErr) {}
+            }
           }
-        }
-      } catch (carouselErr) {}
+        } catch (carouselErr) {}
+      }
+
+      // Initial run
+      freezeCarousels();
     }
 
     // ONCE, HERE — not from the mutation observer.
@@ -1022,9 +1278,32 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     // out of the sum by itself.
     var AREA_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, td, dd, figcaption';
 
-    function readingArea() {
+    function nodeMatchesAnySel(node, sels) {
+      if (!node || !sels || !sels.length) return false;
+      for (var si = 0; si < sels.length; si++) {
+        try {
+          if (node.matches && node.matches(sels[si])) return true;
+          if (node.closest && node.closest(sels[si])) return true;
+        } catch (eM) {}
+      }
+      return false;
+    }
+
+    function readingArea(excludeSels) {
       try {
         var roots = pickReadingRoots();
+        // NO READING ROOT IS NOT "NOTHING TO LOSE".
+        //
+        // This returned 0 when a page had no main/article, keptRatio came out
+        // null, and the guard below skipped the check entirely — on the fnac.com
+        // homepage, which has neither. So the one page shape most likely to be a
+        // shell of nested divs was the one shape the net could not measure, and
+        // it went white with nothing to bring it back.
+        //
+        // The body is a worse baseline than an article — it counts navigation
+        // and footers as "content" — but a rough measure that fires beats an
+        // exact one that never does.
+        if (!roots.length && document.body) roots = [document.body];
         var total = 0;
         for (var i = 0; i < roots.length; i++) {
           var blocks = roots[i].querySelectorAll(AREA_SEL);
@@ -1033,6 +1312,15 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           // "content lost" and have its adaptation rolled back for nothing.
           var nodes = blocks.length ? blocks : [roots[i]];
           for (var b = 0; b < nodes.length; b++) {
+            // Fixed/sticky overlays cover the page; they are not readable column
+            // content. Counting them made keptRatio drop when hiding Fnac promos.
+            try {
+              var pos = window.getComputedStyle(nodes[b]).position;
+              if (pos === 'fixed' || pos === 'sticky') continue;
+            } catch (ePos) {}
+            // Intentional hides (carousels, edito, promo) must not inflate the
+            // baseline — otherwise keptRatio crashes and auto-undo restores them.
+            if (excludeSels && nodeMatchesAnySel(nodes[b], excludeSels)) continue;
             var rects = nodes[b].getClientRects();
             for (var r = 0; r < rects.length; r++) {
               var w = rects[r].width || 0;
@@ -1045,34 +1333,75 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       } catch (e) { return 0; }
     }
 
-    var areaBefore = readingArea();
+    // Chrome the model may hide on dense retail — never roll these back to
+    // "protect" reading area; they are furniture, not the article.
+    function isChromeHide(sel) {
+      return /carousel|sticky|promo|edito|footer|trends|compare|history|scroller|slide|vCarousel|navigation-history/i.test(
+        String(sel || '')
+      );
+    }
 
     var safeHides = collectHideSels();
+    // Baseline ignores what we are about to hide, so intentional declutter
+    // does not look like a blank page (Fnac homepage keptRatio ~0.46 bug).
+    var areaBefore = readingArea(safeHides);
     var modelApplied = [];
+    // EVERY HIDE IS UNDOABLE WHEN THE PAGE GOES BLANK.
+    //
+    // This list used to hold only the model's selectors, on the reasoning that
+    // rolling back the deterministic pass "would undo the feature to protect
+    // it". During an agent session that reasoning empties the safety net
+    // completely: buildClutterOnlyScript passes the built-in list as BOTH
+    // hides and knownClutter, so the filter below excluded all of it and
+    // modelApplied was always empty. The fnac.com run hid 4 elements, went
+    // white, and nothing could put them back.
+    //
+    // The model's picks are still tried FIRST — they are the least trustworthy
+    // — and the undo still stops the moment the page reappears, so a page that
+    // was only decluttered keeps its declutter.
+    var everyHide = [];
     for (var hi = 0; hi < safeHides.length; hi++) {
       hideSel(safeHides[hi]);
-      // Remember which of these came from the model: those are the only ones an
-      // auto-undo may touch. knownClutter is the deterministic pass — the whole
-      // reason Adapter works offline — and rolling it back to protect the page
-      // would undo the feature to protect it.
+      if (isChromeHide(safeHides[hi])) continue;
       if ((a.hides || []).indexOf(safeHides[hi]) !== -1 &&
           (a.knownClutter || []).indexOf(safeHides[hi]) === -1) {
         modelApplied.push(safeHides[hi]);
+      } else {
+        everyHide.push(safeHides[hi]);
       }
     }
+    // Model picks first, built-ins after: order is the priority of what to
+    // sacrifice when the page has to be brought back.
+    var undoCandidates = modelApplied.concat(everyHide);
 
     var areaAfter = readingArea();
     var keptRatio = areaBefore > 0 ? areaAfter / areaBefore : null;
     var autoUndone = [];
 
-    // No baseline, no verdict: a page with no reading root has nothing to lose,
-    // and calling that "content lost" would undo good adaptations everywhere.
-    if (keptRatio !== null && keptRatio < 0.6 && modelApplied.length) {
+    // Dense e-commerce sites (Fnac, Mytek) routinely hide 50%+ of text
+    // (carousels, footers), so the bar is deliberately low.
+    //
+    // keptRatio === null used to SKIP the net entirely. On BOFiP the model hid
+    // .layout-container / .fr-container; excluding those from the baseline made
+    // areaBefore ≈ 0 → null → beige screen with autoUndone:0. Treat null as
+    // "page emptied" only when the *model* hid real nodes — not when the DOM
+    // is unmeasurable and we merely queued selectors (harness / no matches),
+    // and not for knownClutter-only declutter on shell pages with no roots.
+    var mustUndoBlank =
+      undoCandidates.length > 0 &&
+      hidden > 0 &&
+      (
+        (keptRatio !== null && keptRatio < 0.45) ||
+        (keptRatio === null && modelApplied.length > 0)
+      );
+
+    if (mustUndoBlank) {
       // ONE AT A TIME, STOPPING WHEN THE PAGE RECOVERS. Undoing all of them
       // would throw away the model's good choices along with the bad one, which
       // is how a safety net turns into "the feature does nothing".
-      for (var u = 0; u < modelApplied.length; u++) {
-        var sel = modelApplied[u];
+      // When keptRatio was null, require a measurable reading area before stop.
+      for (var u = 0; u < undoCandidates.length; u++) {
+        var sel = undoCandidates[u];
         try {
           var nodes = document.querySelectorAll(sel);
           for (var n = 0; n < nodes.length; n++) {
@@ -1080,14 +1409,16 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           }
           autoUndone.push(sel);
         } catch (e) {}
-        if (readingArea() / areaBefore >= 0.6) break;
+        var recovered = readingArea();
+        if (areaBefore > 0 && recovered / areaBefore >= 0.45) break;
+        if (areaBefore <= 0 && recovered > 80) break;
       }
-      keptRatio = readingArea() / areaBefore;
+      keptRatio = areaBefore > 0 ? readingArea() / areaBefore : (readingArea() > 0 ? 1 : null);
       window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
         channel: 'navi-adaptation',
         autoUndo: true,
         undone: autoUndone,
-        keptRatio: Math.round(keptRatio * 100) / 100
+        keptRatio: keptRatio === null ? null : Math.round(keptRatio * 100) / 100
       }));
     }
 
@@ -1105,7 +1436,17 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         cssChunks.push(
           'body, #__next, #root, #app { background: ' + bg + ' !important; ' +
           (a.useDyslexiaFont ? 'font-family: ' + a.dyslexiaFont + ' !important; ' : '') +
-          'padding-top: 2.75rem !important; }'
+          '}'
+        );
+        // Clearance for the ribbon, and ONLY while the ribbon is on screen.
+        // Closing it sets data-navi-ribbon-off on html; kept in the same rule as
+        // the background, this !important padding would survive the dismissal
+        // and leave a 44px band of empty page above the article.
+        cssChunks.push(
+          'html:not([data-navi-ribbon-off]) body, ' +
+          'html:not([data-navi-ribbon-off]) #__next, ' +
+          'html:not([data-navi-ribbon-off]) #root, ' +
+          'html:not([data-navi-ribbon-off]) #app { padding-top: 2.75rem !important; }'
         );
         // THE WHOLE PAGE, NOT ONLY body AND THE READING COLUMN.
         //
@@ -1164,9 +1505,12 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           'padding: ' + (space ? '1.1rem 1.25rem' : '0.85rem 1rem') + ' !important; ' +
           'background: ' + bg + ' !important; color: ' + fg + ' !important; overflow: visible !important; }'
         );
-        var textBits = [
+        var blockBits = [
           'p', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote',
-          'span', 'small', 'td', 'th', 'dd', 'dt', 'label', 'figcaption', 'address', 'time'
+          'td', 'th', 'dd', 'dt', 'figcaption', 'address'
+        ];
+        var inlineBits = [
+          'span', 'small', 'label', 'time'
         ];
         var mutedBits = [
           '[class*="muted"]', '[class*="secondary"]', '[class*="grey"]', '[class*="gray"]',
@@ -1177,20 +1521,40 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           '[role="main"]',
           'article:not(main article):not([role="main"] article):not(article article)'
         ];
-        var inColParts = [];
+        var inColBlockParts = [];
+        var inColInlineParts = [];
+        var inColLinkParts = [];
+        
         for (var ri = 0; ri < rootBits.length; ri++) {
-          for (var tb = 0; tb < textBits.length; tb++) {
-            inColParts.push(rootBits[ri] + ' ' + textBits[tb]);
+          var root = rootBits[ri];
+          inColLinkParts.push(root + ' a');
+          inColLinkParts.push(root + ' a:visited');
+          
+          for (var bb = 0; bb < blockBits.length; bb++) {
+            inColBlockParts.push(root + ' ' + blockBits[bb]);
+          }
+          for (var ib = 0; ib < inlineBits.length; ib++) {
+            inColInlineParts.push(root + ' ' + inlineBits[ib]);
           }
           for (var mb = 0; mb < mutedBits.length; mb++) {
-            inColParts.push(rootBits[ri] + ' ' + mutedBits[mb]);
+            inColBlockParts.push(root + ' ' + mutedBits[mb]);
           }
         }
-        var inCol = inColParts.join(', ');
+        
+        var inColBlock = inColBlockParts.join(', ');
+        var inColInline = inColInlineParts.join(', ');
+        
+        // Block elements get their height constraints removed to prevent scrolling boxes inside articles
         cssChunks.push(
-          inCol + ' { line-height: ' + a.lineHeight + ' !important; color: ' + fg +
+          inColBlock + ' { line-height: ' + a.lineHeight + ' !important; color: ' + fg +
           ' !important; overflow: visible !important; max-height: none !important; height: auto !important; }'
         );
+        
+        // Inline elements get color/line-height but keep their own heights/overflows (for badges, buttons, etc)
+        cssChunks.push(
+          inColInline + ' { line-height: ' + a.lineHeight + ' !important; color: ' + fg + ' !important; }'
+        );
+        
         if (space) {
           cssChunks.push(
             'main p, main li, main h1, main h2, main h3, main h4, main h5, main h6, ' +
@@ -1198,8 +1562,10 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
             '[role="main"] h4, [role="main"] h5, [role="main"] h6 { margin-bottom: 0.75em !important; }'
           );
         }
+        
+        // Links are scoped to reading roots so we don't break dark footers outside the main content
         cssChunks.push(
-          'a, a:visited { color: ' + link + ' !important; text-decoration: underline !important; }'
+          inColLinkParts.join(', ') + ' { color: ' + link + ' !important; text-decoration: underline !important; }'
         );
       }
       if (a.reduceMotion) {
@@ -1238,6 +1604,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         window.__naviAdaptRehideTimer = setTimeout(function() {
           window.__naviAdaptRehideTimer = null;
           rehideClutter(reason);
+          if (typeof freezeCarousels === 'function') freezeCarousels();
         }, 800);
       };
       window.__naviAdaptObserver = new MutationObserver(function(mutations) {
@@ -1284,7 +1651,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       }
     } catch (eOv) {}
 
-    var suggestReader = (keptRatio !== null && keptRatio < 0.6) || overlapPairs >= 3;
+    var suggestReader = (keptRatio !== null && keptRatio < 0.45) || overlapPairs >= 3;
 
     window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
       channel: 'navi-adaptation',
@@ -1354,6 +1721,20 @@ export function clearAdaptationJs() {
     }
   } catch (ePlayers) {}
 
+  try {
+    var frozenImgs = document.querySelectorAll('img');
+    for (var fim = 0; fim < frozenImgs.length; fim++) {
+      var fimg = frozenImgs[fim];
+      if (fimg && fimg.__naviObserver) {
+        try { fimg.__naviObserver.disconnect(); } catch (eObs) {}
+        try { delete fimg.__naviObserver; } catch (eDelObs) { fimg.__naviObserver = null; }
+      }
+      if (fimg && fimg.__naviOrigSrc) {
+        try { delete fimg.__naviOrigSrc; } catch (eDelSrc) { fimg.__naviOrigSrc = null; }
+      }
+    }
+  } catch (eFrozenImg) {}
+
   var el = document.getElementById(${JSON.stringify(ADAPTATION_STYLE_ID)});
   if (el && el.parentNode) el.parentNode.removeChild(el);
 
@@ -1374,6 +1755,16 @@ export function clearAdaptationJs() {
 
   var ribbon = document.getElementById('navi-adapt-ribbon');
   if (ribbon && ribbon.parentNode) ribbon.parentNode.removeChild(ribbon);
+
+  // The dismissal marker is ours, so it goes with the rest of the adaptation.
+  // window.__naviRibbonDismissed deliberately stays: this same undo runs before
+  // every A+ / A- re-injection, and the re-injection re-stamps the marker from
+  // that flag. Clearing it here would hand the reader back a ribbon they closed.
+  try {
+    if (document.documentElement) {
+      document.documentElement.removeAttribute('data-navi-ribbon-off');
+    }
+  } catch (eRibbonOff) {}
 
   var marked = document.querySelectorAll('[data-navi-adapted], [data-navi-prev]');
   for (var i = 0; i < marked.length; i++) {
@@ -1506,7 +1897,7 @@ export function buildClutterOnlyScript() {
       minTouchTarget: 44,
       readingMode: false,
       highContrast: false,
-      reduceMotion: true,
+      reduceMotion: false, // Do not kill SPA entry animations; it leaves pages (like Fnac) permanently blank
     },
     { linearize: false, fontFamily: 'system', focusMode: 'none', simplify: 'off' }
   );

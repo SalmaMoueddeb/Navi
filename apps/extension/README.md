@@ -1,52 +1,43 @@
-# Navi web extension (Plasmo)
+# Navi Chrome extension (Plasmo)
 
-Chrome MV3 extension: pastel widget, **Hey Navi**, Voxtral, Agent5/6/8 tab actions, capability auto-detect.
+In-tab Agent 8 (planner on API, DOM actuator in the current tab). Opaque side panel UI.
 
-Talks to **`backends-extension`** (port **8001**), not the mobile backend.
-
-## Run
+## Setup
 
 ```bash
-# Terminal 1 — extension API
+# 1) Extension backend env (OpenRouter → Mistral)
 cd backends-extension
-uvicorn main:app --reload --reload-dir . --reload-dir ../backends --port 8001
+cp .env.example .env
 
-# Terminal 2 — Plasmo
-cd apps/extension
-  # PLASMO_PUBLIC_NAVI_API_URL=http://127.0.0.1:8001
-npm install
+# 2) Plasmo public env — must match the uvicorn port
+cd ../apps/extension
+# PLASMO_PUBLIC_NAVI_API_URL=http://127.0.0.1:8002
+
+# 3) Run API (activate backends/.venv first — see backends-extension/README.md)
+cd ../../backends-extension
+python -m uvicorn main:app --reload --host 0.0.0.0 --port 8002
+
+# 4) Extension (restart after any .env change)
+cd ../apps/extension
 npm run dev
 ```
 
-Load `build/chrome-mv3-dev` in `chrome://extensions` (Developer mode → Load unpacked).
+Load `build/chrome-mv3-dev` in `chrome://extensions` → click Reload after rebuild.
 
-## What the files are
+**If “Could not establish connection”:** open a normal http(s) page (e.g. google.com), press F5, reopen the Navi side panel. It does not work on `chrome://` or the empty new-tab page.
 
-| Path | Role |
-|------|------|
-| `popup.tsx` | Extension popup: Supabase login, Hey Navi wake toggle, mic permission |
-| `background.ts` | Service worker: commands, capability sync relay, wake broadcast |
-| `contents/widget.tsx` | Floating bubble + chat/voice panel on every page |
-| `contents/auto-detect.ts` | Passive mistap / zoom / hesitation → sync |
-| `lib/api.ts` | HTTP client (`X-Navi-Client: extension`) |
-| `lib/storage.ts` | `chrome.storage` via `@plasmohq/storage` |
-| `lib/pageBridge.ts` | Snapshot, React-safe type/fill (custom hosts), page CSS adaptation |
-| `lib/agentLoop.ts` | Chat → Agent6 → `/browser/plan` → re-snapshot loop (Agent8 intent) |
-| `style.css` | Pastel tokens + bundled fonts (CSP-safe, no Google Fonts) |
-| `mockups/` | HTML mockup reference for UI diffs |
-| `assets/icon.png` | Extension icon |
-| `package.json` | Plasmo scripts + manifest permissions |
-| `.env` / `.env.example` | Public API URL + Supabase anon (no LLM keys) |
-| `../extension-legacy/` | Old vanilla MV3 (archived) |
+## Surfaces
 
-## Agent8
+| Surface | Role |
+|---------|------|
+| Side panel | Chat, voice, adaptation, agent log |
+| FAB | Opens side panel; DOM snapshot/execute bridge |
+| Popup | Login + Hey Navi |
 
-Production “Agent8” for the extension is **`browser_planner` + the tab executor** (`pageBridge` / `agentLoop`), not the Streamlit `backends/Agent8/last.py` lab (browser_use). Search/résumé helpers live under `/api/v1/extension/*`.
+## Agent flow
 
-## Adaptation
+Chat (Agent5) → confirm → analyze (Agent6) → plan (Agent8) → act on **current tab**.
 
-Capabilities sync can send a `page_extract` from the active tab. Accept a proposal (or use `adaptationMode: "auto"`) to inject chrome + `page_adaptation` CSS on the host page.
+**Live browser (bêta):** side panel → Agent tab → « Navigateur automatisé ». Uses **OpenRouter** `google/gemini-2.5-flash` (`OPENROUTER_API_KEY` in `backends-extension/.env`) + `pip install browser-use langchain-openai` + `playwright install chromium`.
 
-## Backend
-
-See [`../../backends-extension/README.md`](../../backends-extension/README.md).
+**Profile onboarding:** popup → « Configurer mon profil » or Adapt tab → syncs capabilities via `/capabilities/sync`.

@@ -59,4 +59,20 @@ check('sortByPrice puts unknowns last', () => {
   assert.equal(out[0].name, 'y');
 });
 
+check('marque follow-up is NOT stolen as local price_asc (Boulanger page filter)', () => {
+  assert.strictEqual(
+    parseFilterCommand('filtrer aussi selon marque beko'),
+    null,
+    'must return null so the browser agent opens Filtrer'
+  );
+  assert.strictEqual(parseFilterCommand('filtre par marque Dyson'), null);
+  assert.strictEqual(parseFilterCommand('marque Samsung'), null);
+});
+
+check('vague filtr without marque still defaults to price sort', () => {
+  const cmd = parseFilterCommand('filtre les resultats');
+  assert.ok(cmd);
+  assert.equal(cmd.sort, 'price_asc');
+});
+
 console.log(`\n${checks} checks passed`);

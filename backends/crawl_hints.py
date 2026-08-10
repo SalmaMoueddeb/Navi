@@ -220,6 +220,29 @@ def get_crawl_hints(
 
     hints = _summarize_hints(host, links, title=title, scrape_excerpt=scrape_excerpt)
     hints["host"] = host
+    # THE ONE ACTIONABLE THING A CRAWLER CAN GIVE THIS AGENT.
+    #
+    # Everything else here is orientation the planner reads as prose — it cannot
+    # act on a crawl, because it acts through `data-navi-ref` stamps that only
+    # exist in the user's own WebView. A search URL is different: it turns three
+    # fragile actions (find the box, type, submit) into one `navigate`, and the
+    # planner path builds the final string itself from `parameters`, so the
+    # crawler never supplies a value the user did not say.
+    #
+    # The table wins when it knows the host — it needs no network and is checked
+    # by hand. Discovery is for everywhere else, once per host, cached with the
+    # rest of these hints.
+    try:
+        import search_urls
+
+        template = search_urls.template_for(host) or search_urls.template_from_urls(
+            links, host=host
+        )
+        if template:
+            hints["search_url_template"] = template
+    except Exception as exc:  # noqa: BLE001
+        # Orientation must never be the reason a plan fails.
+        print(f"[navi-agent] search_url_skip {type(exc).__name__}: {exc}")
     _HOST_CACHE[host] = hints
     return hints
 

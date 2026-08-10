@@ -116,10 +116,26 @@ def complete(
     elif provider and provider != "none":
         _record_failure(provider)
     elif tier_errors:
-        # Record failure against the last attempted name when possible.
-        for name in reversed(chosen):
-            _record_failure(name)
-            break
+        # Blame every provider that actually failed, not just the last one
+        # configured for this agent. `llm_chain` tags each exception with the
+        # provider that raised it (`navi_provider`, set in every `except`
+        # block of its cascade) — without that tag, a broken provider sitting
+        # anywhere but last in `chosen` would never trip its own breaker: its
+        # failures were being credited to whichever provider happened to be
+        # configured last, cooling that one down for errors that were never
+        # its own.
+        named = {getattr(exc, "navi_provider", None) for exc in tier_errors}
+        named.discard(None)
+        if named:
+            for name in named:
+                _record_failure(name)
+        else:
+            # No tagged exception reached us (should not happen for anything
+            # raised inside this codebase) — fall back to the old behaviour
+            # rather than record nothing.
+            for name in reversed(chosen):
+                _record_failure(name)
+                break
     return parsed, provider
 
 

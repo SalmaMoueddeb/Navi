@@ -46,6 +46,7 @@ const EDGE_WORDS = new Set([
   'un', 'une', 'des', 'du', 'de', 'la', 'le', 'les', "d'", 'l',
   'stp', 'svp', 'please', 'a', 'an', 'the', 'me', 'moi',
   'informations', 'information', 'infos', 'info', 'sur',
+  'et', 'puis', 'ensuite', 'then', 'and',
 ]);
 
 const PLACEHOLDERS = new Set([
@@ -56,6 +57,28 @@ const PLACEHOLDERS = new Set([
 
 const NAV_SIGNAL =
   /^(va|vas|aller|ouvre|open|go)\b|\.(com|fr|tn|org|net|gouv)\b/i;
+
+const STEP_CUTS = [
+  ' et puis ',
+  ' puis ',
+  ' ensuite ',
+  ' et ensuite ',
+  ' apres ',
+  ' et apres ',
+  ' then ',
+  ' and then ',
+];
+
+/**
+ * Accent/case fold WITHOUT trim — indices must stay aligned with `original`.
+ * `normalizeText` trims; using it for cuts turned « PC Gamer et puis » into « PC Game ».
+ */
+function normalizeIndex(text) {
+  return String(text == null ? '' : text)
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
 
 function stripEdgeWords(text) {
   const words = String(text || '').trim().split(/\s+/);
@@ -72,7 +95,7 @@ function extractSearchQuery(text) {
   const original = String(text || '').trim();
   if (!original) return null;
 
-  const lowered = normalizeText(original);
+  const lowered = normalizeIndex(original);
   let bestAt = null;
   for (const lead of QUERY_LEAD_INS) {
     const at = lowered.indexOf(lead);
@@ -88,6 +111,16 @@ function extractSearchQuery(text) {
   }
 
   let remainder = bestAt != null ? original.slice(bestAt) : original;
+  const remainderLow = normalizeIndex(remainder);
+  let earliest = null;
+  for (const cut of STEP_CUTS) {
+    const at = remainderLow.indexOf(cut);
+    if (at !== -1 && (earliest == null || at < earliest)) earliest = at;
+  }
+  if (earliest != null && earliest > 0) {
+    remainder = remainder.slice(0, earliest);
+  }
+
   remainder = stripEdgeWords(remainder);
   if (!remainder) return null;
 

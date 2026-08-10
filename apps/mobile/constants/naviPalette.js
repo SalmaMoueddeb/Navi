@@ -603,6 +603,8 @@ function deriveAdaptiveTokens({
     presentationOpts.fontFamily = prefFontKey;
   } else if (contentFontFamily != null && contentFontFamily !== '') {
     presentationOpts.fontFamily = contentFontFamily;
+  } else if (adapt.fontFamily && adapt.fontFamily !== 'system') {
+    presentationOpts.fontFamily = adapt.fontFamily;
   }
   const presentation = presentationFor(presentationOpts);
   const fontFamily = fontKeyFromPresentation(presentation);

@@ -44,6 +44,8 @@ import {
   applyProductFilters,
   parseFilterCommand,
 } from '@/services/calculations/productFilters';
+import { detectBrandFilterIntent, detectPriceSortIntent } from '@/services/calculations/shoppingHeuristics';
+import { agentDebug } from '@/services/calculations/naviAgentDebug';
 import { getNaviContextManager } from '@/services/NaviContextManager';
 import {
   appendMessage,
@@ -234,6 +236,8 @@ export async function submitUserTurn(
     const siteSwitch = !image
       ? detectSiteSwitchIntent(trimmed, { currentSite, currentUrl })
       : { switch: false };
+    const brandIntent = !image ? detectBrandFilterIntent(trimmed) : null;
+    const priceSortIntent = !image ? detectPriceSortIntent(trimmed) : null;
 
     // Cross-site: stop the current agent and re-classify via Agent 5 (new target).
     if (siteSwitch.switch && agent) {
@@ -244,7 +248,20 @@ export async function submitUserTurn(
       }
       setInteractionMode(interactionMode);
       // Fall through to chat / Agent 5 below (do not continueWithUserInput).
-    } else if (agent && routeFor({ hasImage: !!image }) === 'agent') {
+    } else if (
+      agent &&
+      (routeFor({ hasImage: !!image }) === 'agent' ||
+        // Brand / price-sort facet follow-ups must hit the live WebView even when
+        // routing briefly says chat — otherwise local_filter steals
+        // « filtrer selon le prix » / « marque X » and the page never changes.
+        ((brandIntent || priceSortIntent) && agent.canContinue))
+    ) {
+      agentDebug('followup_route_agent', {
+        brandIntent: brandIntent || null,
+        priceSortIntent: priceSortIntent || null,
+        canContinue: !!agent.canContinue,
+        route: routeFor({ hasImage: !!image }),
+      });
       const outcome = agent.continueWithUserInput(trimmed);
 
       // The agent path never touches `sendChatMessage`, which is where the mode is
@@ -264,6 +281,11 @@ export async function submitUserTurn(
         return { route: 'agent', outcome };
       }
 
+      agentDebug('followup_route_agent_miss', {
+        outcome,
+        brandIntent: brandIntent || null,
+      });
+
       // 'busy' — the agent is mid-step and not waiting for anything. Falling
       // through to the chat is right: the user gets an answer rather than silence,
       // and the agent is not interrupted mid-action.
@@ -271,11 +293,21 @@ export async function submitUserTurn(
 
     const contextManager = getNaviContextManager();
 
-    // Local refine: "filtre selon le prix" / "moins cher" against session results
-    // — do not re-run Agent 5 and navigate home again (unless switching sites).
-    if (!image && !siteSwitch.switch && contextManager.hasRecentResults()) {
+    // Local refine against session cards — only when the live page agent cannot
+    // continue. Price-sort / brand follow-ups on an open shop must use Filtrer.
+    if (
+      !image &&
+      !siteSwitch.switch &&
+      !brandIntent &&
+      !priceSortIntent &&
+      contextManager.hasRecentResults()
+    ) {
       const command = parseFilterCommand(trimmed);
       if (command) {
+        agentDebug('followup_route_local_filter', {
+          label: command.label || null,
+          sort: command.sort || null,
+        });
         setInteractionMode(interactionMode);
         const filtered = applyProductFilters(contextManager.getLastResults(), command);
         contextManager.updateAfterFilter(

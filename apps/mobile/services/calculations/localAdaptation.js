@@ -26,6 +26,12 @@ function valueOf(capabilities, name) {
   return row && Number.isFinite(row.value) ? row.value : null;
 }
 
+function stringValueOf(capabilities, name) {
+  if (!Array.isArray(capabilities)) return null;
+  const row = capabilities.find((c) => c && c.name === name);
+  return row && typeof row.value === 'string' ? row.value : null;
+}
+
 function deriveLocalAdaptation(capabilities) {
   const reasons = [];
   const changes = {};
@@ -86,6 +92,14 @@ function deriveLocalAdaptation(capabilities) {
   }
   if (reactionMs !== null && reactionMs >= REACTION_VERY_SLOW_MS) {
     changes.fontScale = Math.max(changes.fontScale || 1, 1.25);
+  }
+
+  const fontFamily = stringValueOf(capabilities, 'font_family');
+  if (fontFamily && fontFamily !== 'system') {
+    changes.fontFamily = fontFamily;
+    if (!reasons.some((r) => r.includes('lecture'))) {
+      reasons.push('police de lecture');
+    }
   }
 
   if (!Object.keys(changes).length) return null;
@@ -167,6 +181,18 @@ function buildSuggestions(proposed, active = {}) {
       token: 'pacing',
       from: active.pacing || 'normal',
       to: 'slow',
+    });
+  }
+  const fontFam = proposed.fontFamily;
+  if (fontFam && fontFam !== active.fontFamily) {
+    const fontNames = { atkinson: 'Atkinson Hyperlegible', dyslexia: 'Dyslexia', opendyslexic: 'OpenDyslexic' };
+    const displayName = fontNames[fontFam] || fontFam.charAt(0).toUpperCase() + fontFam.slice(1);
+    suggestions.push({
+      id: 'fontFamily',
+      label: `Police ${displayName}`,
+      token: 'fontFamily',
+      from: active.fontFamily || 'system',
+      to: fontFam,
     });
   }
   return suggestions;

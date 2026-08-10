@@ -30,3 +30,11 @@ httpx>=0.25.0
 # Optional by construction: absent SDK or absent GEMINI_API_KEY falls back to the
 # text-only Mistral planner, which is unchanged.
 google-genai>=1.0.0
+
+# --- Agent live (extension-only opt-in browser_use) ---
+browser-use>=0.1.40
+langchain-openai>=0.3.0
+
+# --- Agent live NVIDIA fallback LLM tier ---
+json-repair>=0.30.0
+langchain-google-genai>=2.0.0

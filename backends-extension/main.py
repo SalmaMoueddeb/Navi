@@ -28,6 +28,10 @@ load_dotenv(BACKENDS_DIR / ".env", override=False)
 load_dotenv(EXT_DIR / ".env", override=True)
 
 sys.path.insert(0, str(BACKENDS_DIR))
+for _agent_dir in ("Agent5",):
+    _apath = BACKENDS_DIR / _agent_dir
+    if _apath.is_dir() and str(_apath) not in sys.path:
+        sys.path.insert(0, str(_apath))
 
 from fastapi import FastAPI  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
@@ -37,7 +41,7 @@ import agent4_runtime  # noqa: E402
 import agent6_runtime  # noqa: E402
 import config  # noqa: E402
 from navi_client import set_navi_client  # noqa: E402
-from routers import browser, capabilities, chat, extension_agent, profile, voice, web  # noqa: E402
+from routers import browser, capabilities, chat, extension_agent, profile, voice, web, agent_live  # noqa: E402
 
 
 class ForceExtensionClient(BaseHTTPMiddleware):
@@ -69,6 +73,7 @@ app.include_router(web.router)
 app.include_router(browser.router)
 app.include_router(voice.router)
 app.include_router(extension_agent.router)
+app.include_router(agent_live.router)
 
 
 def _probe(module_name: str, attribute: str) -> dict:
@@ -80,18 +85,22 @@ def _probe(module_name: str, attribute: str) -> dict:
         return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+@app.get("/", tags=["health"])
 @app.get("/health", tags=["health"])
 async def health():
+    """Root and /health — opening http://127.0.0.1:8002/ in a browser is fine."""
     missing = config.missing_keys()
     return {
         "status": "degraded" if missing else "ok",
         "surface": "extension",
         "missing_config": missing,
+        "docs": "/docs",
         "agents": {
             "agent3_chat": _probe("agent3", "Agent3"),
             "agent4_profiling": agent4_runtime.availability(),
             "agent5_intent": _probe("agent5", "Agent5"),
             "agent6_web": agent6_runtime.availability(),
             "agent8_planner": _probe("browser_planner", "plan_next_action"),
+            "agent_live": _probe("agent_live", "start_session"),
         },
     }
