@@ -1125,8 +1125,13 @@ class NaviVoiceService {
    * That is a fair trade on a "dictate your email" step and a bad one in the
    * conversation loop, which is why only the caller decides.
    *
-   * @returns {Promise<'delivered'|'cancelled'|'skipped'|'unavailable'>} `skipped`
-   *   means it ran and heard nothing; `unavailable` means it never ran at all.
+   * @returns {Promise<'delivered'|'cancelled'|'skipped'|'unavailable'|'error'>}
+   *   `skipped` means it ran and heard nothing; `unavailable` means it never
+   *   ran at all; `error` means the recording itself was fine but the upload
+   *   or transcription failed (see `this._lastVoxtralError` for the reason:
+   *   `not_configured` | `timeout` | `network` | `http_<status>`) — this is
+   *   distinct from `skipped` so callers stop treating a dead backend the
+   *   same as a silent room.
    */
   async _tryVoxtralDictation({
     finish,
@@ -1138,6 +1143,7 @@ class NaviVoiceService {
   } = {}) {
     let control = null;
     let text = '';
+    this._lastVoxtralError = null;
     try {
       const {
         createVoiceControl,
@@ -1154,7 +1160,7 @@ class NaviVoiceService {
       // only thing telling them the mic is open. Same edge as the other engines.
       this._voiceListenStart();
 
-      text = await voxtralDictate({
+      const result = await voxtralDictate({
         control,
         purpose: voxtralPurpose || 'utterance',
         bias: voxtralBias,
@@ -1162,6 +1168,8 @@ class NaviVoiceService {
         silenceMs: Number(silenceMs) || VOXTRAL_SILENCE_MS,
         noSpeechMs: Number(noSpeechTimeoutMs) || NO_SPEECH_TIMEOUT_MS,
       });
+      text = result.text;
+      this._lastVoxtralError = result.error;
     } catch (err) {
       console.warn('[voice] voxtral dictation failed:', err?.message || err);
       text = '';
@@ -1181,6 +1189,7 @@ class NaviVoiceService {
     this._voiceListenEnd();
 
     if (control.cancelled) return 'cancelled';
+    if (this._lastVoxtralError) return 'error';
     if (!text) return 'skipped';
     finish(text, 'voxtral');
     return 'delivered';
@@ -1286,6 +1295,15 @@ class NaviVoiceService {
       const outcome = await this._tryVoxtralDictation({ finish, ...voxtralOpts });
       if (outcome === 'delivered') return true;
       if (outcome === 'cancelled' || outcome === 'skipped') return false;
+      // A backend/network failure is not "nothing was said" — report it as
+      // such instead of falling through to the misleading `unavailable`
+      // ("install the dev build") message below.
+      if (outcome === 'error') {
+        const code = this._lastVoxtralError === 'not_configured' ? 'not_configured' : 'backend_unreachable';
+        this._lastListenFailure = code;
+        onError?.(code);
+        return false;
+      }
     }
 
     logVoice('dictation start', 'engine=none permission=denied_or_unavailable');

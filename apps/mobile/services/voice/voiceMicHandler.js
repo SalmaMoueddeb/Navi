@@ -10,6 +10,8 @@ export const VOICE_ERROR_MESSAGES = {
   permission_speech_only:
     'Navi a besoin du micro ET de la reconnaissance vocale. Ouvre Réglages → Navi.',
   start_failed: "Je n'ai pas réussi à ouvrir le micro. Réessaie.",
+  backend_unreachable: 'Impossible de contacter Navi — vérifie ta connexion.',
+  not_configured: "Navi n'est pas encore configurée sur cet appareil.",
   empty: "Je n'ai rien entendu — réessaie.",
   cancelled: '',
 };
