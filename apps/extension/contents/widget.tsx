@@ -9,6 +9,7 @@ import {
 } from "~lib/agentLoop"
 import { fetchProfile, respondAdaptation, speakText, transcribeAudio } from "~lib/api"
 import {
+  accessibilityIntentFromMessage,
   applyPageAdaptation,
   clearPageAdaptation,
   executeAction,
@@ -325,6 +326,31 @@ function NaviWidget() {
           ...prev,
           { role: "user", text: trimmed },
           { role: "bot", text: "D’accord, je repasse au chat." }
+        ])
+        return
+      }
+
+      const a11yIntent = accessibilityIntentFromMessage(trimmed)
+      if (a11yIntent && !voice) {
+        setInput("")
+        if (a11yIntent === "reset") {
+          clearPageAdaptation()
+          lastAdaptationRef.current = null
+        } else {
+          const merged = { ...(lastAdaptationRef.current || {}), ...a11yIntent }
+          lastAdaptationRef.current = merged
+          applyPageAdaptation(merged)
+        }
+        setTurns((prev) => [
+          ...prev,
+          { role: "user", text: trimmed },
+          {
+            role: "bot",
+            text:
+              a11yIntent === "reset"
+                ? "Adaptation réinitialisée."
+                : "Adaptation appliquée à cette page."
+          }
         ])
         return
       }

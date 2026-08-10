@@ -3,7 +3,7 @@ import base64
 
 from mistralai.client import Mistral
 
-client = Mistral(api_key="tvoDYlVCHsjw0sBKCRXwjZYjQeWIyDWk")
+client = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
 
 audio = client.audio.speech.complete(
     model="voxtral-mini-tts-2603",

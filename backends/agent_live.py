@@ -75,7 +75,6 @@ class LiveSession:
     created_at: float = field(default_factory=time.time)
     _task_handle: Optional[asyncio.Task] = None
     browser: Any = None
-    context: Any = None
     profile_dir: Optional[str] = None
 
 
@@ -141,13 +140,8 @@ def _make_llm() -> Any:
 
 async def _cleanup_session(session: LiveSession) -> None:
     try:
-        if session.context:
-            await session.context.close()
-    except Exception:  # noqa: BLE001
-        pass
-    try:
         if session.browser:
-            await session.browser.close()
+            await session.browser.kill()
     except Exception:  # noqa: BLE001
         pass
     if session.profile_dir and os.path.isdir(session.profile_dir):
@@ -159,7 +153,7 @@ async def _run_agent(session: LiveSession) -> None:
     await _push(session, "status", {"status": "running", "message": "Démarrage du navigateur…"})
 
     try:
-        from browser_use import Agent, Browser, BrowserConfig
+        from browser_use import Agent, Browser
     except ImportError:
         session.status = "error"
         await _push(
@@ -185,32 +179,18 @@ async def _run_agent(session: LiveSession) -> None:
             await _push(session, "done", {"status": "error"})
             return
 
-        browser = Browser(
-            config=BrowserConfig(
-                headless=HEADLESS,
-                user_data_dir=profile_dir,
-                chrome_instance_path=None,
-            )
-        )
+        browser = Browser(headless=HEADLESS, user_data_dir=profile_dir)
         session.browser = browser
-        context = await browser.new_context()
-        session.context = context
-
-        page = await context.get_current_page()
-        await _push(session, "step", {"message": "Ouverture de Google…"})
-        try:
-            await page.goto("https://www.google.com", wait_until="commit", timeout=30_000)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("agent_live initial goto: %s", exc)
 
         instruction = (
             f"Perform ONLY the immediate action for this user command: '{session.task}'. "
+            "Start by navigating to the relevant site. "
             "Do not close the page or open unnecessary tabs."
         )
         agent = Agent(
             task=instruction,
             llm=llm,
-            browser_context=context,
+            browser=browser,
             use_vision=True,
         )
 

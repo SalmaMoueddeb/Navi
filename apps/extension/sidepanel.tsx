@@ -17,6 +17,7 @@ import {
   streamAgentLive,
   transcribeAudio
 } from "~lib/api"
+import { accessibilityIntentFromMessage } from "~lib/pageBridge"
 import {
   clearAgentSession,
   ensureBrowsableTab,
@@ -95,6 +96,7 @@ function SidePanel() {
   useEffect(() => {
     turnsRef.current = turns
   }, [turns])
+  const lastAdaptationRef = useRef<Record<string, unknown> | null>(null)
 
   useEffect(() => {
     const el = threadRef.current
@@ -156,6 +158,7 @@ function SidePanel() {
         preferences?: { adaptationMode?: string }
       }
       if (profile.adaptation) {
+        lastAdaptationRef.current = profile.adaptation
         await tabApplyAdapt(profile.adaptation)
       }
       const mode = await getAdaptationModePref()
@@ -353,6 +356,31 @@ function SidePanel() {
           { role: "bot", text: "D’accord, je repasse au chat." }
         ])
         setTab("chat")
+        return
+      }
+
+      const a11yIntent = accessibilityIntentFromMessage(trimmed)
+      if (a11yIntent && !voice) {
+        setInput("")
+        if (a11yIntent === "reset") {
+          lastAdaptationRef.current = null
+          await tabApplyAdapt(null)
+        } else {
+          const merged = { ...(lastAdaptationRef.current || {}), ...a11yIntent }
+          lastAdaptationRef.current = merged
+          await tabApplyAdapt(merged)
+        }
+        setTab("chat")
+        appendTurns([
+          { role: "user", text: trimmed },
+          {
+            role: "bot",
+            text:
+              a11yIntent === "reset"
+                ? "Adaptation réinitialisée."
+                : "Adaptation appliquée à cette page."
+          }
+        ])
         return
       }
 

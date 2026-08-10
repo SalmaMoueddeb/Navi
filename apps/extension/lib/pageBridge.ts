@@ -48,6 +48,33 @@ const MAX_TEXT = 8000
 const STYLE_ID = "navi-page-adaptation"
 const HIGHLIGHT_ID = "navi-action-highlight"
 const AGENT_SAFE_ATTR = "data-navi-agent-safe"
+const COLORBLIND_SVG_ID = "navi-colorblind-filters"
+const COLORBLIND_FILTER_IDS: Record<string, string> = {
+  protanopia: "navi-cb-protanopia",
+  deuteranopia: "navi-cb-deuteranopia",
+  tritanopia: "navi-cb-tritanopia"
+}
+
+/** Appends the (hidden, one-time) SVG <filter> defs colorblind CSS filters reference by id. */
+function ensureColorblindFilters() {
+  if (document.getElementById(COLORBLIND_SVG_ID)) return
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg")
+  svg.id = COLORBLIND_SVG_ID
+  svg.setAttribute("aria-hidden", "true")
+  svg.style.cssText = "position:absolute;width:0;height:0;overflow:hidden;"
+  svg.innerHTML = `
+    <filter id="${COLORBLIND_FILTER_IDS.protanopia}">
+      <feColorMatrix type="matrix" values="0.567,0.433,0,0,0 0.558,0.442,0,0,0 0,0.242,0.758,0,0 0,0,0,1,0" />
+    </filter>
+    <filter id="${COLORBLIND_FILTER_IDS.deuteranopia}">
+      <feColorMatrix type="matrix" values="0.625,0.375,0,0,0 0.7,0.3,0,0,0 0,0.3,0.7,0,0 0,0,0,1,0" />
+    </filter>
+    <filter id="${COLORBLIND_FILTER_IDS.tritanopia}">
+      <feColorMatrix type="matrix" values="0.95,0.05,0,0,0 0,0.433,0.567,0,0 0,0.475,0.525,0,0 0,0,0,1,0" />
+    </filter>
+  `
+  document.documentElement.appendChild(svg)
+}
 
 let lastFullAdaptation: Record<string, unknown> | null = null
 let adaptationMode: AdaptationMode = "assist"
@@ -798,9 +825,60 @@ export function applyPageAdaptation(
       `a, button, input, select, [role="button"], [role="link"] { min-height: 48px !important; min-width: 44px !important; }`
     )
   }
+  if (adaptation.bigTargets) {
+    chunks.push(
+      `button, a, input, select, [role="button"] { min-width: 60px !important; min-height: 60px !important; padding: 15px !important; margin: 10px !important; font-size: 18px !important; }`
+    )
+  }
   if (adaptation.reduceMotion || adaptation.pacing === "slow") {
     chunks.push(
       `*, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }`
+    )
+  }
+  if (adaptation.contrastTheme === "bw") {
+    chunks.push(
+      `* { background-color: #000 !important; color: #fff !important; border-color: #fff !important; }`,
+      `a { color: #ff0 !important; text-decoration: underline !important; }`
+    )
+  } else if (adaptation.contrastTheme === "yellow") {
+    chunks.push(
+      `* { background-color: #000 !important; color: #ff0 !important; border-color: #ff0 !important; }`,
+      `a { color: #0ff !important; text-decoration: underline !important; }`
+    )
+  }
+  if (adaptation.colorblindFilter) {
+    ensureColorblindFilters()
+    const filterId = COLORBLIND_FILTER_IDS[adaptation.colorblindFilter as string]
+    if (filterId) chunks.push(`html { filter: url(#${filterId}) !important; }`)
+  }
+  if (adaptation.hideImages) {
+    chunks.push(`img, picture, video, svg:not(#${COLORBLIND_SVG_ID} *) { visibility: hidden !important; }`)
+  }
+  if (adaptation.dyslexiaFont) {
+    // No @font-face / CDN font here on purpose (see design-tokens.css) — falls back to a
+    // rounded, high-legibility system stack rather than fetching a third-party webfont.
+    chunks.push(
+      `body, p, li, span, a, button, input, textarea, label, h1, h2, h3 { font-family: "OpenDyslexic", "Comic Sans MS", "Atkinson Hyperlegible", Verdana, sans-serif !important; letter-spacing: 0.04em !important; word-spacing: 0.08em !important; }`
+    )
+  }
+  if (adaptation.focusMode) {
+    chunks.push(
+      `aside, nav, header, footer, iframe, [class*="banner"], [class*="ad-"], [id*="ad-"] { display: none !important; }`,
+      `img, video, canvas { filter: grayscale(100%) opacity(30%) !important; }`,
+      `body { max-width: 900px !important; margin: 0 auto !important; }`
+    )
+  }
+  if (adaptation.lectureMode) {
+    chunks.push(
+      `body { background-color: #FAF0E6 !important; color: #2C2C2C !important; font-family: Georgia, serif !important; }`,
+      `aside, nav, iframe, header, footer, [class*="ad-"] { display: none !important; }`,
+      `p, article { font-size: 21px !important; line-height: 1.85 !important; max-width: 780px !important; margin: 20px auto !important; }`
+    )
+  }
+  if (adaptation.darkMode) {
+    chunks.push(
+      `html { filter: invert(1) hue-rotate(180deg) !important; }`,
+      `img, picture, video, svg, iframe, canvas { filter: invert(1) hue-rotate(180deg) !important; }`
     )
   }
 
@@ -864,6 +942,43 @@ export function applyPageAdaptation(
 
 export function getHiddenSelectors(): string[] {
   return (window as unknown as { __naviHiddenSelectors?: string[] }).__naviHiddenSelectors || []
+}
+
+/**
+ * Explicit accessibility phrases ("small text", "dyslexie", "mode sombre"...) mapped
+ * directly to an adaptation patch, applied instantly client-side — no LLM round-trip.
+ * Complements (does not replace) the profile-driven proposal flow.
+ */
+const ACCESSIBILITY_INTENT_PATTERNS: Array<[Record<string, unknown>, RegExp]> = [
+  [{ fontScale: 1.35 }, /small text|petit texte|cant see|can'?t see|bigger text|larger font|agrandir texte|zoomer/i],
+  [{ fontScale: 0.85 }, /smaller text|texte plus petit|reduire texte/i],
+  [{ contrastTheme: "yellow" }, /contraste jaune|yellow contrast|jaune noir/i],
+  [{ contrastTheme: "bw" }, /high contrast|haut contraste|noir blanc|(?<!low )\bcontrast\b/i],
+  [{ colorblindFilter: "protanopia" }, /protanopie|protanopia|daltonien rouge/i],
+  [{ colorblindFilter: "deuteranopia" }, /deuteranopie|deuteranopia|daltonien vert/i],
+  [{ colorblindFilter: "tritanopia" }, /tritanopia|tritanopie|daltonien bleu/i],
+  [{ hideImages: true }, /hide images|masquer images|cacher images|no images|sans image/i],
+  [{ dyslexiaFont: true }, /dyslexia|dyslexie|opendyslexic|police dys|lecture difficile/i],
+  [{ focusMode: true }, /focus mode|mode focus|tdah|adhd|pas de distraction|concentrer/i],
+  [{ lectureMode: true }, /lecture mode|mode lecture|reading mode|clean page|epurer/i],
+  [{ bigTargets: true }, /big buttons|grands boutons|tremblement|parkinson|facile a cliquer|grosses zones/i],
+  [{ darkMode: true }, /story mode|storytelling|mode histoire|dark mode|mode sombre/i]
+]
+
+const ACCESSIBILITY_RESET = /reset page|reinitialiser page|normal page|page normale|annuler adaptation/i
+
+/**
+ * Returns an adaptation patch to merge+apply immediately if `message` contains an explicit
+ * accessibility request, `"reset"` if it asks to undo, or null if no match.
+ */
+export function accessibilityIntentFromMessage(
+  message: string
+): Record<string, unknown> | "reset" | null {
+  if (ACCESSIBILITY_RESET.test(message)) return "reset"
+  for (const [patch, pattern] of ACCESSIBILITY_INTENT_PATTERNS) {
+    if (pattern.test(message)) return patch
+  }
+  return null
 }
 
 export function clearPageAdaptation() {

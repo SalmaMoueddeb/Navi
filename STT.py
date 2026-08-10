@@ -2,7 +2,7 @@ import os
 
 from mistralai.client import Mistral
 
-client = Mistral(api_key="tvoDYlVCHsjw0sBKCRXwjZYjQeWIyDWk")
+client = Mistral(api_key=os.environ["MISTRAL_API_KEY"])
 
 audio_path = "output.mp3"  # Change to your audio file
 
