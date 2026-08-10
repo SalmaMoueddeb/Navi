@@ -1,15 +1,4 @@
-﻿@import "./design-tokens.css";
-@import "@fontsource/inter/400.css";
-@import "@fontsource/inter/500.css";
-@import "@fontsource/inter/600.css";
-@import "@fontsource/space-grotesk/500.css";
-@import "@fontsource/space-grotesk/600.css";
-@import "@fontsource/space-grotesk/700.css";
-@import "@fontsource/jetbrains-mono/400.css";
-@import "@fontsource/jetbrains-mono/500.css";
-@import url('https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap');
-
-:root {
+﻿:root {
   /* Legacy colors (kept for compatibility) */
   --c1: #cfe8ff;
   --c2: #8b9cf0;
@@ -348,6 +337,7 @@ input:focus-visible {
   background: var(--color-surface-elevated);
   border: 1px solid var(--color-border);
   color: var(--color-text-primary);
+  border-bottom-left-radius: 4px;
 }
 
 .msg.user {
@@ -355,12 +345,17 @@ input:focus-visible {
   background: var(--gradient-primary);
   color: #fff;
   border: none;
+  border-bottom-right-radius: 4px;
 }
 
 .msg.step {
-  font-size: 12px;
-  color: var(--color-text-secondary);
-  opacity: 0.85;
+  font-size: 11.5px;
+  color: #334155;
+  opacity: 0.95;
+  border-left: 3px solid #2f9a84;
+  padding-left: 10px;
+  border-radius: 4px 12px 12px 4px;
+  background: rgba(47, 154, 132, 0.06);
 }
 
 .sp-composer {
@@ -407,17 +402,43 @@ input:focus-visible {
   color: #fff;
 }
 
-.icon-btn.send:hover {
+.icon-btn.send:hover:not(:disabled) {
   opacity: 0.9;
   transform: translateY(-1px);
+}
+
+.icon-btn.send:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+.icon-btn.send.busy {
+  animation: send-pulse 1s ease-in-out infinite;
+}
+
+@keyframes send-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
 }
 
 .confirm-card {
   background: var(--color-surface-elevated);
   border: 1px solid var(--color-border-medium);
+  border-left: 4px solid #2f9a84;
   border-radius: 14px;
-  padding: 12px;
+  padding: 12px 12px 12px 14px;
   box-shadow: var(--shadow-sm);
+}
+
+.confirm-card.adapt-proposal {
+  border-left-color: #2563EB;
+}
+
+.confirm-card.live-agent-banner {
+  border-left-color: #f59e0b;
+  background: #fffbeb;
 }
 
 .confirm-card h3 {
@@ -597,5 +618,115 @@ input:focus-visible {
   height: 6px;
   border-radius: 50%;
   background: var(--c3);
+}
+
+.onboarding-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.onboarding-card {
+  width: 100%;
+  max-width: 400px;
+  max-height: 90vh;
+  overflow: auto;
+  background: #fff;
+  border-radius: 16px;
+  border: 1px solid var(--color-border);
+  box-shadow: var(--shadow-xl);
+}
+
+.onboarding-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.onboarding-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.onboarding-body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.onboarding-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.onboarding-nav {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.onboarding-nav .primary-btn,
+.onboarding-nav .ghost {
+  flex: 1;
+}
+
+.tap-calibration {
+  position: relative;
+  height: 160px;
+  background: #f8fafc;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  cursor: crosshair;
+}
+
+.tap-target {
+  position: absolute;
+  width: 36px;
+  height: 36px;
+  margin: -18px 0 0 -18px;
+  border-radius: 50%;
+  border: 3px solid #2563EB;
+  background: rgba(37, 99, 235, 0.15);
+  pointer-events: none;
+}
+
+.tap-target.done {
+  border-color: #2f9a84;
+  background: rgba(47, 154, 132, 0.2);
+  opacity: 0.4;
+}
+
+.reaction-btn {
+  min-height: 56px;
+  border-radius: 12px;
+  border: 2px solid #cbd5e1;
+  background: #f1f5f9;
+  font-weight: 700;
+  font-size: 15px;
+  cursor: pointer;
+}
+
+.reaction-btn.ready {
+  border-color: #2f9a84;
+  background: #d1fae5;
+  color: #065f46;
+}
+
+.agent-mode-select {
+  margin-bottom: 12px;
 }
 

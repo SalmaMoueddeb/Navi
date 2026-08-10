@@ -11,6 +11,7 @@ import {
 } from "~lib/storage"
 import { getValidAccessToken } from "~lib/auth"
 
+import "~design-tokens.css"
 import "~style.css"
 
 const supabaseUrl = process.env.PLASMO_PUBLIC_SUPABASE_URL || ""
@@ -196,6 +197,16 @@ function Popup() {
           className="primary-btn"
           onClick={() => chrome.runtime.sendMessage({ action: "NAVI_OPEN_WIDGET" })}>
           Ouvrir le widget
+        </button>
+
+        <button
+          type="button"
+          className="ghost"
+          style={{ marginTop: 8 }}
+          onClick={() => {
+            chrome.runtime.sendMessage({ action: "NAVI_OPEN_ONBOARDING" })
+          }}>
+          Configurer mon profil
         </button>
 
         {!!status && (

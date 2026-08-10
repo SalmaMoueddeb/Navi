@@ -63,3 +63,25 @@ export async function getAdaptationModePref(): Promise<"off" | "assist" | "agent
 export async function setAdaptationModePref(mode: "off" | "assist" | "agent_safe") {
   await storage.set("navi_adapt_mode", mode)
 }
+
+/** Live-browser agent consent: unknown → granted | denied */
+export type AgentLiveConsent = "unknown" | "granted" | "denied"
+
+export async function getAgentLiveConsent(): Promise<AgentLiveConsent> {
+  const v = await storage.get("navi_agent_live_consent")
+  if (v === "granted" || v === "denied" || v === "unknown") return v
+  return "unknown"
+}
+
+export async function setAgentLiveConsent(state: AgentLiveConsent) {
+  await storage.set("navi_agent_live_consent", state)
+}
+
+export async function getOnboardingDone(): Promise<boolean> {
+  return (await storage.get("navi_onboarding_done")) === true
+}
+
+export async function setOnboardingDone(done: boolean) {
+  if (done) await storage.set("navi_onboarding_done", true)
+  else await storage.remove("navi_onboarding_done")
+}

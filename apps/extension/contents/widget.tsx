@@ -1,4 +1,3 @@
-import cssText from "data-text:~style.css"
 import type { PlasmoCSConfig } from "plasmo"
 import { useCallback, useEffect, useRef, useState } from "react"
 
@@ -30,7 +29,8 @@ export const config: PlasmoCSConfig = {
 
 export const getStyle = () => {
   const style = document.createElement("style")
-  style.textContent = cssText + WIDGET_CSS
+  // Shadow DOM: no style.css @imports (breaks Plasmo data-text: build). WIDGET_CSS is self-contained.
+  style.textContent = WIDGET_CSS
   return style
 }
 
@@ -719,8 +719,9 @@ function NaviWidget() {
               </button>
               <button
                 type="button"
-                className="icon-btn send"
+                className={`icon-btn send${busy ? " busy" : ""}`}
                 onClick={() => sendText(input)}
+                disabled={busy}
                 title="Envoyer"
                 aria-label="Envoyer">
                 <SendIcon />
@@ -818,16 +819,29 @@ function StopIcon() {
 }
 
 const WIDGET_CSS = `
+:host {
+  --c1: #cfe8ff;
+  --c2: #8b9cf0;
+  --c3: #b98fe8;
+  --c4: #f3a6cf;
+  --ink: #0F172A;
+  --ink-soft: #334155;
+  --teal-deep: #2f9a84;
+  --font-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --font-body: "Atkinson Hyperlegible", "Inter", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Consolas", "Courier New", monospace;
+}
 .navi-anchor {
   position: fixed; right: 26px; bottom: 26px; z-index: 2147483646;
   display: flex; flex-direction: column; align-items: flex-end;
-  font-family: var(--font-body); color: var(--ink);
+  font-family: "Atkinson Hyperlegible", "Inter", "Segoe UI", system-ui, sans-serif;
+  color: #0F172A;
 }
 .bubble {
   width: 56px; height: 56px; border-radius: 50%; border: none; cursor: pointer;
   background:
     radial-gradient(circle at 32% 28%, rgba(255,255,255,.9), rgba(255,255,255,0) 40%),
-    linear-gradient(150deg, var(--c2), var(--c3) 55%, var(--c4));
+    linear-gradient(150deg, #8b9cf0, #b98fe8 55%, #f3a6cf);
   box-shadow:
     inset -3px -4px 8px rgba(60,30,90,.18),
     inset 2px 3px 6px rgba(255,255,255,.5),
@@ -846,7 +860,7 @@ const WIDGET_CSS = `
 }
 .bubble .status-dot {
   position: absolute; top: 6px; right: 6px; width: 10px; height: 10px; border-radius: 50%;
-  background: var(--teal-deep); border: 2px solid #fff;
+  background: #2f9a84; border: 2px solid #fff;
 }
 @keyframes pulse-ring {
   0% { transform: scale(.92); opacity: .7; }
@@ -872,17 +886,17 @@ const WIDGET_CSS = `
   width: 34px; height: 34px; border-radius: 50%;
   background:
     radial-gradient(circle at 32% 28%, rgba(255,255,255,.95), rgba(255,255,255,0) 40%),
-    linear-gradient(150deg, var(--c2), var(--c3));
+    linear-gradient(150deg, #8b9cf0, #b98fe8);
   box-shadow: 0 0 0 3px #faf7fc, inset -2px -2px 5px rgba(60,30,90,.15);
   flex-shrink: 0;
 }
 .titles { flex: 1; min-width: 0; }
-.titles .name { font-family: var(--font-display); font-weight: 700; font-size: 15px; color: #0F172A; }
+.titles .name { font-family: "Space Grotesk", "Segoe UI", system-ui, sans-serif; font-weight: 700; font-size: 15px; color: #0F172A; }
 .titles .sub {
-  font-family: var(--font-mono); font-size: 10.5px; color: #475569;
+  font-family: "JetBrains Mono", "Consolas", monospace; font-size: 11px; color: #334155;
   display: flex; align-items: center; gap: 6px;
 }
-.titles .d { width: 6px; height: 6px; border-radius: 50%; background: var(--teal-deep); }
+.titles .d { width: 6px; height: 6px; border-radius: 50%; background: #2f9a84; }
 .head-btn {
   width: 28px; height: 28px; border: none; border-radius: 10px; background: transparent;
   color: #64748b; cursor: pointer; display: flex; align-items: center; justify-content: center;
@@ -902,16 +916,23 @@ const WIDGET_CSS = `
 .msg.bot {
   align-self: flex-start;
   background: rgba(255, 255, 255, 0.98); color: #0F172A; border: 1px solid #e2e8f0;
+  border-bottom-left-radius: 4px;
 }
 .msg.user {
   align-self: flex-end; color: #fff;
   background: linear-gradient(135deg, #2563EB, #3B82F6);
   box-shadow: 0 6px 16px -4px rgba(37, 99, 235, 0.5);
+  border-bottom-right-radius: 4px;
 }
-.msg.step { font-size: 12px; color: #475569; opacity: 0.9; }
+.msg.step {
+  font-size: 11.5px; color: #334155; opacity: 0.95;
+  border-left: 3px solid #2f9a84; padding-left: 10px; border-radius: 4px 12px 12px 4px;
+  background: rgba(47, 154, 132, 0.06);
+}
 .typing {
   display: flex; gap: 4px; align-self: flex-start; background: rgba(255, 255, 255, 0.98);
   border: 1px solid #e2e8f0; padding: 11px 14px; border-radius: 16px;
+  border-bottom-left-radius: 4px;
 }
 .typing span {
   width: 6px; height: 6px; border-radius: 50%; background: #2563EB;
@@ -969,17 +990,31 @@ const WIDGET_CSS = `
   background: linear-gradient(135deg, #2563EB, #3B82F6); color: #fff;
   box-shadow: 0 6px 16px -4px rgba(37, 99, 235, 0.6);
 }
-.icon-btn.send:hover {
+.icon-btn.send:hover:not(:disabled) {
   opacity: 0.9;
   transform: translateY(-1px);
 }
+.icon-btn.send:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+.icon-btn.send.busy {
+  animation: send-pulse 1s ease-in-out infinite;
+}
+@keyframes send-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
 .confirm-card {
-  margin: 0 14px 10px; padding: 12px; border-radius: 14px;
+  margin: 0 14px 10px; padding: 12px 12px 12px 14px; border-radius: 14px;
   background: rgba(255, 255, 255, 0.98); border: 1px solid #e2e8f0;
+  border-left: 4px solid #2f9a84;
   box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
 }
 .confirm-title { font-weight: 700; font-size: 13px; margin-bottom: 4px; color: #0F172A; }
-.confirm-body { font-size: 12px; color: #475569; margin-bottom: 10px; line-height: 1.45; }
+.confirm-body { font-size: 12px; color: #334155; margin-bottom: 10px; line-height: 1.45; }
 .confirm-actions { display: flex; gap: 8px; }
 .confirm-actions button {
   flex: 1; min-height: 36px; border-radius: 10px; font-weight: 600; cursor: pointer;
@@ -1023,7 +1058,7 @@ const WIDGET_CSS = `
     0 0 40px -4px rgba(37, 99, 235, 0.6);
 }
 .voice-status { font-weight: 600; font-size: 14px; color: #0F172A; }
-.voice-transcript { font-size: 12.5px; color: #475569; text-align: center; min-height: 1.4em; }
+.voice-transcript { font-size: 12.5px; color: #334155; text-align: center; min-height: 1.4em; }
 .voice-bars { display: flex; gap: 4px; height: 28px; align-items: flex-end; }
 .voice-bars span {
   width: 4px; border-radius: 2px; background: #2563EB;
@@ -1064,12 +1099,14 @@ const WIDGET_CSS = `
   transform: scale(1.05);
 }
 .navi-proposal {
-  width: 360px; margin-bottom: 10px; padding: 12px 14px; border-radius: 16px;
+  width: 360px; margin-bottom: 10px; padding: 12px 14px 12px 16px; border-radius: 16px;
   background: rgba(255, 255, 255, 0.98);
-  border: 1px solid #e2e8f0; box-shadow: 0 12px 28px -10px rgba(90,70,160,.25);
+  border: 1px solid #e2e8f0;
+  border-left: 4px solid #2563EB;
+  box-shadow: 0 12px 28px -10px rgba(90,70,160,.25);
 }
 .navi-proposal-title { font-weight: 700; font-size: 13px; margin-bottom: 4px; color: #0F172A; }
-.navi-proposal-body { font-size: 12px; color: #475569; margin-bottom: 10px; }
+.navi-proposal-body { font-size: 12px; color: #334155; margin-bottom: 10px; }
 .navi-proposal-actions { display: flex; gap: 8px; }
 .navi-proposal-actions button {
   flex: 1; border: none; border-radius: 10px; padding: 8px; font-weight: 700; cursor: pointer;
@@ -1081,13 +1118,13 @@ const WIDGET_CSS = `
   transform: translateY(-1px);
 }
 .navi-proposal-actions button.ghost {
-  background: #fff; color: #475569; border: 1px solid #cbd5e1;
+  background: #fff; color: #334155; border: 1px solid #cbd5e1;
 }
 .navi-proposal-actions button.ghost:hover {
   background: rgba(248, 250, 252, 0.9);
 }
 @media (prefers-reduced-motion: reduce) {
-  .bubble .ring, .orb-wave, .typing span, .voice-bars span { animation: none !important; }
+  .bubble .ring, .orb-wave, .typing span, .voice-bars span, .icon-btn.send.busy { animation: none !important; }
   .head-btn, .icon-btn, .vbtn, .sugg, .confirm-actions button { transition: none !important; }
 }
 `

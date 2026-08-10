@@ -79,6 +79,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
 
+  if (message?.action === "NAVI_OPEN_ONBOARDING") {
+    void (async () => {
+      await storage.set("navi_open_onboarding", true)
+      await openSidePanel(sender.tab?.id)
+      chrome.runtime.sendMessage({ action: "NAVI_OPEN_ONBOARDING" }, () =>
+        void chrome.runtime.lastError
+      )
+      sendResponse({ ok: true })
+    })()
+    return true
+  }
+
   if (message?.action === "NAVI_SYNC_CAPABILITIES") {
     void (async () => {
       try {
