@@ -863,11 +863,32 @@ function isRequestedBrandSelected(elements = [], brand) {
 function urlAlreadyHasBrand(url, brand) {
   const brandNorm = normalizeIdentifier(brand);
   if (!brandNorm || brandNorm.length < 2) return false;
-  const u = normalizeIdentifier(String(url || ''));
-  if (!u) return false;
+  const raw = String(url || '');
+  if (!raw) return false;
+
+  // Percent-decode before testing, in addition to the raw string. For
+  // `brand%7Ebeko=`, the raw substring test already happens to work — the
+  // brand's own letters survive encoding untouched. That is luck, not a
+  // guarantee: a brand with a space or an accented character (`Beko Plus`,
+  // `Ubaldi`) can have ITS OWN letters split across an escape sequence in the
+  // raw string, so the coincidence stops the moment the brand name itself
+  // needs encoding. try/catch: a malformed percent-sequence must not throw
+  // out of a heuristic.
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    /* keep raw */
+  }
+
   const escaped = brandNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`[?&/=]${escaped}(?:&|$|%|/)`, 'i').test(String(url || '')) ||
-    u.includes(brandNorm);
+  const paramRe = new RegExp(`[?&/=]${escaped}(?:&|$|%|/)`, 'i');
+  return (
+    paramRe.test(raw) ||
+    paramRe.test(decoded) ||
+    normalizeIdentifier(raw).includes(brandNorm) ||
+    normalizeIdentifier(decoded).includes(brandNorm)
+  );
 }
 
 function findMarqueOpener(elements = [], brand = '') {
@@ -1559,6 +1580,7 @@ module.exports = {
   markSearchProgress,
   searchUrlForSite,
   looksLikeResultsUrl,
+  urlAlreadyHasBrand,
   STORE_LOCATOR_RE,
   SEARCH_SUBMIT_RE,
 };

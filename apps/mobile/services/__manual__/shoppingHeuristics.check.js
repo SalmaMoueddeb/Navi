@@ -15,6 +15,7 @@ const {
   normalizeShoppingFollowUp,
   isFacetControl,
   marksSearchSubmitted,
+  urlAlreadyHasBrand,
 } = require('../calculations/shoppingHeuristics');
 
 let checks = 0;
@@ -1469,6 +1470,57 @@ check('zero-size Trier par must open Filtrer first (sid ve0isr)', () => {
   assert.ok(/filtre/i.test(action.why || ''), action.why);
   assert.notStrictEqual(String(action.ref), '109');
   assert.notStrictEqual(String(action.ref), '114');
+});
+
+// --- urlAlreadyHasBrand: percent-encoding must not hide the brand ----------
+
+check('the raw substring case still matches (letters survive encoding untouched)', () => {
+  assert.strictEqual(
+    urlAlreadyHasBrand(
+      'https://www.boulanger.com/c/nav-filtre/resultats?tr=aspirateur&brand%7Ebeko=&sorting_price_f905=asc',
+      'Beko'
+    ),
+    true
+  );
+});
+
+check('a brand whose OWN letters get encoded is still recognised once decoded', () => {
+  // "Beko Plus" -> the space becomes %20, splitting the raw substring in a
+  // way the old bare-string test could not see through.
+  assert.strictEqual(
+    urlAlreadyHasBrand('https://example.com/results?brand=Beko%20Plus', 'Beko Plus'),
+    true
+  );
+});
+
+check('an accented brand name still matches once decoded', () => {
+  assert.strictEqual(
+    urlAlreadyHasBrand('https://example.com/results?marque=D%C3%A9cathlon', 'Décathlon'),
+    true
+  );
+});
+
+check('a different brand in the URL is not a false match', () => {
+  assert.strictEqual(
+    urlAlreadyHasBrand('https://example.com/results?brand=Bosch', 'Beko'),
+    false
+  );
+});
+
+check('a malformed percent-sequence does not throw — falls back to the raw string', () => {
+  assert.doesNotThrow(() => {
+    urlAlreadyHasBrand('https://example.com/results?brand=Beko%', 'Beko');
+  });
+  assert.strictEqual(
+    urlAlreadyHasBrand('https://example.com/results?brand=Beko%zz', 'Beko'),
+    true
+  );
+});
+
+check('garbage input is refused, not thrown', () => {
+  assert.strictEqual(urlAlreadyHasBrand(null, 'Beko'), false);
+  assert.strictEqual(urlAlreadyHasBrand('https://example.com/', ''), false);
+  assert.strictEqual(urlAlreadyHasBrand('https://example.com/', null), false);
 });
 
 console.log(`\n${checks} checks passed`);

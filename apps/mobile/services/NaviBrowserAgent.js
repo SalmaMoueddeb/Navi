@@ -1291,30 +1291,24 @@ export class NaviBrowserAgent {
       let timer = null;
       let settled = false;
 
-      const mayNavigateEarly = (() => {
-        if (!action) return false;
-        if (action.type === 'navigate' || action.type === 'submit') return true;
-        if (action.type === 'click') {
-          const why = String(action.why || '');
-          // "Afficher les résultats filtrés" (findApplyFilterButton) reloads
-          // the results with the new facet in the query string — a real
-          // navigation, just not one any of the earlier words describe. It
-          // missed this watcher, so the URL change that followed a few
-          // hundred ms later was never seen: the click was reported
-          // `no_effect`, `_goalSteps` never counted it as progress, and the
-          // NEXT step's "nothing has happened yet" guard fired on a page
-          // that already had the brand filter applied — asking the user
-          // about an unrelated footer field instead of finishing.
-          if (
-            /href|lien|link|navigat|ouvr|submit|recherch|search|affich|appliqu|résultat|resultat|valider/i.test(
-              why
-            )
-          ) {
-            return true;
-          }
-        }
-        return false;
-      })();
+      // ANY click or submit can navigate — this used to be a keyword match on
+      // `action.why` ("href", "submit", "recherch"…), and every button whose
+      // text described what it did rather than where it went missed the
+      // watcher. "Afficher les résultats filtrés" (findApplyFilterButton)
+      // reloads the results with the new facet in the query string — a real
+      // navigation, just not one the keyword list happened to name. It missed
+      // this watcher, so the URL change that followed a few hundred ms later
+      // was never seen: the click was reported `no_effect`, `_goalSteps`
+      // never counted it as progress, and the NEXT step's "nothing has
+      // happened yet" guard fired on a page that already had the brand
+      // filter applied — asking the user about an unrelated footer field
+      // instead of finishing. Widening the keyword list again would only
+      // fix the next button whose phrasing was foreseen; watching every
+      // click/submit costs nothing when it does not navigate (the interval
+      // just never fires) and needs no maintenance for the next site's
+      // wording, in any language.
+      const mayNavigateEarly =
+        !!action && (action.type === 'navigate' || action.type === 'submit' || action.type === 'click');
 
       // A flag rather than an identity check on `_pendingAction`: `handleMessage`
       // nulls that field before calling it, so comparing against it would make

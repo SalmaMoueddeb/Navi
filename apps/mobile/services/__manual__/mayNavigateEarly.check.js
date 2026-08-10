@@ -5,16 +5,23 @@
  * THE BUG. `findApplyFilterButton`'s heuristic click carries
  * why: 'Afficher les résultats filtrés' — a real navigation (Boulanger
  * reloads the results with the new facet in the query string) that took a
- * few hundred ms to land. `mayNavigateEarly`'s keyword regex did not
- * recognise "afficher" as navigation-shaped, so the watcher never started,
- * the click was reported `no_effect`, and `_goalSteps` never counted a
- * brand filter that had, in fact, already succeeded.
+ * few hundred ms to land. `mayNavigateEarly` used to gate on a keyword regex
+ * over `action.why`, and "afficher" was not on the list — so the watcher
+ * never started, the click was reported `no_effect`, and `_goalSteps` never
+ * counted a brand filter that had, in fact, already succeeded. Widening the
+ * list once (previous turn) only fixed THAT phrasing; the next button with
+ * different wording, in any language, would miss it the same way.
+ *
+ * THE FIX TESTED HERE. `mayNavigateEarly` no longer reads `action.why` at
+ * all — every `click`/`submit`/`navigate` action is watched, unconditionally.
+ * The watcher is a no-op cost when nothing navigates (the interval simply
+ * never fires before the normal result arrives), so there is no keyword list
+ * left to fall behind a new site's vocabulary.
  *
  * `_performAction` is a private method on a large stateful class with no
  * other unit coverage in this suite (confirmed: no existing check file
- * touches it) — this extracts the live regex straight out of the source, the
- * same technique `injectedSyntax.check.js` uses elsewhere, so the test runs
- * against the actual pattern rather than a hand-copied twin that could drift.
+ * touches it) — source-text assertions, same convention as
+ * naviAgentScripts.check.js uses for the same reason.
  *
  * Run: node services/__manual__/mayNavigateEarly.check.js
  */
@@ -35,35 +42,35 @@ function check(label, fn) {
   console.log(`  ok  ${label}`);
 }
 
-function extractNavigateRegex() {
-  const idx = source.indexOf('const mayNavigateEarly = (() => {');
-  assert.ok(idx > 0, 'mayNavigateEarly not found');
-  const block = source.slice(idx, idx + 1200);
-  const match = block.match(/\/([^/]+)\/i\.test\(\s*why\s*\)/);
-  assert.ok(match, 'could not find the why-matching regex literal');
-  return new RegExp(match[1], 'i');
+function mayNavigateEarlyStatement() {
+  const start = source.indexOf('const mayNavigateEarly =');
+  assert.ok(start > 0, 'mayNavigateEarly not found');
+  const end = source.indexOf(';', start);
+  assert.ok(end > start, 'unterminated mayNavigateEarly statement');
+  return source.slice(start, end + 1);
 }
 
-check('the apply-filter click text is recognised as possibly navigating', () => {
-  const re = extractNavigateRegex();
-  assert.ok(re.test('Afficher les résultats filtrés'));
+check('mayNavigateEarly no longer reads action.why — no keyword list to fall behind', () => {
+  const statement = mayNavigateEarlyStatement();
+  assert.ok(
+    !/action\.why/.test(statement),
+    'a why-text gate reintroduces exactly the bug this file exists to keep fixed'
+  );
 });
 
-check('other plausible apply/submit phrasings are recognised too', () => {
-  const re = extractNavigateRegex();
-  for (const why of ['Valider le filtre', 'Voir les résultats', 'Appliquer les filtres']) {
-    assert.ok(re.test(why), why);
+check('every click, submit and navigate action is covered unconditionally', () => {
+  const statement = mayNavigateEarlyStatement();
+  for (const type of ["'navigate'", "'submit'", "'click'"]) {
+    assert.ok(statement.includes(type), `${type} missing from mayNavigateEarly`);
   }
+  // No `if` branches left inside the statement — a single boolean expression,
+  // not a per-type special case that could omit the next action type.
+  assert.ok(!/\bif\s*\(/.test(statement), 'must be one unconditional expression, not branches');
 });
 
-check('an in-panel selection that does not navigate is correctly left unwatched', () => {
-  const re = extractNavigateRegex();
-  // Picking a facet checkbox or a sort radio acts WITHIN the current page —
-  // no URL change follows, so the watcher must not be primed here either (it
-  // would just wait out its own timeout for nothing).
-  for (const why of ['Choisir la marque « BEKO »', 'Choisir Prix croissant']) {
-    assert.ok(!re.test(why), why);
-  }
+check('the action itself is still null-checked', () => {
+  const statement = mayNavigateEarlyStatement();
+  assert.ok(/!!action|action\s*&&|action\s*\?/.test(statement));
 });
 
 console.log(`\n${checks} checks passed`);

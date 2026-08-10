@@ -1,4 +1,4 @@
-import { getAccessToken } from "~lib/storage"
+import { getValidAccessToken, refreshAccessToken } from "~lib/auth"
 
 const API_URL = (
   process.env.PLASMO_PUBLIC_NAVI_API_URL || "http://127.0.0.1:8002"
@@ -13,10 +13,26 @@ async function authHeaders(json = true): Promise<Record<string, string>> {
     Accept: json ? "application/json" : "text/event-stream",
     "X-Navi-Client": "extension"
   }
-  const token = await getAccessToken()
+  const token = await getValidAccessToken()
   if (!token) throw new Error("Connectez-vous dans le popup Navi.")
   headers.Authorization = `Bearer ${token}`
   if (json) headers["Content-Type"] = "application/json"
+  return headers
+}
+
+async function buildAuthHeaders(
+  auth: boolean,
+  extra: Record<string, string> = {}
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "X-Navi-Client": "extension",
+    ...extra
+  }
+  if (auth === false) return headers
+  const token = await getValidAccessToken()
+  if (!token) throw new Error("Connectez-vous dans le popup Navi.")
+  headers.Authorization = `Bearer ${token}`
   return headers
 }
 
@@ -29,15 +45,8 @@ export async function naviFetch<T = unknown>(
     auth?: boolean
   } = {}
 ): Promise<T> {
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-    "X-Navi-Client": "extension"
-  }
-  if (options.auth !== false) {
-    const token = await getAccessToken()
-    if (!token) throw new Error("Connectez-vous dans le popup Navi.")
-    headers.Authorization = `Bearer ${token}`
-  }
+  const auth = options.auth !== false
+  let headers = await buildAuthHeaders(auth)
   let body: BodyInit | undefined
   if (options.formData) {
     body = options.formData
@@ -45,13 +54,32 @@ export async function naviFetch<T = unknown>(
     headers["Content-Type"] = "application/json"
     body = JSON.stringify(options.body)
   }
-  const res = await fetch(`${API_URL}${path}`, {
-    method: options.method || "GET",
-    headers,
-    body
-  })
+
+  const doFetch = () =>
+    fetch(`${API_URL}${path}`, {
+      method: options.method || "GET",
+      headers,
+      body
+    })
+
+  let res = await doFetch()
+
+  // One retry after refresh when the stored JWT expired mid-session.
+  if (auth && res.status === 401) {
+    const refreshed = await refreshAccessToken()
+    if (refreshed) {
+      headers = await buildAuthHeaders(true, {
+        ...(headers["Content-Type"] ? { "Content-Type": headers["Content-Type"] } : {})
+      })
+      res = await doFetch()
+    }
+  }
+
   if (!res.ok) {
     const text = await res.text().catch(() => "")
+    if (auth && res.status === 401) {
+      throw new Error("Session expirée — reconnectez-vous dans le popup Navi.")
+    }
     throw new Error(`API ${res.status}: ${text.slice(0, 180)}`)
   }
   const ct = res.headers.get("content-type") || ""
@@ -99,20 +127,34 @@ export async function chatMessage(
     onToken?: (accumulated: string) => void
   } = {}
 ): Promise<ChatResult> {
-  const headers = await authHeaders(false)
-  headers["Content-Type"] = "application/json"
-  const res = await fetch(`${API_URL}/api/v1/chat`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      message,
-      interaction_mode: opts.interaction_mode || "text",
-      page_context: opts.page_context,
-      conversation_history: opts.conversation_history || []
-    })
+  const body = JSON.stringify({
+    message,
+    interaction_mode: opts.interaction_mode || "text",
+    page_context: opts.page_context,
+    conversation_history: opts.conversation_history || []
   })
+
+  const postChat = async (headers: Record<string, string>) =>
+    fetch(`${API_URL}/api/v1/chat`, { method: "POST", headers, body })
+
+  let headers = await authHeaders(false)
+  headers["Content-Type"] = "application/json"
+  let res = await postChat(headers)
+
+  if (res.status === 401) {
+    const refreshed = await refreshAccessToken()
+    if (refreshed) {
+      headers = await authHeaders(false)
+      headers["Content-Type"] = "application/json"
+      res = await postChat(headers)
+    }
+  }
+
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => "")
+    if (res.status === 401) {
+      throw new Error("Session expirée — reconnectez-vous dans le popup Navi.")
+    }
     throw new Error(`Chat ${res.status}: ${text.slice(0, 180)}`)
   }
 

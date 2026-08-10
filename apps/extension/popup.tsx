@@ -9,6 +9,7 @@ import {
   setVoiceConsent,
   storage
 } from "~lib/storage"
+import { getValidAccessToken } from "~lib/auth"
 
 import "~style.css"
 
@@ -27,7 +28,7 @@ function Popup() {
 
   useEffect(() => {
     ;(async () => {
-      const token = await storage.get("navi_access_token")
+      const token = await getValidAccessToken()
       const mail = await storage.get("navi_email")
       setSignedIn(!!token)
       setUserLabel(mail || "")
