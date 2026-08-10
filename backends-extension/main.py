@@ -80,13 +80,16 @@ def _probe(module_name: str, attribute: str) -> dict:
         return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+@app.get("/", tags=["health"])
 @app.get("/health", tags=["health"])
 async def health():
+    """Root and /health — opening http://127.0.0.1:8002/ in a browser is fine."""
     missing = config.missing_keys()
     return {
         "status": "degraded" if missing else "ok",
         "surface": "extension",
         "missing_config": missing,
+        "docs": "/docs",
         "agents": {
             "agent3_chat": _probe("agent3", "Agent3"),
             "agent4_profiling": agent4_runtime.availability(),

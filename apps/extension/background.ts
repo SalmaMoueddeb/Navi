@@ -3,6 +3,10 @@ import { storage } from "~lib/storage"
 
 chrome.runtime.onInstalled.addListener(() => {
   void storage.set("navi_detect_consent", true)
+  if (chrome.sidePanel?.setPanelBehavior) {
+    // Prefer floating widget; side panel remains available via message.
+    void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false })
+  }
 })
 
 function broadcast(action: string, extra: Record<string, unknown> = {}) {
@@ -15,11 +19,35 @@ function broadcast(action: string, extra: Record<string, unknown> = {}) {
   })
 }
 
+async function openSidePanel(tabId?: number) {
+  try {
+    if (tabId != null && chrome.sidePanel?.open) {
+      await chrome.sidePanel.open({ tabId })
+      return
+    }
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true })
+    const id = tabs[0]?.id
+    if (id != null && chrome.sidePanel?.open) {
+      await chrome.sidePanel.open({ tabId: id })
+    }
+  } catch (e) {
+    console.warn("[navi] sidePanel open failed", e)
+  }
+}
+
 chrome.commands.onCommand.addListener((command) => {
   if (command === "toggle-widget") {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const id = tabs[0]?.id
       if (id != null) chrome.tabs.sendMessage(id, { action: "NAVI_TOGGLE_WIDGET" })
+    })
+  }
+})
+
+chrome.action?.onClicked?.addListener((tab) => {
+  if (tab.id != null) {
+    chrome.tabs.sendMessage(tab.id, { action: "NAVI_OPEN_WIDGET" }, () => {
+      if (chrome.runtime.lastError) void openSidePanel(tab.id)
     })
   }
 })
@@ -31,12 +59,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
 
-  if (message?.action === "NAVI_OPEN_WIDGET") {
+  if (message?.action === "NAVI_OPEN_WIDGET" || message?.action === "NAVI_TOGGLE_WIDGET") {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const id = tabs[0]?.id
-      if (id != null) chrome.tabs.sendMessage(id, { action: "NAVI_OPEN_WIDGET" })
+      if (id != null) {
+        chrome.tabs.sendMessage(
+          id,
+          { action: message.action === "NAVI_TOGGLE_WIDGET" ? "NAVI_TOGGLE_WIDGET" : "NAVI_OPEN_WIDGET" },
+          () => void chrome.runtime.lastError
+        )
+      }
     })
     sendResponse({ ok: true })
+    return true
+  }
+
+  if (message?.action === "NAVI_OPEN_SIDE_PANEL") {
+    void openSidePanel(sender.tab?.id).then(() => sendResponse({ ok: true }))
     return true
   }
 
@@ -50,7 +89,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           adaptation_proposed?: boolean
           profile_id?: string
         }
-        // Tell content scripts to re-fetch profile / show proposal / re-apply CSS.
         const tabId = sender.tab?.id
         if (tabId != null) {
           chrome.tabs.sendMessage(
@@ -65,6 +103,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } catch (e) {
         sendResponse({ ok: false, error: e instanceof Error ? e.message : String(e) })
       }
+    })()
+    return true
+  }
+
+  // Persist agent session from sidepanel when SW is alive
+  if (message?.action === "NAVI_PERSIST_AGENT") {
+    void (async () => {
+      try {
+        await chrome.storage.session.set({ navi_agent_session: message.state ?? null })
+      } catch {
+        await chrome.storage.local.set({ navi_agent_session: message.state ?? null })
+      }
+      sendResponse({ ok: true })
     })()
     return true
   }

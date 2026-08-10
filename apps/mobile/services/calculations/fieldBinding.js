@@ -160,6 +160,24 @@ function isFillable(element) {
 }
 
 /**
+ * Site-wide chrome (newsletter signup, footer subscribe box, cookie form) —
+ * present on nearly every page, never part of any task this agent runs, and
+ * never something Agent 5's `parameters` could plausibly answer. A field
+ * fitting this must never become "the question worth asking the user" no
+ * matter how confidently something else on the page bound.
+ *
+ * Deliberately narrow: this only excludes a field from `missing` (a
+ * blocking question), not from binding or being typed into — a task that
+ * genuinely does want a newsletter signup filled keeps working normally.
+ */
+const IRRELEVANT_CHROME_RE = /newsletter|infolettre|abonn|subscribe|cookie/i;
+
+function isSiteChrome(element) {
+  const joined = `${element.name || ''} ${element.label || ''} ${element.placeholder || ''}`;
+  return IRRELEVANT_CHROME_RE.test(joined);
+}
+
+/**
  * How well does this parameter name describe this field? 0 means "not at all".
  *
  * Deliberately coarse. Three tiers is enough to rank candidates, and a finer
@@ -168,12 +186,18 @@ function isFillable(element) {
 function scoreMatch(spellings, element) {
   const label = normalizeIdentifier(element.label);
   const name = normalizeIdentifier(element.name);
-  if (!label && !name) return 0;
+  // Icon-only search boxes carry no label and no name — the only hint of what
+  // they want is the placeholder (« Rechercher un produit… »). Without this,
+  // such a field scores 0 against every parameter and never enters
+  // `field_bindings`, silently defeating anything downstream that depends on
+  // a binding existing (the `<<CHAMP DE RECHERCHE>>` marker included).
+  const placeholder = normalizeIdentifier(element.placeholder);
+  if (!label && !name && !placeholder) return 0;
 
   // Price *filter* / facet inputs (Boulanger « Filtrer par Prix… ») must not
   // steal a `prix` or `query` binding — the agent then types into an empty
   // facet box instead of searching or sorting.
-  const joined = `${label} ${name}`;
+  const joined = `${label} ${name} ${placeholder}`;
   if (/\b(filtr|facet|fourchette|slider)\b/.test(joined)) {
     if (spellings.some((s) => s === 'prix' || s === 'price' || s === 'budget' || s === 'query')) {
       return 0;
@@ -185,20 +209,23 @@ function scoreMatch(spellings, element) {
     if (!spelling) continue;
 
     // The field is called exactly this.
-    if (name === spelling || label === spelling) return 3;
+    if (name === spelling || label === spelling || placeholder === spelling) return 3;
 
     // The word appears in the label, on a word boundary — « ville de depart »
     // contains « depart ». Guarded by boundaries so `date` does not match
     // `mandate`.
     const boundary = new RegExp(`(^|\\s)${spelling}($|\\s)`);
-    if (boundary.test(label) || boundary.test(name)) {
+    if (boundary.test(label) || boundary.test(name) || boundary.test(placeholder)) {
       best = Math.max(best, 2);
       continue;
     }
 
     // A weaker containment, for names like `departureCity` that normalise to
     // `departurecity` with no separator to split on.
-    if (spelling.length >= 4 && (name.includes(spelling) || label.includes(spelling))) {
+    if (
+      spelling.length >= 4 &&
+      (name.includes(spelling) || label.includes(spelling) || placeholder.includes(spelling))
+    ) {
       best = Math.max(best, 1);
     }
   }
@@ -258,10 +285,22 @@ function bindFields({ elements = [], parameters = {} } = {}) {
   // Required, unfilled, and nothing authorised answers it. These are the
   // questions worth asking — and asking them together, up front, beats
   // discovering them one blocked action at a time.
+  //
+  // EXCEPT SITE CHROME. A Boulanger results page's footer newsletter box is
+  // `required`, unfilled, and has nothing to do with a search or a filter —
+  // `bindFields` scans every fillable element on the page, not only the
+  // task's own form, so it surfaced `footer__newsletter-input` as "the
+  // question worth asking" after a brand filter that had already succeeded.
+  // No task this agent runs ever has a parameter for "would you like to
+  // subscribe", so a field that names itself that way can never legitimately
+  // be what the caller above meant by "the task's own form".
   const missing = fillable
     .filter(
       (element) =>
-        element.required && !element.filled && !usedRefs.has(String(element.ref))
+        element.required &&
+        !element.filled &&
+        !usedRefs.has(String(element.ref)) &&
+        !isSiteChrome(element)
     )
     .map((element) => ({
       ref: String(element.ref),
@@ -290,6 +329,7 @@ module.exports = {
   bindFields,
   boundRefForValue,
   isFillable,
+  isSiteChrome,
   scoreMatch,
   spellingsFor,
   FIELD_SYNONYMS,

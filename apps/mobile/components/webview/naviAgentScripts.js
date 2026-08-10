@@ -903,6 +903,26 @@ const NAVI_AGENT_BODY = `
     }
   }
 
+  /**
+   * Same node, same fingerprint — tag + role + label + a scroll-stable
+   * position bucket. Extracted out of describe() so act() can recompute it
+   * fresh at click time against whatever a ref resolves to RIGHT NOW, not
+   * only report it for a snapshot payload. See the act() use below for why
+   * that distinction is the whole point.
+   */
+  function fingerprintOf(el) {
+    if (!el) return '';
+    var tag = el.tagName ? el.tagName.toLowerCase() : '';
+    var role = el.getAttribute ? el.getAttribute('role') : '';
+    var label = labelFor(el);
+    var positionBucket = '0';
+    try {
+      var rect = el.getBoundingClientRect();
+      positionBucket = String(Math.round((rect.top + window.scrollY) / 200));
+    } catch (e) {}
+    return [tag, role || '', (label || '').slice(0, 60).toLowerCase(), positionBucket].join('|');
+  }
+
   function describe(entry) {
     var el = entry.el;
     var tag = el.tagName.toLowerCase();
@@ -925,19 +945,7 @@ const NAVI_AGENT_BODY = `
 
     // STABLE FINGERPRINT — the same element across two snapshots gets the same
     // fingerprint, so the verifier and planner can track identity without refs.
-    // Fuzzy by design: position bucket changes when the page scrolls, but
-    // tag+role+label does not.
-    var positionBucket = '0';
-    try {
-      var rect = el.getBoundingClientRect();
-      positionBucket = String(Math.round((rect.top + window.scrollY) / 200));
-    } catch (e) {}
-    var fingerprint = [
-      tag,
-      role || '',
-      (label || '').slice(0, 60).toLowerCase(),
-      positionBucket,
-    ].join('|');
+    var fingerprint = fingerprintOf(el);
 
     var parentDetails = null;
     try {
@@ -1513,6 +1521,27 @@ const NAVI_AGENT_BODY = `
             result.error = 'ref_not_found';
             post('navi_action_result', result);
             return;
+          }
+          // A REF THAT RESOLVES IS NOT PROOF IT IS THE SAME ELEMENT. stamp()
+          // clears every data-navi-ref in the document and reassigns them all
+          // in DOM order — so a snapshot taken for ANY reason (Agent 6's
+          // background page analysis, most often) while a planned action is
+          // in flight silently repoints every ref number, including this
+          // one. resolveRef() then returns a real, connected, on-screen
+          // element — just not the one the plan was actually made against —
+          // and nothing about "the ref resolved" tells them apart. The
+          // caller attaches the fingerprint of whatever ref N pointed to at
+          // plan time; comparing it against the SAME ref's fingerprint right
+          // now, on the live DOM, is the only place that distinction is
+          // still visible. A mismatch is treated exactly like ref_not_found —
+          // the caller already knows to re-snapshot and re-plan for that.
+          if (action.expectedFingerprint) {
+            var actualFingerprint = fingerprintOf(el);
+            if (actualFingerprint !== action.expectedFingerprint) {
+              result.error = 'stale_ref';
+              post('navi_action_result', result);
+              return;
+            }
           }
         }
 

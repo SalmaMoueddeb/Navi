@@ -1,0 +1,697 @@
+import { useCallback, useEffect, useRef, useState } from "react"
+
+import {
+  confirmAndRun,
+  runUserMessage,
+  type ChatTurn,
+  type PendingTask
+} from "~lib/agentLoop"
+import { fetchProfile, respondAdaptation, speakText, transcribeAudio } from "~lib/api"
+import {
+  clearAgentSession,
+  ensureBrowsableTab,
+  loadAgentSession,
+  persistAgentSession,
+  tabApplyAdapt,
+  tabExecute,
+  tabHiddenSelectors,
+  tabSetAdaptMode,
+  tabSnapshot
+} from "~lib/tabBridge"
+import {
+  getAdaptationModePref,
+  getVoiceConsent,
+  setAdaptationModePref,
+  setVoiceConsent,
+  storage,
+  type VoiceConsent
+} from "~lib/storage"
+
+import "~style.css"
+
+type TabId = "chat" | "voice" | "adapt" | "agent"
+type StatusKind = "online" | "listening" | "thinking" | "speaking" | "acting"
+
+const STOP_PHRASE = /^(stop|arrête|arrete|merci|ça suffit|ca suffit)\b/i
+const MAX_TURNS = 40
+
+function SidePanel() {
+  const [tab, setTab] = useState<TabId>("chat")
+  const [turns, setTurns] = useState<ChatTurn[]>([
+    {
+      role: "bot",
+      text: "Salut ! Je peux répondre, adapter la page, ou agir dans cet onglet — sans ouvrir un autre navigateur."
+    }
+  ])
+  const [input, setInput] = useState("")
+  const [busy, setBusy] = useState(false)
+  const [streaming, setStreaming] = useState("")
+  const [statusKind, setStatusKind] = useState<StatusKind>("online")
+  const [pending, setPending] = useState<PendingTask | null>(null)
+  const [voiceStatus, setVoiceStatus] = useState("Maintenir pour parler")
+  const [transcript, setTranscript] = useState("")
+  const [holding, setHolding] = useState(false)
+  const [consent, setConsent] = useState<VoiceConsent>("unknown")
+  const [adaptMode, setAdaptMode] = useState<"off" | "assist" | "agent_safe">("assist")
+  const [agentLog, setAgentLog] = useState<string[]>([])
+  const [proposal, setProposal] = useState<{
+    profile_id: string
+    reason?: string
+  } | null>(null)
+  const [ttsMute, setTtsMute] = useState(false)
+
+  const mediaRef = useRef<MediaRecorder | null>(null)
+  const chunksRef = useRef<Blob[]>([])
+  const threadRef = useRef<HTMLDivElement | null>(null)
+  const holdingRef = useRef(false)
+
+  const turnsRef = useRef<ChatTurn[]>(turns)
+  useEffect(() => {
+    turnsRef.current = turns
+  }, [turns])
+
+  useEffect(() => {
+    const el = threadRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [turns, streaming, busy])
+
+  useEffect(() => {
+    ;(async () => {
+      setConsent(await getVoiceConsent())
+      setAdaptMode(await getAdaptationModePref())
+      setTtsMute((await storage.get("navi_tts_mute")) === true)
+      const session = await loadAgentSession<{ turns?: ChatTurn[]; url?: string }>()
+      if (session?.turns?.length) {
+        setAgentLog((prev) => [
+          ...prev,
+          `Session reprise (${session.url || "onglet"})`
+        ])
+      }
+    })()
+  }, [])
+
+  const refreshAdaptation = useCallback(async () => {
+    try {
+      const profile = (await fetchProfile()) as {
+        adaptation?: Record<string, unknown>
+        metadata?: { proposed_adaptation?: Record<string, unknown> }
+        preferences?: { adaptationMode?: string }
+      }
+      if (profile.adaptation) {
+        await tabApplyAdapt(profile.adaptation)
+      }
+      const mode = await getAdaptationModePref()
+      await tabSetAdaptMode(mode)
+      const pendingAd = profile.metadata?.proposed_adaptation as
+        | { status?: string; profile_id?: string; reason?: string }
+        | undefined
+      if (pendingAd?.status === "pending" && pendingAd.profile_id) {
+        setProposal({ profile_id: pendingAd.profile_id, reason: pendingAd.reason })
+      } else {
+        setProposal(null)
+      }
+    } catch {
+      /* not signed in */
+    }
+  }, [])
+
+  useEffect(() => {
+    void refreshAdaptation()
+  }, [refreshAdaptation])
+
+  const playTts = useCallback(
+    async (text: string) => {
+      if (ttsMute || !text.trim()) return
+      setStatusKind("speaking")
+      setVoiceStatus("Navi parle…")
+      const audioBuf = await speakText(text)
+      if (!audioBuf) {
+        setStatusKind("online")
+        return
+      }
+      const blob = new Blob([audioBuf], { type: "audio/mpeg" })
+      const url = URL.createObjectURL(blob)
+      await new Promise<void>((resolve) => {
+        const audio = new Audio(url)
+        audio.onended = () => {
+          URL.revokeObjectURL(url)
+          resolve()
+        }
+        audio.onerror = () => {
+          URL.revokeObjectURL(url)
+          resolve()
+        }
+        audio.play().catch(() => resolve())
+      })
+      setStatusKind("online")
+    },
+    [ttsMute]
+  )
+
+  const appendTurns = useCallback((next: ChatTurn[]) => {
+    setTurns((prev) => {
+      const merged = [...prev, ...next]
+      return merged.length > MAX_TURNS ? merged.slice(-MAX_TURNS) : merged
+    })
+  }, [])
+
+  const runConfirmed = useCallback(
+    async (task: PendingTask, seed: ChatTurn[]) => {
+      setBusy(true)
+      setStatusKind("acting")
+      setTab("agent")
+      try {
+        const nav = await ensureBrowsableTab(
+          `${task.message} ${String(task.task.target_site || "")}`
+        )
+        if (nav.navigated) {
+          setAgentLog((prev) => [...prev.slice(-40), `Navigation → ${nav.url}`])
+        }
+        await tabSetAdaptMode("agent_safe")
+        const hidden = await tabHiddenSelectors().catch(() => [])
+        const { turns: next } = await confirmAndRun(task, {
+          getSnapshot: () => tabSnapshot(),
+          execute: (action) => tabExecute(action),
+          conversationHistory: seed,
+          adaptationActive: true,
+          hiddenSelectors: hidden,
+          onStep: (t) => setAgentLog((prev) => [...prev.slice(-40), t]),
+          persistState: (s) => persistAgentSession(s)
+        })
+        const bots = next.filter((t) => t.role === "bot")
+        appendTurns(bots)
+        await clearAgentSession()
+        await tabSetAdaptMode(await getAdaptationModePref())
+        const last = [...bots].reverse().find((t) => t.kind !== "step")
+        if (last?.text) await playTts(last.text)
+      } catch (e) {
+        appendTurns([{ role: "bot", text: e instanceof Error ? e.message : String(e) }])
+        await tabSetAdaptMode(await getAdaptationModePref())
+      } finally {
+        setPending(null)
+        setBusy(false)
+        setStatusKind("online")
+        setTab("chat")
+      }
+    },
+    [appendTurns, playTts]
+  )
+
+  const sendText = useCallback(
+    async (text: string, voice = false) => {
+      const trimmed = text.trim()
+      if (!trimmed || busy) return
+
+      if (voice && STOP_PHRASE.test(trimmed)) {
+        setVoiceStatus("Écoute arrêtée")
+        setStatusKind("online")
+        appendTurns([
+          { role: "user", text: trimmed },
+          { role: "bot", text: "D’accord, je repasse au chat." }
+        ])
+        setTab("chat")
+        return
+      }
+
+      setBusy(true)
+      setStreaming("")
+      setInput("")
+      setStatusKind("thinking")
+      if (voice) setTab("voice")
+      else setTab("chat")
+      appendTurns([{ role: "user", text: trimmed }])
+
+      try {
+        const nav = await ensureBrowsableTab(trimmed)
+        if (nav.navigated) {
+          appendTurns([
+            {
+              role: "bot",
+              text: `J’ouvre ${nav.url} dans cet onglet…`,
+              kind: "step"
+            }
+          ])
+          setAgentLog((prev) => [...prev.slice(-40), `Navigation → ${nav.url}`])
+        }
+        const snap = await tabSnapshot()
+        const result = await runUserMessage(trimmed, snap, (action) => tabExecute(action), {
+          voice,
+          onToken: (acc) => setStreaming(acc),
+          getSnapshot: () => tabSnapshot(),
+          conversationHistory: turnsRef.current,
+          onStep: (t) => setAgentLog((prev) => [...prev.slice(-40), t]),
+          persistState: (s) => persistAgentSession(s)
+        })
+        setStreaming("")
+        const bots = result.turns.filter((t) => t.role === "bot")
+        appendTurns(bots)
+
+        if (result.phase === "needs_confirm" && result.pending) {
+          setPending(result.pending)
+          setTab("chat")
+        } else if (result.phase === "acting" || result.phase === "done") {
+          /* already narrated */
+        }
+
+        const lastBot = [...bots].reverse().find((t) => t.kind !== "step")
+        if (voice && lastBot?.text) await playTts(lastBot.text)
+        setStatusKind("online")
+      } catch (e) {
+        setStreaming("")
+        appendTurns([{ role: "bot", text: e instanceof Error ? e.message : String(e) }])
+        setStatusKind("online")
+      } finally {
+        setBusy(false)
+      }
+    },
+    [appendTurns, busy, playTts]
+  )
+
+  async function ensureConsent(): Promise<boolean> {
+    const current = await getVoiceConsent()
+    if (current === "granted") return true
+    if (current === "denied") {
+      setConsent("denied")
+      setVoiceStatus("Micro refusé — activez le consentement dans Voix.")
+      return false
+    }
+    setConsent("prompted")
+    await setVoiceConsent("prompted")
+    setTab("voice")
+    return false
+  }
+
+  async function grantConsent() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      stream.getTracks().forEach((t) => t.stop())
+      await setVoiceConsent("granted")
+      setConsent("granted")
+      setVoiceStatus("Micro autorisé — maintenez pour parler")
+    } catch {
+      await setVoiceConsent("denied")
+      setConsent("denied")
+      setVoiceStatus("Micro refusé")
+    }
+  }
+
+  async function denyConsent() {
+    await setVoiceConsent("denied")
+    setConsent("denied")
+    await storage.set("navi_wake_on", false)
+  }
+
+  const startHold = useCallback(async () => {
+    if (busy) return
+    if (!(await ensureConsent())) return
+    holdingRef.current = true
+    setHolding(true)
+    setTab("voice")
+    setStatusKind("listening")
+    setVoiceStatus("Écoute… relâchez pour envoyer")
+    setTranscript("")
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const rec = new MediaRecorder(stream)
+      chunksRef.current = []
+      rec.ondataavailable = (ev) => {
+        if (ev.data.size) chunksRef.current.push(ev.data)
+      }
+      rec.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop())
+        mediaRef.current = null
+        const blob = new Blob(chunksRef.current, { type: "audio/webm" })
+        if (blob.size < 64) {
+          setVoiceStatus("Rien entendu")
+          setStatusKind("online")
+          return
+        }
+        setVoiceStatus("Transcription…")
+        setStatusKind("thinking")
+        try {
+          const text = await transcribeAudio(blob)
+          setTranscript(text)
+          if (text) await sendText(text, true)
+          else {
+            setVoiceStatus("Rien entendu")
+            setStatusKind("online")
+          }
+        } catch (e) {
+          setVoiceStatus(e instanceof Error ? e.message : "Erreur STT")
+          setStatusKind("online")
+        }
+      }
+      mediaRef.current = rec
+      rec.start()
+    } catch {
+      setVoiceStatus("Micro indisponible")
+      setStatusKind("online")
+      setHolding(false)
+      holdingRef.current = false
+    }
+  }, [busy, sendText])
+
+  const endHold = useCallback(() => {
+    holdingRef.current = false
+    setHolding(false)
+    try {
+      if (mediaRef.current?.state === "recording") mediaRef.current.stop()
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  const statusLabel =
+    statusKind === "listening"
+      ? "écoute…"
+      : statusKind === "thinking"
+        ? "réfléchit…"
+        : statusKind === "speaking"
+          ? "parle…"
+          : statusKind === "acting"
+            ? "agit…"
+            : busy
+              ? "réfléchit…"
+              : "en ligne"
+
+  return (
+    <div className="sp-root">
+      <header className="sp-head">
+        <div
+          style={{
+            width: 36,
+            height: 36,
+            borderRadius: 12,
+            background: "linear-gradient(135deg, var(--c2), var(--c3))"
+          }}
+          aria-hidden
+        />
+        <div style={{ flex: 1 }}>
+          <div className="sp-brand">Navi</div>
+          <div className="sp-sub">
+            <span
+              className={`status-dot ${statusKind !== "online" || busy ? "live" : ""}`}
+            />
+            {statusLabel}
+          </div>
+        </div>
+      </header>
+
+      <nav className="sp-tabs" aria-label="Modes">
+        {(
+          [
+            ["chat", "Chat"],
+            ["voice", "Voix"],
+            ["adapt", "Adapt"],
+            ["agent", "Agent"]
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            className={`sp-tab ${tab === id ? "active" : ""}`}
+            onClick={() => setTab(id)}>
+            {label}
+          </button>
+        ))}
+      </nav>
+
+      <div className="sp-body">
+        {proposal && (
+          <div className="confirm-card">
+            <h3>Adaptation proposée</h3>
+            <p>{proposal.reason || "Adapter l’affichage de cette page"}</p>
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="ok"
+                onClick={async () => {
+                  await respondAdaptation(proposal.profile_id, "accepted")
+                  setProposal(null)
+                  await refreshAdaptation()
+                }}>
+                Accepter
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await respondAdaptation(proposal.profile_id, "refused")
+                  setProposal(null)
+                }}>
+                Non
+              </button>
+            </div>
+          </div>
+        )}
+
+        {tab === "chat" && (
+          <>
+            <div className="sp-thread" ref={threadRef}>
+              {turns.map((t, i) => (
+                <div
+                  key={i}
+                  className={`msg ${t.role === "user" ? "user" : "bot"} ${
+                    t.kind === "step" ? "step" : ""
+                  }`}>
+                  {t.text}
+                </div>
+              ))}
+              {!!streaming && <div className="msg bot">{streaming}</div>}
+              {busy && !streaming && (
+                <div className="typing" aria-hidden>
+                  <span />
+                  <span />
+                  <span />
+                </div>
+              )}
+            </div>
+
+            {pending && (
+              <div className="confirm-card">
+                <h3>Confirmer l’action</h3>
+                <p>
+                  {String(pending.task.task_description || pending.message)}
+                  {"\n"}
+                  {String(pending.task.target_site || pending.snapshot.url || "")}
+                </p>
+                <div className="confirm-actions">
+                  <button
+                    type="button"
+                    className="ok"
+                    disabled={busy}
+                    onClick={() => void runConfirmed(pending, turns)}>
+                    Confirmer
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setPending(null)
+                      appendTurns([{ role: "bot", text: "D’accord, j’annule." }])
+                    }}>
+                    Annuler
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="sugg-row">
+              {[
+                { label: "Résumer", value: "Résume cette page" },
+                { label: "Points clés", value: "Donne-moi les 3 points clés" }
+              ].map((s) => (
+                <button
+                  key={s.value}
+                  type="button"
+                  className="sugg"
+                  disabled={busy}
+                  onClick={() => sendText(s.value)}>
+                  {s.label}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+
+        {tab === "voice" && (
+          <div className="voice-panel">
+            {(consent === "unknown" || consent === "prompted") && (
+              <div className="consent-banner">
+                Navi a besoin du micro pour la voix (STT). Le wake word est optionnel.
+                <div>
+                  <button type="button" className="ok" onClick={() => void grantConsent()}>
+                    Autoriser
+                  </button>
+                  <button type="button" onClick={() => void denyConsent()}>
+                    Refuser
+                  </button>
+                </div>
+              </div>
+            )}
+            {consent === "denied" && (
+              <div className="consent-banner">
+                Micro refusé. Vous pouvez réautoriser ici.
+                <div>
+                  <button type="button" className="ok" onClick={() => void grantConsent()}>
+                    Réessayer
+                  </button>
+                </div>
+              </div>
+            )}
+            <div className="voice-status-bar">{voiceStatus}</div>
+            <button
+              type="button"
+              className={`voice-mic-big ${holding ? "holding" : ""}`}
+              aria-label="Maintenir pour parler"
+              disabled={busy || consent === "denied"}
+              onPointerDown={(e) => {
+                e.preventDefault()
+                void startHold()
+              }}
+              onPointerUp={() => endHold()}
+              onPointerLeave={() => {
+                if (holdingRef.current) endHold()
+              }}
+              onPointerCancel={() => endHold()}>
+              <MicIcon large />
+            </button>
+            <div style={{ fontSize: 13, color: "var(--ink-soft)" }}>
+              {transcript ? `« ${transcript} »` : "Maintenir → parler → relâcher"}
+            </div>
+            <label style={{ fontSize: 13, display: "flex", gap: 8, alignItems: "center" }}>
+              <input
+                type="checkbox"
+                checked={ttsMute}
+                onChange={async (e) => {
+                  setTtsMute(e.target.checked)
+                  await storage.set("navi_tts_mute", e.target.checked)
+                }}
+              />
+              Couper la synthèse vocale
+            </label>
+            <button type="button" className="ghost" onClick={() => setTab("chat")}>
+              Clavier
+            </button>
+          </div>
+        )}
+
+        {tab === "adapt" && (
+          <div className="adapt-panel">
+            <label>
+              Mode adaptation
+              <select
+                value={adaptMode}
+                onChange={async (e) => {
+                  const mode = e.target.value as "off" | "assist" | "agent_safe"
+                  setAdaptMode(mode)
+                  await setAdaptationModePref(mode)
+                  await tabSetAdaptMode(mode)
+                }}>
+                <option value="off">Off</option>
+                <option value="assist">Assist (plein)</option>
+                <option value="agent_safe">Agent-safe (sans hide)</option>
+              </select>
+            </label>
+            <p style={{ fontSize: 13, color: "var(--ink-soft)", lineHeight: 1.5 }}>
+              Pendant qu’Agent 8 agit, le mode passe automatiquement en agent-safe pour ne
+              pas masquer les éléments à cliquer. Ensuite, le mode Assist est rétabli.
+            </p>
+            <button type="button" className="primary-btn" onClick={() => void refreshAdaptation()}>
+              Recharger le profil
+            </button>
+            <button
+              type="button"
+              className="ghost"
+              onClick={async () => {
+                await tabApplyAdapt(null)
+                await tabSetAdaptMode("off")
+                setAdaptMode("off")
+                await setAdaptationModePref("off")
+              }}>
+              Annuler l’adaptation page
+            </button>
+          </div>
+        )}
+
+        {tab === "agent" && (
+          <div>
+            <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>
+              Actions dans l’onglet courant (DOM) — pas de second navigateur.
+            </p>
+            <div className="sp-thread" style={{ maxHeight: "60vh" }}>
+              {agentLog.length === 0 && (
+                <div className="msg bot step">Aucune étape pour l’instant.</div>
+              )}
+              {agentLog.map((line, i) => (
+                <div key={i} className="msg bot step">
+                  {line}
+                </div>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => {
+                setAgentLog([])
+                void clearAgentSession()
+              }}>
+              Effacer le journal
+            </button>
+          </div>
+        )}
+      </div>
+
+      {tab === "chat" && (
+        <div className="sp-composer">
+          <input
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && sendText(input)}
+            placeholder="Demande quelque chose à Navi…"
+            disabled={busy}
+            aria-label="Message"
+          />
+          <button
+            type="button"
+            className="icon-btn mic"
+            title="Voix"
+            aria-label="Voix"
+            disabled={busy}
+            onClick={() => setTab("voice")}>
+            <MicIcon />
+          </button>
+          <button
+            type="button"
+            className="icon-btn send"
+            title="Envoyer"
+            aria-label="Envoyer"
+            disabled={busy}
+            onClick={() => sendText(input)}>
+            <SendIcon />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function MicIcon({ large }: { large?: boolean }) {
+  const s = large ? 36 : 18
+  return (
+    <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+      <path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z" />
+      <path d="M19 10v2a7 7 0 01-14 0v-2M12 19v4M8 23h8" />
+    </svg>
+  )
+}
+
+function SendIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
+      <path d="M22 2L11 13" />
+      <path d="M22 2l-7 20-4-9-9-4 20-7z" />
+    </svg>
+  )
+}
+
+export default SidePanel

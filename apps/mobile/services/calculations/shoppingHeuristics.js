@@ -31,9 +31,22 @@ const SEARCH_SUBMIT_RE =
 const STORE_LOCATOR_RE = /\b(magasin|store|localiser|geoloc|geolocalis)\b/;
 
 /** Known search-results URL templates (mirrors backends/search_urls.py). */
+// Kept in parity with `backends/search_urls.py::SEARCH_URL_TEMPLATES` — same
+// hosts, same template strings. `test_search_url_table_parity.py` fails the
+// build if the two drift apart; edit both together.
 const SEARCH_URL_TEMPLATES = {
   'fnac.com': 'https://www.fnac.com/SearchResult/ResultList.aspx?Search={query}',
   'boulanger.com': 'https://www.boulanger.com/resultats?tr={query}',
+  'darty.com': 'https://www.darty.com/nav/recherche?text={query}',
+  'cdiscount.com': 'https://www.cdiscount.com/search/10/{query}.html',
+  'amazon.fr': 'https://www.amazon.fr/s?k={query}',
+  'leboncoin.fr': 'https://www.leboncoin.fr/recherche?text={query}',
+  'decathlon.fr': 'https://www.decathlon.fr/search?Ntt={query}',
+  'leroymerlin.fr': 'https://www.leroymerlin.fr/recherche?query={query}',
+  'fr.wikipedia.org': 'https://fr.wikipedia.org/w/index.php?search={query}',
+  'en.wikipedia.org': 'https://en.wikipedia.org/w/index.php?search={query}',
+  'service-public.fr': 'https://www.service-public.fr/particuliers/recherche?keyword={query}',
+  'mytek.tn': 'https://www.mytek.tn/catalogsearch/result/?q={query}',
 };
 
 /** Results-page URL signal (aligned with subGoalProgress.SEARCH_URL_RE). */

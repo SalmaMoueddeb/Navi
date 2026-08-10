@@ -1,7 +1,7 @@
 import { getAccessToken } from "~lib/storage"
 
 const API_URL = (
-  process.env.PLASMO_PUBLIC_NAVI_API_URL || "http://127.0.0.1:8001"
+  process.env.PLASMO_PUBLIC_NAVI_API_URL || "http://127.0.0.1:8002"
 ).replace(/\/$/, "")
 
 export function apiBase(): string {

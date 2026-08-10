@@ -138,6 +138,7 @@ def _try_openrouter_unified(
             images_b64=images_b64,
         )
     except Exception as exc:  # noqa: BLE001
+        exc.navi_provider = "openrouter"
         if errors is not None:
             errors.append(exc)
         print(f"[llm_chain] openrouter failed: {type(exc).__name__}: {exc}")
@@ -179,6 +180,7 @@ def _try_openrouter(
             images_b64=images_b64 if which == "openrouter_flash" else None,
         )
     except Exception as exc:  # noqa: BLE001
+        exc.navi_provider = which
         if errors is not None:
             errors.append(exc)
         print(f"[llm_chain] {which} failed: {type(exc).__name__}: {exc}")
@@ -219,6 +221,7 @@ def _try_openai_tier(
     try:
         return client.complete_json(system, user, max_tokens=max_tokens, agent=agent)
     except Exception as exc:  # noqa: BLE001
+        exc.navi_provider = provider
         if errors is not None:
             errors.append(exc)
         print(f"[llm_chain] {provider} failed: {type(exc).__name__}: {exc}")
@@ -297,6 +300,7 @@ def complete_json(
             except ImportError:
                 continue
             except Exception as exc:  # noqa: BLE001
+                exc.navi_provider = "groq"
                 if errors is not None:
                     errors.append(exc)
                 print(f"[llm_chain] groq failed: {type(exc).__name__}: {exc}")
@@ -326,6 +330,7 @@ def complete_json(
             except ImportError:
                 continue
             except Exception as exc:  # noqa: BLE001
+                exc.navi_provider = "gemini"
                 if errors is not None:
                     errors.append(exc)
                 print(f"[llm_chain] gemini failed: {type(exc).__name__}: {exc}")
@@ -341,6 +346,7 @@ def complete_json(
                         system, user, agent=agent, max_tokens=max_tokens
                     )
             except Exception as exc:  # noqa: BLE001
+                exc.navi_provider = "mistral"
                 if errors is not None:
                     errors.append(exc)
                 print(f"[llm_chain] mistral failed: {type(exc).__name__}: {exc}")

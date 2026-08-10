@@ -1296,7 +1296,20 @@ export class NaviBrowserAgent {
         if (action.type === 'navigate' || action.type === 'submit') return true;
         if (action.type === 'click') {
           const why = String(action.why || '');
-          if (/href|lien|link|navigat|ouvr|submit|recherch|search/i.test(why)) {
+          // "Afficher les résultats filtrés" (findApplyFilterButton) reloads
+          // the results with the new facet in the query string — a real
+          // navigation, just not one any of the earlier words describe. It
+          // missed this watcher, so the URL change that followed a few
+          // hundred ms later was never seen: the click was reported
+          // `no_effect`, `_goalSteps` never counted it as progress, and the
+          // NEXT step's "nothing has happened yet" guard fired on a page
+          // that already had the brand filter applied — asking the user
+          // about an unrelated footer field instead of finishing.
+          if (
+            /href|lien|link|navigat|ouvr|submit|recherch|search|affich|appliqu|résultat|resultat|valider/i.test(
+              why
+            )
+          ) {
             return true;
           }
         }
@@ -1318,7 +1331,39 @@ export class NaviBrowserAgent {
       const deliver = (payload) => settle(payload);
       this._pendingAction = deliver;
       if (action.ref) this.inject?.(highlightJs(action.ref, this.highlightColor));
-      this.inject?.(performActionJs(requestId, action));
+
+      // THE BOULANGER MARQUE MIS-CLICK. A ref that resolves on the device is
+      // not proof it is the element this action was planned against — stamp()
+      // wipes and reassigns every ref in the document, and a snapshot taken
+      // for ANY reason (Agent 6's background analysis is the frequent one)
+      // while this action is in flight silently repoints ref N to whatever
+      // now sits in that DOM-order position. That is exactly how a heuristic
+      // that correctly chose "Ouvrir le panneau de filtres" ended up clicking
+      // a breadcrumb link instead and navigating off the results page.
+      //
+      // `_lastSnapshot` is the elements array the action was actually planned
+      // against (set at the top of the step, before any heuristic or planner
+      // ran) — its fingerprint for this ref is what the live DOM must still
+      // match at click time. Best-effort: an action whose ref is not in it
+      // (e.g. one this method itself already retried once) is sent unguarded
+      // rather than blocked on a lookup that was never the point.
+      //
+      // A caller that already knows the right fingerprint — `_reviveRef`'s
+      // retry passes the one the world model just re-confirmed — sets
+      // `expectedFingerprint` itself, and that wins outright: `_lastSnapshot`
+      // is the PRE-revival snapshot at that point, so looking the revived ref
+      // up in it would compare against whatever unrelated element used to
+      // hold that same number, not the one just proven current.
+      let dispatched = action;
+      if (action?.ref != null && !action.expectedFingerprint) {
+        const planned = (this._lastSnapshot?.elements || []).find(
+          (el) => el && String(el.ref) === String(action.ref)
+        );
+        if (planned?.fingerprint) {
+          dispatched = { ...action, expectedFingerprint: planned.fingerprint };
+        }
+      }
+      this.inject?.(performActionJs(requestId, dispatched));
 
       // Cheap poll rather than new plumbing: the host already exposes the
       // current URL for `reused_page`, and this needs no extra callback wiring
@@ -3544,7 +3589,11 @@ export class NaviBrowserAgent {
               to: revived.ref,
               type: action.type,
             });
-            const retry = await this._performAction({ ...action, ref: revived.ref });
+            const retry = await this._performAction({
+              ...action,
+              ref: revived.ref,
+              expectedFingerprint: revived.fingerprint,
+            });
             this._recordStep({ ...action, ref: revived.ref, source: 'ref_revived' }, retry);
             this._chargeStep('recovery');
             if (retry?.ok) {

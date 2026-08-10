@@ -229,4 +229,45 @@ check('radio click tries Space when aria-checked stays false', () => {
   assert.ok(block.includes('KeyboardEvent'));
 });
 
+// --- ref/fingerprint identity guard (the Boulanger marque mis-click) -------
+
+check('fingerprintOf is extracted and describe() delegates to it', () => {
+  assert.ok(source.includes('function fingerprintOf(el)'));
+  const describeIdx = source.indexOf('function describe(entry)');
+  assert.ok(describeIdx > 0);
+  const describeBlock = source.slice(describeIdx, describeIdx + 2000);
+  assert.ok(
+    /var fingerprint = fingerprintOf\(el\)/.test(describeBlock),
+    'describe() must reuse fingerprintOf rather than recompute it inline'
+  );
+});
+
+check('act() checks expectedFingerprint before the resolved element is used', () => {
+  const actIdx = source.indexOf('act: function (requestId, action)');
+  assert.ok(actIdx > 0);
+  const refIdx = source.indexOf('el = resolveRef(action.ref)', actIdx);
+  assert.ok(refIdx > 0);
+  const switchIdx = source.indexOf('switch (action.type)', actIdx);
+  assert.ok(switchIdx > refIdx, 'the switch must come after ref resolution');
+  const guardBlock = source.slice(refIdx, switchIdx);
+  assert.ok(guardBlock.includes('action.expectedFingerprint'));
+  assert.ok(guardBlock.includes('fingerprintOf(el)'));
+  assert.ok(
+    /result\.error\s*=\s*['"]stale_ref['"]/.test(guardBlock),
+    'a fingerprint mismatch must be reported as stale_ref, the code the rest of the app already recovers from'
+  );
+  // Reuses the SAME error code as ref_not_found — no new recovery path needed.
+  assert.ok(guardBlock.includes("result.error = 'ref_not_found'"));
+});
+
+check('the fingerprint guard runs for every ref-bearing action, not only click', () => {
+  // Positioned before the switch on action.type — a type/select/openAndPick
+  // action with a stale ref must be refused exactly like a click would be,
+  // since a mistyped value is worse than a misclick.
+  const actIdx = source.indexOf('act: function (requestId, action)');
+  const switchIdx = source.indexOf('switch (action.type)', actIdx);
+  const guardIdx = source.indexOf('action.expectedFingerprint', actIdx);
+  assert.ok(guardIdx > actIdx && guardIdx < switchIdx);
+});
+
 console.log(`\n${checks} checks passed`);

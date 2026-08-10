@@ -221,8 +221,16 @@ SEARCH_URL_TOKEN = "<search_url>"
 
 # What a search URL looks like. Used twice: to refuse a model-composed one, and
 # to tell whether the search has already run.
+#
+# The path fragments are anchored on a segment boundary (`/` or end-of-string
+# or `?`) so `/nos-resultats-sportifs` or `/centre-de-recherche-emploi` do not
+# match — those are real pages, not search results, and an unanchored
+# substring match made `_search_already_ran` believe a search had happened
+# when the user had simply landed on an unrelated page whose path contained
+# the same letters.
 SEARCH_URL_RE = re.compile(
-    r"[?&](q|query|search|s|k|text|recherche|keyword|ntt|tr)=|/search|/recherche|/resultat",
+    r"[?&](q|query|search|s|k|text|recherche|keyword|ntt|tr)="
+    r"|/(?:search|recherche|resultats?)(?:/|$|\?)",
     re.IGNORECASE,
 )
 
@@ -436,6 +444,39 @@ def admit_task(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _search_field_refs(
+    elements: list[dict], field_bindings: Optional[list[dict]] = None
+) -> set[str]:
+    """
+    Which refs are THE search field, by whichever signal actually has one.
+
+    `field_bindings` is the preferred source — it knows the value is `query` and
+    not merely a text box that happens to look like one. But binding depends on
+    `fieldBinding.js::scoreMatch` finding a label, name or placeholder to score
+    against; an icon-only box that also lacks a placeholder scores 0 everywhere
+    and never enters `field_bindings`. So this also marks any element the
+    snapshot itself calls a search box (`type=search` / `role=searchbox`),
+    independent of binding success — a net under the net.
+    """
+    refs: set[str] = set()
+    for binding in field_bindings or []:
+        key = str(binding.get("key") or "").strip().lower()
+        ref = binding.get("ref")
+        if ref is not None and key in ("query", "search", "q", "recherche"):
+            refs.add(str(ref))
+
+    for element in elements:
+        ref = element.get("ref")
+        if ref is None:
+            continue
+        element_type = str(element.get("type") or "").strip().lower()
+        role = str(element.get("role") or "").strip().lower()
+        if element_type == "search" or role == "searchbox":
+            refs.add(str(ref))
+
+    return refs
+
+
 def _describe_elements(
     elements: list[dict], field_bindings: Optional[list[dict]] = None
 ) -> str:
@@ -453,12 +494,7 @@ def _describe_elements(
     this list said which element was the search — the device already knew, from
     `field_bindings`, and was not passing the knowledge on.
     """
-    search_refs = set()
-    for binding in field_bindings or []:
-        key = str(binding.get("key") or "").strip().lower()
-        ref = binding.get("ref")
-        if ref is not None and key in ("query", "search", "q", "recherche"):
-            search_refs.add(str(ref))
+    search_refs = _search_field_refs(elements, field_bindings)
 
     lines = []
     for element in elements[:MAX_ELEMENTS_IN_PROMPT]:
@@ -1514,7 +1550,13 @@ def _sanitize_shape(
         task = admitted.get("task_description") or admitted.get("taskDescription")
         params = admitted.get("parameters") if isinstance(admitted.get("parameters"), dict) else {}
         query = params.get("query") if isinstance(params.get("query"), str) else None
-        if task == "search_general" and query and str(query).strip():
+        # Only the ref marked <<CHAMP DE RECHERCHE>> gets `query` forced into it.
+        # `search_general` tasks can legitimately carry other typeable
+        # parameters too (`_merge_stay_parameters` may add one) — substituting
+        # unconditionally on every `type` action would overwrite a second
+        # field's own text with the search term.
+        is_search_ref = ref in _search_field_refs(elements, field_bindings)
+        if task == "search_general" and is_search_ref and query and str(query).strip():
             result["text"] = str(query).strip()
         else:
             result["text"] = text

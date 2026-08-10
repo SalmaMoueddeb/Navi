@@ -74,12 +74,82 @@ def test_other_bound_fields_are_not_called_the_search():
     assert "CHAMP DE RECHERCHE" not in described
 
 
-def test_no_bindings_changes_nothing():
-    """The device may send none — the list must render exactly as before."""
+def test_no_bindings_argument_and_an_explicit_none_render_the_same():
+    """The device may omit the argument or send `None` — same list either way."""
     assert browser_planner._describe_elements(HEADER, None) == (
         browser_planner._describe_elements(HEADER)
     )
-    assert "CHAMP DE RECHERCHE" not in browser_planner._describe_elements(HEADER)
+
+
+def test_an_ordinary_field_is_not_marked_without_a_reason():
+    """No `type=search`, no `role=searchbox`, no binding — no marker."""
+    elements = [{"ref": "3", "tag": "input", "label": "Départ"}]
+    assert "CHAMP DE RECHERCHE" not in browser_planner._describe_elements(elements, None)
+
+
+def test_the_search_field_is_marked_by_type_alone_with_no_binding():
+    """
+    THE NET UNDER THE NET. `field_bindings` depends on `scoreMatch` finding a
+    label, name or placeholder to score against — an icon-only box that lacks
+    even a placeholder scores 0 everywhere and never enters `field_bindings`.
+    The raw element itself still says `type=search`, and that alone must be
+    enough to mark it: this is the exact fnac.com shape, just with no
+    placeholder either, one step past what `BINDINGS` above already covers.
+    """
+    elements = [{"ref": "7", "tag": "input", "type": "search"}]
+    described = browser_planner._describe_elements(elements, None)
+    line = [row for row in described.splitlines() if "ref=7" in row][0]
+    assert "CHAMP DE RECHERCHE" in line, line
+
+
+def test_a_searchbox_role_is_also_marked_without_a_binding():
+    elements = [{"ref": "9", "tag": "div", "role": "searchbox"}]
+    described = browser_planner._describe_elements(elements, None)
+    line = [row for row in described.splitlines() if "ref=9" in row][0]
+    assert "CHAMP DE RECHERCHE" in line, line
+
+
+# --- the substitution the marker also gates (point 3) -----------------------
+
+
+def test_the_query_is_forced_into_the_marked_search_field():
+    elements = [{"ref": "7", "tag": "input", "type": "search"}]
+    admitted = {
+        "task_description": "search_general",
+        "target_site": "fnac.com",
+        "intent_type": "specific_task",
+        "confidence": 0.9,
+        "parameters": {"query": "PC gamer"},
+    }
+    result = browser_planner._sanitize_shape(
+        {"type": "type", "ref": "7", "text": "n'importe quoi"}, admitted, elements, None
+    )
+    assert result["text"] == "PC gamer"
+
+
+def test_a_second_typeable_field_on_the_same_search_general_task_is_left_alone():
+    """
+    THE OVER-REACH. `search_general` can legitimately carry a second typeable
+    parameter (`_merge_stay_parameters` can add one, e.g. a postcode for a
+    store locator). Before the fix, ANY `type` action on that task forced the
+    search term into whatever ref the model targeted — even a field that has
+    nothing to do with the search.
+    """
+    elements = [
+        {"ref": "7", "tag": "input", "type": "search"},
+        {"ref": "9", "tag": "input", "label": "Code postal"},
+    ]
+    admitted = {
+        "task_description": "search_general",
+        "target_site": "fnac.com",
+        "intent_type": "specific_task",
+        "confidence": 0.9,
+        "parameters": {"query": "PC gamer", "code_postal": "75001"},
+    }
+    result = browser_planner._sanitize_shape(
+        {"type": "type", "ref": "9", "text": "75001"}, admitted, elements, None
+    )
+    assert result["text"] == "75001"
 
 
 def test_junk_bindings_do_not_break_the_list():
