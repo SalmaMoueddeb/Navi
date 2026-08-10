@@ -279,4 +279,25 @@ check('covered by accordion without ref scrolls the target into view', () => {
   assert.strictEqual(String(out.ref), '13');
 });
 
+check('covered by sticky Boulanger header scrolls Filtrer into view (sid et9dl5)', () => {
+  const { looksLikeStickyChromeCover } = require('../calculations/recoveryStrategies');
+  const result = {
+    ok: false,
+    error: 'covered',
+    coveredBy: 'div',
+    coveredBySelector: 'div.header__content-navigation',
+    coveredByText: "Besoin d'aide ? Me connecter Bonjour Mon compte",
+  };
+  assert.strictEqual(looksLikeStickyChromeCover(result), true);
+  const out = suggestRecovery(
+    { type: 'click', ref: '13' },
+    result,
+    { elements: [{ ref: '13', tag: 'button', label: 'Filtrer', id: 'filterBtn' }] },
+    { history: [], attemptCount: 1 }
+  );
+  assert.strictEqual(out && out.strategy, 'scroll_to_target');
+  assert.strictEqual(String(out.ref), '13');
+  assert.strictEqual(out.reason, 'covered_by_sticky_header');
+});
+
 console.log(`\n${checks} checks passed`);

@@ -100,4 +100,35 @@ check('Afficher les N résultats survives among 100 chrome links', () => {
   );
 });
 
+check('Marque summary and brand checkbox survive the plan cap', () => {
+  const elements = [];
+  for (let i = 0; i < 100; i += 1) {
+    elements.push({
+      ref: String(i),
+      tag: 'a',
+      href: `https://shop.example/p/${i}`,
+      label: `Produit ${i}`,
+      inViewport: true,
+    });
+  }
+  elements.push({
+    ref: 'marque',
+    tag: 'summary',
+    label: 'Marque',
+    inViewport: true,
+  });
+  elements.push({
+    ref: 'bako',
+    tag: 'div',
+    role: 'checkbox',
+    label: 'Bako',
+    ariaChecked: 'false',
+    inViewport: true,
+  });
+  const capped = capElementsForPlan(elements, 80);
+  const refs = capped.map((e) => String(e.ref));
+  assert.ok(refs.includes('marque'), 'Marque opener must survive cap');
+  assert.ok(refs.includes('bako'), 'brand checkbox must survive cap');
+});
+
 console.log(`\n${checks} checks passed`);

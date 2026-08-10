@@ -103,6 +103,8 @@ import { bindFields, boundRefForValue } from '@/services/calculations/fieldBindi
 import {
   detectCheapestIntent,
   detectPriceSortIntent,
+  detectBrandFilterIntent,
+  isFilterPanelOpen,
   normalizeShoppingFollowUp,
   suggestShoppingAction,
   marksSearchSubmitted,
@@ -366,6 +368,7 @@ export class NaviBrowserAgent {
     this._shoppingQueryTyped = false;
     this._shoppingSearchSubmitted = false;
     this._shoppingHeuristicDisabled = false;
+    this._activeBrandFilter = null;
     this._wrongFieldRedirected = false;
     this._metrics = createSessionMetrics();
     this._metricsEmitted = false;
@@ -1558,6 +1561,16 @@ export class NaviBrowserAgent {
     };
   }
 
+  /** Keep planner payload parameters aligned with live `_task.parameters`. */
+  _syncAgent5ParametersFromTask() {
+    if (!this._task?.parameters) return;
+    this._agent5Output = {
+      ...(this._agent5Output || {}),
+      parameters: { ...this._task.parameters },
+      user_goal: this._task.userGoal || this._agent5Output?.user_goal,
+    };
+  }
+
   /**
    * Hand the agent what the user just said.
    *
@@ -1596,6 +1609,39 @@ export class NaviBrowserAgent {
       };
       this._authorizeUserValue(this._task.parameters.tri);
     }
+    const brand = detectBrandFilterIntent(trimmed);
+    this._debug('followup_brand_parse', {
+      input: trimmed,
+      detectedBrand: brand || null,
+      beforeMarque: this._task?.parameters?.marque || null,
+      hasTask: !!this._task,
+      hasParameters: !!this._task?.parameters,
+    });
+    if (brand && this._task?.parameters) {
+      const nextParams = {
+        ...this._task.parameters,
+        marque: brand,
+        brand,
+      };
+      // Brand-only follow-up: drop stale sort intent so the planner does not
+      // keep clicking Prix croissant (sid jvytyk / marque=null runs).
+      if (!sortDir) {
+        delete nextParams.tri;
+        delete nextParams.sort;
+      }
+      this._task.parameters = nextParams;
+      this._authorizeUserValue(brand);
+      // Keep brand in userGoal so later steps still see it after pendingUserInput clears.
+      this._task.userGoal = trimmed;
+      this._activeBrandFilter = brand;
+      this._syncAgent5ParametersFromTask();
+      this._debug('followup_brand_applied', {
+        marque: this._task.parameters.marque,
+        brand: this._task.parameters.brand,
+        clearedSort: !sortDir,
+        agent5Marque: this._agent5Output?.parameters?.marque || null,
+      });
+    }
 
     this._pendingUserInput = trimmed;
     this._authorizeUserValue(trimmed);
@@ -1623,11 +1669,43 @@ export class NaviBrowserAgent {
   async _resume(instruction) {
     this._paused = false;
     this._pendingQuestion = null;
+    // Ensure the heuristic sees this turn even if a prior plan cleared pending.
+    this._pendingUserInput = String(instruction || '').trim() || this._pendingUserInput;
     try {
       const { getRecentTurns } = require('@/services/naviChatSession');
       this._conversationTurns = getRecentTurns(6);
     } catch {
       /* keep previous */
+    }
+    // Re-apply brand from the instruction here too — continueWithUserInput may
+    // have been skipped (chat/Agent 5 path) or parameters may have been stale.
+    const resumeBrand = detectBrandFilterIntent(instruction);
+    const resumeSort = detectPriceSortIntent(instruction);
+    this._debug('resume_brand_parse', {
+      input: String(instruction || '').slice(0, 160),
+      detectedBrand: resumeBrand || null,
+      beforeMarque: this._task?.parameters?.marque || null,
+    });
+    if (resumeBrand && this._task?.parameters) {
+      const nextParams = {
+        ...this._task.parameters,
+        marque: resumeBrand,
+        brand: resumeBrand,
+      };
+      if (!resumeSort) {
+        delete nextParams.tri;
+        delete nextParams.sort;
+      }
+      this._task.parameters = nextParams;
+      this._authorizeUserValue(resumeBrand);
+      this._task.userGoal = String(instruction || '').trim() || this._task.userGoal;
+      this._activeBrandFilter = resumeBrand;
+      this._syncAgent5ParametersFromTask();
+      this._debug('resume_brand_applied', {
+        marque: this._task.parameters.marque,
+        clearedSort: !resumeSort,
+        agent5Marque: this._agent5Output?.parameters?.marque || null,
+      });
     }
     // A fresh allowance per user turn. Carrying the old count over would mean
     // the second instruction in a conversation gets whatever the first left,
@@ -1738,6 +1816,7 @@ export class NaviBrowserAgent {
     this._shoppingQueryTyped = false;
     this._shoppingSearchSubmitted = false;
     this._shoppingHeuristicDisabled = false;
+    this._activeBrandFilter = null;
     this._wrongFieldRedirected = false;
     this._metrics = createSessionMetrics();
     this._metricsEmitted = false;
@@ -2260,7 +2339,15 @@ export class NaviBrowserAgent {
         // planner round-trip — fixes Boulanger "où cliquer ?" and filter stalls.
         const heuristic = suggestShoppingAction({
           elements: snapshot.elements || [],
-          parameters: this._task?.parameters || {},
+          parameters: {
+            ...(this._task?.parameters || {}),
+            ...(this._activeBrandFilter
+              ? {
+                  marque: this._task?.parameters?.marque || this._activeBrandFilter,
+                  brand: this._task?.parameters?.brand || this._activeBrandFilter,
+                }
+              : {}),
+          },
           userInput: this._pendingUserInput || this._task?.userGoal || null,
           history: this._history,
           steps: this._steps,
@@ -2275,6 +2362,58 @@ export class NaviBrowserAgent {
           // re-propose them from the heuristic (that caused Boulanger sort stalls).
           avoidRefs: [...(this._coveredRefs || [])],
         });
+        if (
+          !heuristic &&
+          (this._task?.parameters?.marque ||
+            this._task?.parameters?.brand ||
+            this._activeBrandFilter ||
+            detectBrandFilterIntent(
+              this._pendingUserInput || this._task?.userGoal || ''
+            ))
+        ) {
+          const els = snapshot.elements || [];
+          this._debug('shopping_heuristic_brand_miss', {
+            marque:
+              this._task?.parameters?.marque || this._activeBrandFilter || null,
+            panelOpen: isFilterPanelOpen(els),
+            hasFiltrer: !!els.find(
+              (el) =>
+                el &&
+                el.ref != null &&
+                /\bfiltr(er|e)?\b/i.test(
+                  `${el.label || ''} ${el.id || ''} ${el.className || ''}`
+                )
+            ),
+            filtrerRef:
+              els.find(
+                (el) =>
+                  el &&
+                  (String(el.id || '').toLowerCase() === 'filterbtn' ||
+                    /^\s*filtr(er|e)?\s*$/i.test(String(el.label || '')))
+              )?.ref || null,
+            hasMarqueSummary: !!els.find(
+              (el) =>
+                el &&
+                String(el.tag || '').toLowerCase() === 'summary' &&
+                /^\s*marque\s*$/i.test(String(el.label || ''))
+            ),
+            bekoLikeRef:
+              els.find((el) => {
+                if (!el || el.ref == null) return false;
+                const t = normalizeText(
+                  `${el.label || ''} ${el.name || ''}`
+                );
+                const want = normalizeText(
+                  this._activeBrandFilter ||
+                    this._task?.parameters?.marque ||
+                    ''
+                );
+                return want && t.includes(want);
+              })?.ref || null,
+            elementCount: els.length,
+            disabled: !!this._shoppingHeuristicDisabled,
+          });
+        }
         let plan;
         if (heuristic) {
           if (this._metrics) this._metrics.heuristicAttempts += 1;
@@ -2343,7 +2482,17 @@ export class NaviBrowserAgent {
                 // to `_agent5Output.sub_goals` there would hand the planner the
                 // previous instruction's steps with every `done` flag reset —
                 // telling it to redo work the user already watched happen.
-                task: { ...this._agent5Output, sub_goals: this._task?.subGoals || [] },
+                // Live device parameters (marque follow-ups, cleared sort, etc.)
+                // must win over the frozen Agent 5 snapshot — otherwise the
+                // planner keeps the old `sort` and never sees `marque`.
+                task: {
+                  ...this._agent5Output,
+                  parameters:
+                    this._task?.parameters || this._agent5Output?.parameters || {},
+                  user_goal:
+                    this._task?.userGoal || this._agent5Output?.user_goal || '',
+                  sub_goals: this._task?.subGoals || [],
+                },
                 page: {
                   url: snapshot.url || '',
                   title: snapshot.title || '',

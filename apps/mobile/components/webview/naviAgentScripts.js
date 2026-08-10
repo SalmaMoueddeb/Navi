@@ -96,6 +96,50 @@ const NAVI_AGENT_BODY = `
   }
 
   /**
+   * Boulanger filter popin scrolls inside an overflow container. Plain
+   * scrollIntoView moves the page behind the sheet while Prix croissant /
+   * Marque rows stay at negative Y inside the popin (sid szsot2).
+   */
+  function scrollElementIntoClickView(el) {
+    if (!el) return;
+    try {
+      el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    } catch (e) {}
+    try {
+      var node = el.parentElement;
+      var guard = 0;
+      while (node && node !== document.body && node !== document.documentElement && guard < 12) {
+        guard++;
+        var st = null;
+        try {
+          st = window.getComputedStyle(node);
+        } catch (eSt) {}
+        if (st) {
+          var oy = String(st.overflowY || '');
+          var ox = String(st.overflowX || '');
+          var scrollableY =
+            (oy === 'auto' || oy === 'scroll' || oy === 'overlay') &&
+            node.scrollHeight > node.clientHeight + 4;
+          var scrollableX =
+            (ox === 'auto' || ox === 'scroll' || ox === 'overlay') &&
+            node.scrollWidth > node.clientWidth + 4;
+          if (scrollableY || scrollableX) {
+            var er = el.getBoundingClientRect();
+            var pr = node.getBoundingClientRect();
+            if (scrollableY && (er.top < pr.top + 8 || er.bottom > pr.bottom - 8)) {
+              node.scrollTop += er.top - pr.top - pr.height / 2 + er.height / 2;
+            }
+            if (scrollableX && (er.left < pr.left + 8 || er.right > pr.right - 8)) {
+              node.scrollLeft += er.left - pr.left - pr.width / 2 + er.width / 2;
+            }
+          }
+        }
+        node = node.parentElement;
+      }
+    } catch (e2) {}
+  }
+
+  /**
    * Hit-test several points on the element. Center-only falsely reports covered
    * when a sticky accordion overlaps the middle but an edge is still clickable.
    * Returns { x, y } for a clear point, or { covered: true, onTop } if all fail.
@@ -129,6 +173,54 @@ const NAVI_AGENT_BODY = `
       if (!coverSample) coverSample = onTop;
     }
     return { covered: true, onTop: coverSample };
+  }
+
+  /** Sticky site header / nav sitting over Filtrer (Boulanger header__content-navigation). */
+  function looksLikeStickyChrome(node) {
+    if (!node) return false;
+    var cur = node;
+    for (var depth = 0; depth < 6 && cur; depth++) {
+      try {
+        var tag = (cur.tagName || '').toLowerCase();
+        var id = (cur.id || '') + '';
+        var cls = typeof cur.className === 'string' ? cur.className : '';
+        if (tag === 'header' || tag === 'nav') return true;
+        if (/header|navigation|sticky|masthead|toolbar|navi-adapt/i.test(id + ' ' + cls)) {
+          return true;
+        }
+        var st = window.getComputedStyle(cur);
+        if (st && (st.position === 'fixed' || st.position === 'sticky') && tag !== 'body') {
+          var r = cur.getBoundingClientRect();
+          if (r.top <= 8 && r.height > 20 && r.height < (window.innerHeight || 800) * 0.45) {
+            return true;
+          }
+        }
+      } catch (e) {}
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  /** Push the target just below a sticky coverer, then re-hit-test. */
+  function clearStickyCoverThenHit(el, coverNode) {
+    try {
+      var coverBottom = 0;
+      if (coverNode && coverNode.getBoundingClientRect) {
+        coverBottom = coverNode.getBoundingClientRect().bottom;
+      }
+      var box = el.getBoundingClientRect();
+      var gap = coverBottom + 16 - box.top;
+      if (gap > 0) {
+        window.scrollBy(0, Math.ceil(gap));
+      } else {
+        el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      }
+    } catch (e) {
+      try {
+        el.scrollIntoView({ block: 'center', behavior: 'instant' });
+      } catch (e2) {}
+    }
+    return findClearClickPoint(el);
   }
 
   /**
@@ -186,32 +278,32 @@ const NAVI_AGENT_BODY = `
   }
 
   /**
-   * Boulanger sort radios often ignore a bare click on the role=radio DIV.
-   * Prefer LI host or inner label when present.
+   * Boulanger sort options are role=radio DIVs. Promoting to the parent LI made
+   * synthetic clicks land on a non-ARIA host (debug_target tag=LI) → no_effect
+   * while ariaChecked stayed false. Prefer the radio itself — NOT the inner
+   * label span (sid qdej1d: label clicks often leave aria-checked unchanged).
    */
   function resolveRadioClickTarget(el) {
     if (!el) return el;
     var role = '';
-    var cls = '';
     try {
-      role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+      role = String(
+        (el.getAttribute && el.getAttribute('role')) || ''
+      ).toLowerCase();
     } catch (e) {}
+
+    if (role === 'radio') return el;
+
     try {
-      cls = (typeof el.className === 'string' ? el.className : '') || '';
-    } catch (e) {}
-    var isSortRadio =
-      role === 'radio' || /facets-items__link--sort/.test(cls);
-    if (!isSortRadio) return el;
+      var radio = el.closest && el.closest('[role="radio"]');
+      if (radio) return radio;
+    } catch (e3) {}
+
     try {
-      var li = el.closest && el.closest('li');
-      if (li && isVisible(li) && li.getBoundingClientRect().height > 0) {
-        return li;
-      }
-    } catch (e) {}
-    try {
-      var label = el.querySelector && el.querySelector('.facets-items__label, span');
-      if (label && isVisible(label)) return label;
-    } catch (e) {}
+      var cls = (typeof el.className === 'string' ? el.className : '') || '';
+      if (/facets-items__link--sort/.test(cls)) return el;
+    } catch (e4) {}
+
     return el;
   }
 
@@ -234,9 +326,13 @@ const NAVI_AGENT_BODY = `
     if (!el) return null;
     try {
       if (el.getAttribute && el.getAttribute('role') === 'radio') return el;
-      var inner = el.querySelector && el.querySelector('[role="radio"]');
+      if (el.getAttribute && el.getAttribute('role') === 'checkbox') return el;
+      var inner =
+        el.querySelector &&
+        el.querySelector('[role="radio"], [role="checkbox"]');
       if (inner) return inner;
-      var outer = el.closest && el.closest('[role="radio"]');
+      var outer =
+        el.closest && el.closest('[role="radio"], [role="checkbox"]');
       if (outer) return outer;
     } catch (e) {}
     return el;
@@ -411,8 +507,8 @@ const NAVI_AGENT_BODY = `
   var STABLE_DEBOUNCE_MS = 400;
   var STABLE_MAX_MS = 2500;
   var MAX_STAMP = 120;
-  // Keep slots for sticky « Afficher les N résultats » even when the walk fills.
-  var APPLY_STAMP_RESERVE = 5;
+  // Afficher CTA + Marque/facet options reserved after the main walk.
+  var APPLY_STAMP_RESERVE = 12;
 
   /**
    * Wait until the DOM stops mutating (SPA settle), then call done.
@@ -658,6 +754,123 @@ const NAVI_AGENT_BODY = `
     }
   }
 
+  /** Preferential stamp for the results-page « Filtrer » opener (#filterBtn). */
+  function stampFilterOpenButtons(out, state) {
+    if (!out || !state) return;
+    var nodes;
+    try {
+      nodes = document.querySelectorAll(
+        '#filterBtn, button.button--filter, button.js-open-facet-popin, ' +
+          'bl-button.button--filter, [class*="open-facet"]'
+      );
+    } catch (e) {
+      return;
+    }
+    var i;
+    for (i = 0; i < nodes.length; i++) {
+      if (out.length >= state.max) return;
+      var el = nodes[i];
+      if (!el || alreadyStamped(el) || !isVisible(el)) continue;
+      var text = ((el.innerText || el.textContent || '') + '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      var id = (el.id || '') + '';
+      var cls = typeof el.className === 'string' ? el.className : '';
+      var isOpen =
+        id === 'filterBtn' ||
+        /button--filter|js-open-facet-popin|open-facet/.test(cls) ||
+        (/^filtr(er|e)?$/i.test(text) && text.length < 16);
+      if (!isOpen) continue;
+      var refStr = String(state.next++);
+      try {
+        el.setAttribute(REF_ATTR, refStr);
+      } catch (err) {
+        continue;
+      }
+      state.byRef[refStr] = el;
+      out.push({
+        ref: refStr,
+        el: el,
+        inFrame: false,
+        inShadow: false,
+        customHost: false
+      });
+    }
+  }
+
+  /**
+   * Preferential stamp for facet accordion titles (Marque / Trier par) and
+   * checkbox / radio options inside the filter popin — brand follow-ups need
+   * these refs before MAX_STAMP fills with product cards.
+   */
+  function stampFacetFilterControls(out, state) {
+    if (!out || !state) return;
+    var nodes;
+    try {
+      nodes = document.querySelectorAll(
+        'summary, details > summary, [role="checkbox"], [role="radio"], ' +
+          'input[type="checkbox"], .facets-items__link, .facets-items__title, ' +
+          '.facets-items__item, .facets-items__label, ' +
+          '#facets-selected, .facets-selected, .facets-selected__items, ' +
+          '.js-facets-selected-sort'
+      );
+    } catch (e) {
+      return;
+    }
+    var i;
+    for (i = 0; i < nodes.length; i++) {
+      if (out.length >= state.max) return;
+      var el = nodes[i];
+      if (!el || alreadyStamped(el)) continue;
+      // Options inside a CLOSED <details> fail isVisible — still stamp them so
+      // the heuristic can click BEKO (actuator opens the accordion first).
+      var inClosedDetails = false;
+      try {
+        var det = el.closest && el.closest('details');
+        inClosedDetails = !!(det && !det.open);
+      } catch (eDet) {}
+      var text = ((el.innerText || el.textContent || '') + '')
+        .replace(/\\s+/g, ' ')
+        .trim();
+      if (!text || text.length > 80) continue;
+      var tag = (el.tagName || '').toLowerCase();
+      var role = (el.getAttribute && el.getAttribute('role')) || '';
+      var cls = typeof el.className === 'string' ? el.className : '';
+      var isMarqueTitle =
+        tag === 'summary' && /^(marque|brand|trier\\s+par)\\b/i.test(text);
+      var isFacetOption =
+        role === 'checkbox' ||
+        role === 'radio' ||
+        (el.type && String(el.type).toLowerCase() === 'checkbox') ||
+        /facets-items__link|facets-items__item|facets-items__label/.test(cls);
+      var isSelectedChip =
+        (el.id && String(el.id).toLowerCase() === 'facets-selected') ||
+        /facets-selected/.test(cls) ||
+        /js-facets-selected-sort/.test(cls);
+      if (!isMarqueTitle && !isFacetOption && !isSelectedChip) continue;
+      // Skip giant "Marque ADLER AEG …" blobs — stamp the leaf row instead.
+      if (isFacetOption && text.length > 48 && !/facets-items__link|facets-items__label/.test(cls) && role !== 'checkbox') {
+        continue;
+      }
+      // Options in closed <details> and selected chips may fail isVisible.
+      if (!isVisible(el) && !inClosedDetails && !isSelectedChip) continue;
+      var refStr = String(state.next++);
+      try {
+        el.setAttribute(REF_ATTR, refStr);
+      } catch (err) {
+        continue;
+      }
+      state.byRef[refStr] = el;
+      out.push({
+        ref: refStr,
+        el: el,
+        inFrame: false,
+        inShadow: false,
+        customHost: false
+      });
+    }
+  }
+
   /** Stamp a fresh ref on every interactive element, and return them in order. */
   function stamp() {
     clearRefsInRoot(document);
@@ -665,9 +878,11 @@ const NAVI_AGENT_BODY = `
     var state = { next: 1, byRef: {}, max: Math.max(20, MAX_STAMP - APPLY_STAMP_RESERVE) };
     walkRoot(document, out, state, false, false);
     stampCustomHosts(out, state);
-    // Restore full budget and stamp apply CTAs that the walk may have missed.
+    // Restore full budget and stamp apply / facet CTAs the walk may have missed.
     state.max = MAX_STAMP;
+    stampFilterOpenButtons(out, state);
     stampApplyFilterButtons(out, state);
+    stampFacetFilterControls(out, state);
     if (window.__navi) window.__navi._byRef = state.byRef;
     return out;
   }
@@ -1314,13 +1529,20 @@ const NAVI_AGENT_BODY = `
 
             // Target may live in a CLOSED <details> (Boulanger "Trier par"):
             // DOM-stamped radios are not physically clickable yet — open first.
+            // Skip when the summary has no box (filter popin closed — sid ve0isr):
+            // forcing details.open there is a false opened_container.
             var closedDetails = findClosedDetailsAncestor(radioRoot || el);
             if (closedDetails) {
               var summary = directSummary(closedDetails);
               if (summary) {
                 var deferredRef = String(action.ref || '');
                 if (!mostlyVisible(summary)) {
-                  summary.scrollIntoView({ block: 'center', behavior: 'instant' });
+                  scrollElementIntoClickView(summary);
+                }
+                var sumBox = summary.getBoundingClientRect();
+                if (sumBox.width === 0 || sumBox.height === 0) {
+                  result.error = 'not_visible';
+                  break;
                 }
                 postDebugTarget(summary);
                 maybeDebugSortDom();
@@ -1336,8 +1558,10 @@ const NAVI_AGENT_BODY = `
 
             // Do not scroll when already visible — scrolling Trier par under a
             // sticky facets accordion is how Boulanger produced false covered.
+            // When off-screen inside the facets popin, scroll that container
+            // (sid szsot2: Prix croissant at y≈-505 while Afficher stays put).
             if (!mostlyVisible(el)) {
-              el.scrollIntoView({ block: 'center', behavior: 'instant' });
+              scrollElementIntoClickView(el);
             }
 
             // A CLICK THAT LANDS ON A COOKIE BANNER REPORTS ok AND DOES NOTHING.
@@ -1358,6 +1582,11 @@ const NAVI_AGENT_BODY = `
             }
 
             var hit = findClearClickPoint(el);
+            // Sticky Boulanger header over Filtrer: nudge below chrome and retry
+            // once before reporting covered (sid et9dl5).
+            if (hit && hit.covered && looksLikeStickyChrome(hit.onTop)) {
+              hit = clearStickyCoverThenHit(el, hit.onTop);
+            }
             if (hit && hit.covered) {
               var onTop = hit.onTop;
               result.error = 'covered';
@@ -1409,7 +1638,25 @@ const NAVI_AGENT_BODY = `
             debugInteraction(el);
             realClick(el, hit && !hit.covered ? hit : null);
 
-            // If radio still unchecked, try the radio root then the label span.
+            // Boulanger facet <summary> (Marque / Trier par) often ignores
+            // untrusted clicks (sid ys1mhj → no_effect). Force the <details> open.
+            try {
+              var sumTag = String(el.tagName || '').toLowerCase();
+              var sumText = ((el.innerText || el.textContent || '') + '')
+                .replace(/\\s+/g, ' ')
+                .trim();
+              if (
+                detailsBefore &&
+                sumTag === 'summary' &&
+                /^(marque|brand|trier\\s+par)\\b/i.test(sumText)
+              ) {
+                if (!detailsBefore.open) {
+                  detailsBefore.open = true;
+                }
+              }
+            } catch (forceOpenErr) {}
+
+            // If radio/checkbox still unchecked, try the radio root then the label span.
             var checkedMid = readAriaChecked(radioRoot || el);
             if (
               radioRoot &&
@@ -1433,6 +1680,33 @@ const NAVI_AGENT_BODY = `
                   realClick(fallbacks[f], null);
                 } catch (fbClick) {}
               }
+              // Space/Enter often selects custom radios/checkboxes when pointer
+              // clicks are ignored (Boulanger marque facets).
+              if (readAriaChecked(radioRoot) !== 'true') {
+                try {
+                  radioRoot.focus();
+                  radioRoot.dispatchEvent(
+                    new KeyboardEvent('keydown', {
+                      key: ' ',
+                      code: 'Space',
+                      keyCode: 32,
+                      which: 32,
+                      bubbles: true,
+                      cancelable: true
+                    })
+                  );
+                  radioRoot.dispatchEvent(
+                    new KeyboardEvent('keyup', {
+                      key: ' ',
+                      code: 'Space',
+                      keyCode: 32,
+                      which: 32,
+                      bubbles: true,
+                      cancelable: true
+                    })
+                  );
+                } catch (keyErr) {}
+              }
             }
 
             result.ok = true;
@@ -1444,6 +1718,16 @@ const NAVI_AGENT_BODY = `
             var expandedAfter = null;
             try { expandedAfter = el.getAttribute('aria-expanded'); } catch (e) {}
             var detailsOpenAfter = !!(detailsBefore && detailsBefore.isConnected && detailsBefore.open);
+            // If we forced Marque/Trier open above, count it even when the
+            // synthetic click alone left open=false briefly.
+            if (
+              detailsBefore &&
+              detailsBefore.isConnected &&
+              !detailsOpenBefore &&
+              detailsBefore.open
+            ) {
+              detailsOpenAfter = true;
+            }
             var popupCountAfter = popupCountBefore;
             try {
               popupCountAfter = document.querySelectorAll(
@@ -1461,7 +1745,7 @@ const NAVI_AGENT_BODY = `
             // Classify the effect so the verifier never sees undefined.
             if (urlChanged) result.effect = 'navigation';
             else if (elementGone) result.effect = 'dom_change';
-            else if (menuOpened) result.effect = 'dom_change';
+            else if (menuOpened) result.effect = 'opened_container';
             else if (radioSelected) result.effect = 'dom_change';
             else result.effect = 'no_effect';
             break;

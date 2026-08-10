@@ -124,6 +124,54 @@ function detectCheapestIntent(text) {
   );
 }
 
+/**
+ * Extract a brand / marque name from a follow-up (« filtre marque Bako »).
+ * Returns the raw brand token or null — not a boolean.
+ */
+function detectBrandFilterIntent(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+  const patterns = [
+    /\bmarques?\s*[:=]?\s+([A-Za-z0-9][\w.&'-]*)/i,
+    /\bbrands?\s*[:=]?\s+([A-Za-z0-9][\w.&'-]*)/i,
+    /\b(?:filtre[rs]?|filtrer|filter)\s+(?:aussi\s+)?(?:selon\s+|par\s+)?(?:la\s+)?marque\s+([A-Za-z0-9][\w.&'-]*)/i,
+    /\b(?:seulement|uniquement|que)\s+(?:de\s+)?(?:la\s+)?marque\s+([A-Za-z0-9][\w.&'-]*)/i,
+    /\bselon\s+(?:la\s+)?marque\s+([A-Za-z0-9][\w.&'-]*)/i,
+  ];
+  for (const re of patterns) {
+    const m = raw.match(re);
+    if (!m || !m[1]) continue;
+    const brand = String(m[1]).trim();
+    // Reject filler words that look like tokens.
+    if (/^(par|selon|aussi|de|la|le|les|des|du|et|ou|a|au)$/i.test(brand)) continue;
+    if (brand.length < 2) continue;
+    return brand;
+  }
+  return null;
+}
+
+/**
+ * True when the results URL already encodes the requested price sort
+ * (Boulanger: sorting_price_*=asc|desc). Prevents follow-ups like
+ * « aussi marque X » from re-opening the sort panel.
+ */
+function urlAlreadyHasRequestedSort(url, direction = 'asc') {
+  const u = String(url || '').toLowerCase();
+  if (!u) return false;
+  if (direction === 'desc') {
+    return (
+      /sorting[^&]*=desc\b/.test(u) ||
+      /[?&](?:sort|order|tri)[^&=]*=(?:desc|price_desc|prix_desc)\b/.test(u) ||
+      /price[^&]*=desc\b/.test(u)
+    );
+  }
+  return (
+    /sorting[^&]*=asc\b/.test(u) ||
+    /[?&](?:sort|order|tri)[^&=]*=(?:asc|price_asc|prix_asc)\b/.test(u) ||
+    /price[^&]*=asc\b/.test(u)
+  );
+}
+
 function elementText(element) {
   return normalizeIdentifier(
     [element?.label, element?.name, element?.placeholder, element?.ariaLabel]
@@ -500,22 +548,85 @@ function isRequestedSortSelected(elements = [], sortDirection = 'asc') {
   });
 }
 
+/** Boulanger chip row sometimes shows the chosen sort before aria-checked updates. */
+function facetChipShowsSort(elements = [], sortDirection = 'asc') {
+  const list = Array.isArray(elements) ? elements : [];
+  const want = sortDirection === 'desc' ? SORT_LABEL_RE.desc : SORT_LABEL_RE.asc;
+  return list.some((el) => {
+    if (!el || el.hidden === true) return false;
+    const id = String(el.id || '').toLowerCase();
+    const cls = String(el.className || '').toLowerCase();
+    if (id !== 'facets-selected' && !/facets-selected/.test(cls)) return false;
+    // is--hidden chips are stale DOM (sid szsot2) — do not treat as selected.
+    if (/\bis--hidden\b|\bhidden\b/.test(cls)) return false;
+    const text = normalizeIdentifier(elementText(el));
+    return !!(text && want.test(text) && !/\bfiltr/.test(text));
+  });
+}
+
+/**
+ * We already clicked the sort radio/option this session — next step is Afficher,
+ * even when aria-checked still reads false (silent Boulanger radio clicks).
+ */
+function historyChoseSortOption(history = [], elements = [], sortDirection = 'asc') {
+  const want = sortDirection === 'desc' ? SORT_LABEL_RE.desc : SORT_LABEL_RE.asc;
+  const sortRefs = new Set();
+  for (const el of Array.isArray(elements) ? elements : []) {
+    if (!el || el.ref == null) continue;
+    const text = normalizeIdentifier(elementText(el));
+    if (!text || !want.test(text) || /\bfiltr/.test(text)) continue;
+    const role = String(el.role || '').toLowerCase();
+    const tag = String(el.tag || '').toLowerCase();
+    if (
+      role === 'radio' ||
+      role === 'option' ||
+      role === 'menuitem' ||
+      tag === 'li' ||
+      /facets-items__link--sort/.test(String(el.className || ''))
+    ) {
+      sortRefs.add(String(el.ref));
+    }
+  }
+  if (!sortRefs.size) return false;
+  return (history || []).some(
+    (step) =>
+      step &&
+      step.type === 'click' &&
+      step.ok !== false &&
+      step.ref != null &&
+      sortRefs.has(String(step.ref))
+  );
+}
+
 function findApplyFilterButton(elements = []) {
   const list = Array.isArray(elements) ? elements : [];
   let best = null;
   let bestScore = 0;
   for (const el of list) {
     if (!el || el.disabled) continue;
+    if (el.ref == null) continue;
     const text = normalizeIdentifier(elementText(el));
-    if (!text) continue;
+    const cls = String(el.className || '').toLowerCase();
     let score = 0;
-    if (APPLY_FILTER_RE.test(text)) score += 6;
+    if (text && APPLY_FILTER_RE.test(text)) score += 6;
+    if (/facets-popin__btn-search|btn-search|js-facets.*search/.test(cls)) score += 5;
+    if (!score) continue;
     const tag = String(el.tag || '').toLowerCase();
     const role = String(el.role || '').toLowerCase();
     if (tag === 'button' || tag === 'a' || tag === 'bl-button' || role === 'button') {
       score += 2;
     }
-    if (el.inViewport !== false) score += 1;
+    const rect = el.rect;
+    const onScreen =
+      el.inViewport !== false &&
+      !(
+        rect &&
+        typeof rect.width === 'number' &&
+        typeof rect.height === 'number' &&
+        (rect.width <= 0 || rect.height <= 0)
+      );
+    if (onScreen) score += 3;
+    else score -= 2;
     if (score > bestScore) {
       bestScore = score;
       best = el;
@@ -527,10 +638,25 @@ function findApplyFilterButton(elements = []) {
 /**
  * True when the filter / facets sheet is already open (Boulanger pattern).
  * Clicking Filtrer again would close it or no-op — never bootstrap while open.
+ *
+ * IMPORTANT: Boulanger keeps Afficher / Famille / Marque nodes in the DOM while
+ * the popin is closed (often inViewport=false or zero rect). Counting those as
+ * "open" skipped Filtrer and the agent asked about Beko (sid jvytyk / uwpfuc).
  */
 function isFilterPanelOpen(elements = []) {
   const list = Array.isArray(elements) ? elements : [];
   return list.some((el) => {
+    if (!el || el.hidden === true) return false;
+    if (el.inViewport === false) return false;
+    const rect = el.rect;
+    if (
+      rect &&
+      typeof rect.width === 'number' &&
+      typeof rect.height === 'number' &&
+      (rect.width <= 0 || rect.height <= 0)
+    ) {
+      return false;
+    }
     const text = normalizeIdentifier(elementText(el));
     if (!text) return false;
     return (
@@ -604,14 +730,175 @@ function findFilterButton(elements = []) {
   let bestScore = 0;
   for (const el of list) {
     if (!el || el.disabled) continue;
+    if (el.ref == null) continue;
     if (isProductLink(el)) continue;
     const text = normalizeIdentifier(elementText(el));
-    if (!text) continue;
+    const id = String(el.id || '').toLowerCase();
+    const cls = String(el.className || '').toLowerCase();
+    if (!text && !id) continue;
     let score = 0;
-    if (FILTER_BUTTON_RE.test(text)) score += 5;
+    if (id === 'filterbtn' || /js-open-facet-popin|button--filter/.test(cls)) {
+      score += 8;
+    }
+    if (text && FILTER_BUTTON_RE.test(text)) score += 5;
+    // Exact « Filtrer » chrome — not « Filtrer par Prix… » facet labels.
+    if (text && /^\s*filtr(er|e)?\s*$/.test(text)) score += 3;
+    if (text && /\bfiltrer?\s+par\b/.test(text)) score -= 4;
     const tag = String(el.tag || '').toLowerCase();
-    if (tag === 'button' || el.role === 'button') score += 1;
-    // Boulanger's filter button is prominent and likely in viewport
+    if (tag === 'button' || tag === 'bl-button' || el.role === 'button') score += 1;
+    if (el.inViewport !== false) score += 1;
+    if (score > bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+  return bestScore >= 5 ? best : null;
+}
+
+const MARQUE_OPENER_RE = /\b(marque|brand|fabricant|vendeur)\b/;
+
+function brandMatches(elementTextNorm, brandNorm) {
+  if (!elementTextNorm || !brandNorm) return false;
+  if (elementTextNorm === brandNorm) return true;
+  // Whole-token match so "bosch" does not hit "boschmann" via loose includes alone —
+  // still allow "bako (12)" style facet labels.
+  const escaped = brandNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|\\b)${escaped}(?:\\b|\\s|\\(|$)`).test(elementTextNorm);
+}
+
+function findBrandOption(elements = [], brand, { allowClosed = false } = {}) {
+  const brandNorm = normalizeIdentifier(brand);
+  if (!brandNorm) return null;
+  const list = Array.isArray(elements) ? elements : [];
+  let best = null;
+  let bestScore = 0;
+  for (const el of list) {
+    if (!el || el.disabled) continue;
+    if (el.ref == null) continue;
+    if (!allowClosed && isClosedDetailsContent(el)) continue;
+    if (isProductLink(el)) continue;
+    const text = normalizeIdentifier(elementText(el));
+    if (!text || !brandMatches(text, brandNorm)) continue;
+    // Skip the Marque accordion title itself.
+    if (/^\s*(marque|brand|fabricant)\s*$/.test(text)) continue;
+    if (MARQUE_OPENER_RE.test(text) && text.length <= brandNorm.length + 10) {
+      if (!brandMatches(text, brandNorm)) continue;
+    }
+    const role = String(el.role || '').toLowerCase();
+    const tag = String(el.tag || '').toLowerCase();
+    const cls = String(el.className || '').toLowerCase();
+    let score = 4;
+    if (role === 'checkbox' || role === 'radio' || role === 'option' || role === 'menuitem') {
+      score += 4;
+    }
+    if (tag === 'input' && /checkbox|radio/.test(String(el.type || ''))) score += 4;
+    if (/facets-items__link|facets-items__item|facets-items__label/.test(cls)) score += 3;
+    if (tag === 'label' || tag === 'li' || tag === 'div' || tag === 'span' || tag === 'button') {
+      score += 1;
+    }
+    if (/\bfiltr/.test(text) && !brandMatches(text, brandNorm)) continue;
+    // Prefer short facet rows ("BEKO (2)") over long product titles.
+    if (text.length <= brandNorm.length + 12) score += 2;
+    if (text.length > 48) score -= 3;
+    const checked = String(el.ariaChecked ?? el.checked ?? '').toLowerCase();
+    if (checked === 'false') score += 2;
+    if (checked === 'true') score -= 4;
+    if (el.inViewport !== false) score += 1;
+    if (score > bestScore) {
+      bestScore = score;
+      best = el;
+    }
+  }
+  return bestScore >= 5 ? best : null;
+}
+
+function elementHasOnScreenBox(el) {
+  if (!el) return false;
+  if (el.inViewport === false) return false;
+  if (el.hidden === true) return false;
+  // Closed accordion content is stamped but not clickable yet.
+  if (isClosedDetailsContent(el)) return false;
+  const rect = el.rect;
+  if (
+    rect &&
+    typeof rect.width === 'number' &&
+    typeof rect.height === 'number' &&
+    (rect.width <= 0 || rect.height <= 0)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isRequestedBrandSelected(elements = [], brand) {
+  const brandNorm = normalizeIdentifier(brand);
+  if (!brandNorm) return false;
+  const list = Array.isArray(elements) ? elements : [];
+  return list.some((el) => {
+    if (!el) return false;
+    const text = normalizeIdentifier(elementText(el));
+    if (!text || !brandMatches(text, brandNorm)) return false;
+    const role = String(el.role || '').toLowerCase();
+    const type = String(el.type || '').toLowerCase();
+    if (role !== 'checkbox' && role !== 'radio' && type !== 'checkbox' && type !== 'radio') {
+      return false;
+    }
+    return String(el.ariaChecked ?? el.checked ?? '').toLowerCase() === 'true';
+  });
+}
+
+function urlAlreadyHasBrand(url, brand) {
+  const brandNorm = normalizeIdentifier(brand);
+  if (!brandNorm || brandNorm.length < 2) return false;
+  const u = normalizeIdentifier(String(url || ''));
+  if (!u) return false;
+  const escaped = brandNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`[?&/=]${escaped}(?:&|$|%|/)`, 'i').test(String(url || '')) ||
+    u.includes(brandNorm);
+}
+
+function findMarqueOpener(elements = [], brand = '') {
+  const list = Array.isArray(elements) ? elements : [];
+  const brandNorm = normalizeIdentifier(brand);
+  // Prefer opener when brand option is trapped in closed details.
+  if (brandNorm) {
+    const hidden = list.find((el) => {
+      if (!el || !isClosedDetailsContent(el) || el.disabled) return false;
+      const text = normalizeIdentifier(elementText(el));
+      return !!(text && brandMatches(text, brandNorm));
+    });
+    if (hidden) {
+      const detailsLabel = normalizeIdentifier(hidden.detailsLabel || '');
+      const opener = list.find((el) => {
+        if (!el || el.disabled) return false;
+        if (isClosedDetailsContent(el) && String(el.tag || '').toLowerCase() !== 'summary') {
+          return false;
+        }
+        const text = normalizeIdentifier(elementText(el));
+        if (!text) return false;
+        if (detailsLabel && text === detailsLabel) return true;
+        return (
+          String(el.tag || '').toLowerCase() === 'summary' && MARQUE_OPENER_RE.test(text)
+        );
+      });
+      if (opener) return opener;
+    }
+  }
+
+  let best = null;
+  let bestScore = 0;
+  for (const el of list) {
+    if (!el || el.disabled) continue;
+    if (isProductLink(el)) continue;
+    const text = normalizeIdentifier(elementText(el));
+    if (!text || !MARQUE_OPENER_RE.test(text)) continue;
+    // Exact-ish "Marque" chrome, not "marque Bako" option rows.
+    if (brandNorm && brandMatches(text, brandNorm) && text !== 'marque') continue;
+    const tag = String(el.tag || '').toLowerCase();
+    let score = 0;
+    if (/^\s*marque\s*$/.test(text) || /^\s*brand\s*$/.test(text)) score += 6;
+    else if (MARQUE_OPENER_RE.test(text) && text.length < 24) score += 4;
+    if (tag === 'summary' || tag === 'button' || el.role === 'button') score += 2;
     if (el.inViewport !== false) score += 1;
     if (score > bestScore) {
       bestScore = score;
@@ -709,10 +996,18 @@ function suggestShoppingAction({
   // BOTH DIRECTIONS. Only cheapest-first was read here, so « trie par prix
   // décroissant » produced nothing local and fell through to the planner — which
   // clicked a product card believing it was the sort control.
+  const sortFromInput = detectPriceSortIntent(userInput || '');
   const sortDirection =
-    detectPriceSortIntent(userInput || '') ||
+    sortFromInput ||
     detectPriceSortIntent(parameters.tri || '') ||
     detectPriceSortIntent(parameters.sort || '');
+
+  const brandFromInput = detectBrandFilterIntent(userInput || '');
+  const brand =
+    brandFromInput ||
+    (typeof parameters.marque === 'string' && parameters.marque.trim()) ||
+    (typeof parameters.brand === 'string' && parameters.brand.trim()) ||
+    '';
 
   const task = String(taskDescription || '');
   const shoppingShaped =
@@ -721,12 +1016,23 @@ function suggestShoppingAction({
   const directoryShaped = DIRECTORY_TASKS.has(task);
   const onResults = looksLikeResultsUrl(pageUrl) || !!searchSubmitted;
 
-  // 1) Sort — only once on a results page (never on the homepage chrome).
-  if (sortDirection && onResults) {
-    const openedSort = historyOpenedSortContainer(history);
+  // Follow-up « aussi marque X » must not re-run sort when the listing is
+  // already sorted, or when this turn is brand-only.
+  const sortAlreadyOnUrl =
+    !!(sortDirection && urlAlreadyHasRequestedSort(pageUrl, sortDirection));
+  const skipSortForBrandFollowUp = !!(brandFromInput && !sortFromInput);
+  const runSort = !!(sortDirection && onResults && !sortAlreadyOnUrl && !skipSortForBrandFollowUp);
 
-    // Sort radio already checked → apply sticky « Afficher les N résultats ».
-    if (isRequestedSortSelected(elements, sortDirection)) {
+  // 1) Sort — only once on a results page (never on the homepage chrome).
+  if (runSort) {
+    const openedSort = historyOpenedSortContainer(history);
+    const sortReady =
+      isRequestedSortSelected(elements, sortDirection) ||
+      facetChipShowsSort(elements, sortDirection) ||
+      historyChoseSortOption(history, elements, sortDirection);
+
+    // Sort chosen (or we already clicked the option) → Afficher les N résultats.
+    if (sortReady) {
       const applyButton = findApplyFilterButton(elements);
       if (applyButton && notAvoided(applyButton)) {
         return {
@@ -737,17 +1043,40 @@ function suggestShoppingAction({
           source: 'shopping_heuristic',
         };
       }
-      // Sort is done; do not re-open Trier par / re-click the radio.
-      return null;
+      // Selected but Afficher missing/covered — do not re-click the radio.
+      if (isRequestedSortSelected(elements, sortDirection)) {
+        return null;
+      }
+    }
+
+    // BOULANGER: facet sort chrome (Trier par / radios) stays in the DOM with
+    // 0×0 rects while the filter popin is closed. Clicking them yields a false
+    // opened_container then ask (sid ve0isr). Open Filtrer first.
+    if (!isFilterPanelOpen(elements)) {
+      const filterButton = findFilterButton(elements);
+      if (filterButton && notAvoided(filterButton)) {
+        return {
+          type: 'click',
+          ref: String(filterButton.ref),
+          why: 'Ouvrir le panneau de filtres (contient le tri)',
+          confidence: 0.9,
+          source: 'shopping_heuristic',
+        };
+      }
     }
 
     // FIRST: click the stamped sort radio even if parent <details> looks closed.
     // Actuator opens closed details (opened_container) before selecting — sid 1t28vd
     // looped on "Ouvrir Trier par" while ref 16 was already stamped.
+    // Skip re-click when we already chose this option (next step is Afficher).
     const radio = findVisiblePriceSortRadio(elements, sortDirection, {
       allowClosed: true,
     });
-    if (radio && notAvoided(radio)) {
+    if (
+      radio &&
+      notAvoided(radio) &&
+      !historyChoseSortOption(history, elements, sortDirection)
+    ) {
       return {
         type: 'click',
         ref: String(radio.ref),
@@ -875,6 +1204,107 @@ function suggestShoppingAction({
           source: 'shopping_heuristic',
         };
       }
+    }
+  }
+
+  // 1b) Brand / marque facet — stay on results: Filtrer → Marque → brand → Afficher.
+  if (brand && onResults && !urlAlreadyHasBrand(pageUrl, brand)) {
+    const brandOption = findBrandOption(elements, brand, { allowClosed: true });
+    const brandNorm = normalizeIdentifier(brand);
+    const historyChoseBrand = (history || []).some((step) => {
+      if (!step || step.type !== 'click' || step.ok === false || step.ref == null) {
+        return false;
+      }
+      if (brandOption && String(step.ref) === String(brandOption.ref)) return true;
+      // Ref may change after re-stamp — match any prior click on a brand-like node.
+      const prev = (elements || []).find((el) => el && String(el.ref) === String(step.ref));
+      if (!prev) return false;
+      const t = normalizeIdentifier(elementText(prev));
+      return !!(t && brandMatches(t, brandNorm));
+    });
+
+    if (isRequestedBrandSelected(elements, brand) || historyChoseBrand) {
+      const applyButton = findApplyFilterButton(elements);
+      if (applyButton && notAvoided(applyButton)) {
+        return {
+          type: 'click',
+          ref: String(applyButton.ref),
+          why: 'Afficher les résultats filtrés',
+          confidence: 0.97,
+          source: 'shopping_heuristic',
+        };
+      }
+      if (isRequestedBrandSelected(elements, brand)) {
+        return null;
+      }
+    }
+
+    // Open Filtrer first when the sheet is closed (same page — never navigate away).
+    if (!isFilterPanelOpen(elements)) {
+      const filterButton = findFilterButton(elements);
+      if (filterButton && notAvoided(filterButton)) {
+        return {
+          type: 'click',
+          ref: String(filterButton.ref),
+          why: 'Ouvrir le panneau de filtres (contient la marque)',
+          confidence: 0.9,
+          source: 'shopping_heuristic',
+        };
+      }
+    }
+
+    const brandOnScreen = !!(brandOption && elementHasOnScreenBox(brandOption));
+    const marqueOpener = findMarqueOpener(elements, brand);
+    const alreadyTriedMarque = (history || []).some(
+      (step) =>
+        step &&
+        step.type === 'click' &&
+        marqueOpener &&
+        String(step.ref) === String(marqueOpener.ref) &&
+        step.effect === 'opened_container'
+    );
+
+    // Brand row not visible yet → open Marque accordion (checkbox / list lives inside).
+    if (
+      !brandOnScreen &&
+      marqueOpener &&
+      notAvoided(marqueOpener) &&
+      !alreadyTriedMarque
+    ) {
+      return {
+        type: 'click',
+        ref: String(marqueOpener.ref),
+        why: 'Ouvrir le filtre Marque',
+        confidence: 0.92,
+        source: 'shopping_heuristic',
+      };
+    }
+
+    // Choose the brand (checkbox, radio, list option, facet link, …).
+    if (brandOption && notAvoided(brandOption) && !historyChoseBrand) {
+      return {
+        type: 'click',
+        ref: String(brandOption.ref),
+        why: `Choisir la marque « ${brand} »`,
+        confidence: 0.97,
+        source: 'shopping_heuristic',
+      };
+    }
+
+    // Panel open, still no option stamped — keep trying Marque once.
+    if (
+      isFilterPanelOpen(elements) &&
+      marqueOpener &&
+      notAvoided(marqueOpener) &&
+      !alreadyTriedMarque
+    ) {
+      return {
+        type: 'click',
+        ref: String(marqueOpener.ref),
+        why: 'Ouvrir le filtre Marque',
+        confidence: 0.88,
+        source: 'shopping_heuristic',
+      };
     }
   }
 
@@ -1047,6 +1477,9 @@ function normalizeShoppingFollowUp(text) {
   if (!out) return out;
   out = out.replace(/\bcouteaux\b/gi, 'coûteux');
   out = out.replace(/\bcouteux\b/gi, 'coûteux');
+  // Common STT / typo: flitrer → filtrer (still keep « marque X » detectable).
+  out = out.replace(/\bflitrer?\b/gi, 'filtrer');
+  out = out.replace(/\bflitre[rs]?\b/gi, 'filtre');
   return out;
 }
 
@@ -1089,6 +1522,8 @@ function markSearchProgress(action, result, snapshot = null) {
 module.exports = {
   detectCheapestIntent,
   detectPriceSortIntent,
+  detectBrandFilterIntent,
+  urlAlreadyHasRequestedSort,
   findSearchField,
   findSearchSubmit,
   findCheapestSortControl,
@@ -1098,7 +1533,10 @@ module.exports = {
   findVisiblePriceSortRadio,
   findClosedSortDetailsOpener,
   findApplyFilterButton,
+  findBrandOption,
+  findMarqueOpener,
   isRequestedSortSelected,
+  isRequestedBrandSelected,
   isFilterPanelOpen,
   isProductLink,
   suggestShoppingAction,

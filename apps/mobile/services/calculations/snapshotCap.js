@@ -36,6 +36,10 @@ const SEARCH_RE = /recherch|search|chercher|query|\bq\b/i;
 const APPLY_FILTER_RE =
   /\b(afficher|voir)\s+(les?\s+)?\d+\s+r[eé]sultats?\b|\bappliquer\b|\bapply\b|\bshow\s+\d+\s+results?\b/i;
 
+/** Facet accordion titles (Marque / Trier) and checkbox rows — keep for filter follow-ups. */
+const FACET_FACET_RE = /^\s*(marque|brand|trier\s+par)\s*$/i;
+const FACET_OPTION_ROLE = /^(checkbox|radio|option)$/i;
+
 /** Page furniture: real links that are never the answer to a task. */
 const CHROME_RE =
   /cookie|mentions? l[ée]gale|privacy|conditions? d|newsletter|plan du site|accessibilit/i;
@@ -68,6 +72,15 @@ function elementPlanScore(el) {
     score += 55;
   }
   if (tag === 'bl-button' && APPLY_FILTER_RE.test(text)) score += 10;
+
+  // Facet sheet: Marque / Trier par openers and checkbox options.
+  const labelOnly = String(el.label || el.name || '').trim();
+  if (FACET_FACET_RE.test(labelOnly) || (String(el.tag || '').toLowerCase() === 'summary' && /marque|trier/i.test(labelOnly))) {
+    score += 40;
+  }
+  if (FACET_OPTION_ROLE.test(String(el.role || '')) && labelOnly.length > 0 && labelOnly.length < 40) {
+    score += 25;
+  }
 
   // Fields and buttons are how a page is operated; links are how it is read.
   if (el.tag === 'input' || el.tag === 'textarea' || el.tag === 'select') score += 25;

@@ -6,6 +6,8 @@ const assert = require('assert');
 const {
   detectCheapestIntent,
   detectPriceSortIntent,
+  detectBrandFilterIntent,
+  urlAlreadyHasRequestedSort,
   findSearchField,
   findCheapestSortControl,
   findSearchSubmit,
@@ -30,6 +32,13 @@ check('moins couteaux means cheapest (typo)', () => {
 
 check('normalizeShoppingFollowUp fixes couteaux', () => {
   assert.ok(normalizeShoppingFollowUp('moins couteaux').includes('coûteux'));
+});
+
+check('normalizeShoppingFollowUp fixes flitrer typo', () => {
+  assert.strictEqual(
+    normalizeShoppingFollowUp('flitrer aussi selon marque beko'),
+    'filtrer aussi selon marque beko'
+  );
 });
 
 check('search field preferred over price filter', () => {
@@ -506,7 +515,8 @@ check('boulanger filter panel opens Trier par before hidden Prix croissant', () 
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
     userInput: 'cherche aspirateur trie par prix croissant',
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    // Non-Boulanger host: facet UI path (Boulanger uses URL sort shortcut).
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 2,
   });
@@ -525,7 +535,7 @@ check('boulanger clicks Prix croissant once Trier par options are open', () => {
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
     userInput: 'trie par prix croissant',
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 3,
   });
@@ -542,7 +552,7 @@ check('heuristic skips covered sort refs', () => {
       { ref: '15', tag: 'span', label: 'Prix croissant' },
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     avoidRefs: ['11'],
     steps: 3,
@@ -559,7 +569,7 @@ check('boulanger singular Famille de produit still opens Trier par', () => {
       { ref: '15', tag: 'button', label: 'Filtrer par Prix croissant' },
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 2,
   });
@@ -575,7 +585,7 @@ check('Filtrer par Prix croissant is never treated as the sort control', () => {
       { ref: '15', tag: 'button', label: 'Filtrer par Prix croissant' },
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 2,
   });
@@ -592,7 +602,7 @@ check('does not click Filtrer when filter panel is already open', () => {
       // No Trier par stamped — still must not re-click Filtrer.
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 2,
   });
@@ -624,7 +634,7 @@ check('boulanger radiogroup clicks Prix croissant not Pertinence', () => {
       },
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 2,
   });
@@ -671,7 +681,7 @@ check('closed details radios open Trier par summary first', () => {
       },
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 2,
   });
@@ -722,7 +732,7 @@ check('stamped Prix croissant wins over re-opening Trier par (sid 1t28vd)', () =
       },
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 2,
     history: [
@@ -767,7 +777,7 @@ check('after Trier par is open, click Prix croissant radio not re-open', () => {
       },
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 3,
   });
@@ -815,7 +825,7 @@ check('visually open radios still win when detailsOpen flag lags false', () => {
       },
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 3,
     history: [
@@ -865,7 +875,7 @@ check('after Prix croissant selected, click Afficher les N résultats', () => {
       },
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 4,
     history: [
@@ -877,6 +887,43 @@ check('after Prix croissant selected, click Afficher les N résultats', () => {
   assert.strictEqual(String(action.ref), '22');
   assert.ok(/afficher|resultats/i.test(action.why), action.why);
   assert.notStrictEqual(String(action.ref), '16');
+});
+
+check('after Prix croissant click, Afficher even if aria-checked still false', () => {
+  // Live miss: radio click ok but aria stays false → never pressed Afficher.
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '10', tag: 'summary', label: 'Famille de produits', inViewport: true },
+      {
+        ref: '16',
+        tag: 'div',
+        role: 'radio',
+        label: 'Prix croissant',
+        ariaChecked: 'false',
+        className: 'facets-items__link facets-items__link--sort',
+        inViewport: true,
+        rect: { x: 33, y: 213, width: 328, height: 26 },
+      },
+      {
+        ref: '109',
+        tag: 'bl-button',
+        label: 'Afficher les 842 résultats',
+        className: 'facets-popin__btn-search',
+        inViewport: true,
+        rect: { x: 16, y: 515, width: 363, height: 48 },
+      },
+    ],
+    parameters: { query: 'aspirateur', sort: 'prix croissant' },
+    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    searchSubmitted: true,
+    steps: 4,
+    history: [
+      { type: 'click', ref: '16', ok: true, changed: false, effect: 'no_effect' },
+    ],
+  });
+  assert.ok(action);
+  assert.strictEqual(String(action.ref), '109', action && action.why);
+  assert.ok(/afficher/i.test(action.why || ''), action.why);
 });
 
 check('pertinence is not classified as a sort menu opener', () => {
@@ -891,12 +938,537 @@ check('pertinence is not classified as a sort menu opener', () => {
       },
     ],
     parameters: { query: 'aspirateur', sort: 'prix croissant' },
-    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
     searchSubmitted: true,
     steps: 2,
   });
   assert.ok(!action || !/menu de tri/i.test(action.why || ''), action && action.why);
   assert.ok(!action || String(action.ref) !== '13' || !/ouvrir/i.test(action.why || ''));
+});
+
+check('detectBrandFilterIntent extracts marque / brand names', () => {
+  assert.strictEqual(detectBrandFilterIntent('filtrer aussi selon marque Bako'), 'Bako');
+  assert.strictEqual(detectBrandFilterIntent('filtre par marque Samsung'), 'Samsung');
+  assert.strictEqual(detectBrandFilterIntent('marque Dyson'), 'Dyson');
+  assert.strictEqual(detectBrandFilterIntent('brand Bosch'), 'Bosch');
+  assert.strictEqual(detectBrandFilterIntent('trie par prix croissant'), null);
+  assert.strictEqual(detectBrandFilterIntent('cherche aspirateur'), null);
+});
+
+check('urlAlreadyHasRequestedSort reads Boulanger sorting query', () => {
+  assert.strictEqual(
+    urlAlreadyHasRequestedSort(
+      'https://www.boulanger.com/resultats?tr=aspirateur&sorting_price_f905=asc',
+      'asc'
+    ),
+    true
+  );
+  assert.strictEqual(
+    urlAlreadyHasRequestedSort(
+      'https://www.boulanger.com/resultats?tr=aspirateur&sorting_price_f905=asc',
+      'desc'
+    ),
+    false
+  );
+  assert.strictEqual(
+    urlAlreadyHasRequestedSort('https://www.boulanger.com/resultats?tr=aspirateur', 'asc'),
+    false
+  );
+});
+
+check('boulanger sort opens Filtrer when panel closed (sid qdej1d)', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '10', tag: 'button', label: 'Filtrer', id: 'filterBtn', inViewport: true },
+      {
+        ref: '13',
+        tag: 'summary',
+        label: 'Trier par',
+        inViewport: true,
+        rect: { x: 33, y: 123, width: 328, height: 31 },
+      },
+      {
+        ref: '16',
+        tag: 'div',
+        role: 'radio',
+        label: 'Prix croissant',
+        ariaChecked: 'false',
+        inViewport: true,
+        rect: { x: 33, y: 213, width: 328, height: 26 },
+      },
+      {
+        ref: '109',
+        tag: 'bl-button',
+        label: 'Afficher les 842 résultats',
+        className: 'facets-popin__btn-search',
+        inViewport: true,
+        rect: { x: 16, y: 515, width: 363, height: 48 },
+      },
+    ],
+    parameters: { query: 'aspirateur', sort: 'prix croissant' },
+    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    searchSubmitted: true,
+    steps: 5,
+  });
+  assert.ok(action);
+  // Panel open (Afficher on-screen) → click Prix croissant, not navigate-away.
+  assert.strictEqual(action.type, 'click', action && action.why);
+  assert.strictEqual(String(action.ref), '16', action && action.why);
+});
+
+check('follow-up marque skips re-sort when URL already sorted', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '10', tag: 'button', label: 'Filtrer', id: 'filterBtn' },
+      { ref: '20', tag: 'button', label: 'Prix croissant' },
+    ],
+    parameters: { query: 'aspirateur', sort: 'asc', tri: 'prix croissant' },
+    userInput: 'filtrer aussi selon marque Bako',
+    pageUrl:
+      'https://www.boulanger.com/resultats?tr=aspirateur&sorting_price_f905=asc',
+    searchSubmitted: true,
+    steps: 5,
+  });
+  assert.ok(action);
+  assert.strictEqual(String(action.ref), '10');
+  assert.ok(/filtre|marque/i.test(action.why), action.why);
+  assert.ok(!/prix croissant|trier/i.test(action.why), action.why);
+});
+
+check('brand heuristic clicks stamped Bako then Afficher', () => {
+  const select = suggestShoppingAction({
+    elements: [
+      { ref: '10', tag: 'summary', label: 'Marque', detailsOpen: true },
+      {
+        ref: '40',
+        tag: 'div',
+        role: 'checkbox',
+        label: 'Bako',
+        ariaChecked: 'false',
+        inViewport: true,
+      },
+      {
+        ref: '50',
+        tag: 'div',
+        role: 'checkbox',
+        label: 'Dyson',
+        ariaChecked: 'false',
+      },
+      {
+        ref: '116',
+        tag: 'bl-button',
+        label: 'Afficher les 42 résultats',
+        className: 'facets-popin__btn-search',
+      },
+    ],
+    parameters: { query: 'aspirateur', marque: 'Bako' },
+    userInput: 'filtrer aussi selon marque Bako',
+    pageUrl:
+      'https://www.boulanger.com/resultats?tr=aspirateur&sorting_price_f905=asc',
+    searchSubmitted: true,
+    steps: 6,
+  });
+  assert.ok(select);
+  assert.strictEqual(String(select.ref), '40');
+  assert.ok(/bako/i.test(select.why), select.why);
+
+  const apply = suggestShoppingAction({
+    elements: [
+      { ref: '10', tag: 'summary', label: 'Marque', detailsOpen: true },
+      {
+        ref: '40',
+        tag: 'div',
+        role: 'checkbox',
+        label: 'Bako',
+        ariaChecked: 'true',
+        inViewport: true,
+      },
+      {
+        ref: '116',
+        tag: 'bl-button',
+        label: 'Afficher les 12 résultats',
+        className: 'facets-popin__btn-search',
+      },
+    ],
+    parameters: { query: 'aspirateur', marque: 'Bako' },
+    pageUrl:
+      'https://www.boulanger.com/resultats?tr=aspirateur&sorting_price_f905=asc',
+    searchSubmitted: true,
+    steps: 7,
+    history: [{ type: 'click', ref: '40', ok: true, changed: true }],
+  });
+  assert.ok(apply);
+  assert.strictEqual(String(apply.ref), '116');
+  assert.ok(/afficher|resultats/i.test(apply.why), apply.why);
+});
+
+check('brand heuristic opens Marque accordion when option is closed', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      {
+        ref: '12',
+        tag: 'summary',
+        label: 'Marque',
+        detailsOpen: false,
+        inViewport: true,
+      },
+      {
+        ref: '40',
+        tag: 'div',
+        role: 'checkbox',
+        label: 'Bako',
+        ariaChecked: 'false',
+        insideClosedDetails: true,
+        detailsOpen: false,
+        detailsLabel: 'Marque',
+      },
+      {
+        ref: '116',
+        tag: 'bl-button',
+        label: 'Afficher les 842 résultats',
+      },
+    ],
+    parameters: { marque: 'Bako' },
+    pageUrl: 'https://www.boulanger.com/resultats?tr=aspirateur&sorting_price_f905=asc',
+    searchSubmitted: true,
+    steps: 6,
+  });
+  assert.ok(action);
+  // Closed brand row → open Marque first (Filtrer → Marque → brand).
+  assert.strictEqual(String(action.ref), '12', action && action.why);
+  assert.ok(/marque/i.test(action.why || ''), action.why);
+});
+
+check('brand follow-up on sorted page: Filtrer then Marque then brand then Afficher', () => {
+  const base = {
+    parameters: { marque: 'BEKO' },
+    userInput: 'filtrer aussi selon marque BEKO',
+    pageUrl:
+      'https://www.boulanger.com/resultats?tr=aspirateur&sorting_price_f905=asc',
+    searchSubmitted: true,
+  };
+
+  const openFilter = suggestShoppingAction({
+    ...base,
+    steps: 0,
+    elements: [
+      { ref: '10', tag: 'button', label: 'Filtrer', id: 'filterBtn', inViewport: true },
+      {
+        ref: '45',
+        tag: 'summary',
+        label: 'Marque',
+        inViewport: false,
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+      },
+      {
+        ref: '50',
+        tag: 'div',
+        role: 'checkbox',
+        label: 'BEKO (2)',
+        ariaChecked: 'false',
+        insideClosedDetails: true,
+        detailsOpen: false,
+        detailsLabel: 'Marque',
+        inViewport: false,
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+      },
+    ],
+  });
+  assert.ok(openFilter);
+  assert.strictEqual(String(openFilter.ref), '10', openFilter && openFilter.why);
+
+  const openMarque = suggestShoppingAction({
+    ...base,
+    steps: 1,
+    history: [{ type: 'click', ref: '10', ok: true, changed: true }],
+    elements: [
+      { ref: '10', tag: 'button', label: 'Filtrer', id: 'filterBtn', inViewport: true },
+      {
+        ref: '12',
+        tag: 'h2',
+        label: 'Famille de produits',
+        inViewport: true,
+        rect: { x: 16, y: 80, width: 300, height: 40 },
+      },
+      {
+        ref: '45',
+        tag: 'summary',
+        label: 'Marque',
+        detailsOpen: false,
+        inViewport: true,
+        rect: { x: 33, y: 200, width: 328, height: 31 },
+      },
+      {
+        ref: '50',
+        tag: 'div',
+        role: 'checkbox',
+        label: 'BEKO (2)',
+        ariaChecked: 'false',
+        insideClosedDetails: true,
+        detailsOpen: false,
+        detailsLabel: 'Marque',
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+      },
+      {
+        ref: '109',
+        tag: 'bl-button',
+        label: 'Afficher les 842 résultats',
+        className: 'facets-popin__btn-search',
+        inViewport: true,
+        rect: { x: 16, y: 515, width: 363, height: 48 },
+      },
+    ],
+  });
+  assert.ok(openMarque);
+  assert.strictEqual(String(openMarque.ref), '45', openMarque && openMarque.why);
+
+  const pickBrand = suggestShoppingAction({
+    ...base,
+    steps: 2,
+    history: [
+      { type: 'click', ref: '10', ok: true, changed: true },
+      { type: 'click', ref: '45', ok: true, effect: 'opened_container' },
+    ],
+    elements: [
+      {
+        ref: '45',
+        tag: 'summary',
+        label: 'Marque',
+        detailsOpen: true,
+        inViewport: true,
+      },
+      {
+        ref: '50',
+        tag: 'div',
+        role: 'checkbox',
+        label: 'BEKO (2)',
+        ariaChecked: 'false',
+        className: 'facets-items__link',
+        inViewport: true,
+        rect: { x: 33, y: 240, width: 328, height: 26 },
+      },
+      {
+        ref: '51',
+        tag: 'div',
+        role: 'option',
+        label: 'Dyson (10)',
+        inViewport: true,
+      },
+      {
+        ref: '109',
+        tag: 'bl-button',
+        label: 'Afficher les 2 résultats',
+        className: 'facets-popin__btn-search',
+        inViewport: true,
+        rect: { x: 16, y: 515, width: 363, height: 48 },
+      },
+    ],
+  });
+  assert.ok(pickBrand);
+  assert.strictEqual(String(pickBrand.ref), '50', pickBrand && pickBrand.why);
+
+  const apply = suggestShoppingAction({
+    ...base,
+    steps: 3,
+    history: [
+      { type: 'click', ref: '10', ok: true, changed: true },
+      { type: 'click', ref: '45', ok: true, effect: 'opened_container' },
+      { type: 'click', ref: '50', ok: true, changed: false, effect: 'no_effect' },
+    ],
+    elements: [
+      {
+        ref: '50',
+        tag: 'div',
+        role: 'checkbox',
+        label: 'BEKO (2)',
+        ariaChecked: 'false',
+        inViewport: true,
+      },
+      {
+        ref: '109',
+        tag: 'bl-button',
+        label: 'Afficher les 2 résultats',
+        className: 'facets-popin__btn-search',
+        inViewport: true,
+        rect: { x: 16, y: 515, width: 363, height: 48 },
+      },
+    ],
+  });
+  assert.ok(apply);
+  assert.strictEqual(String(apply.ref), '109', apply && apply.why);
+});
+
+check('after silent Marque click, still retry brand/Marque (sid ys1mhj)', () => {
+  // Silent summary click used to set alreadyTriedMarque via no_effect and stall.
+  const action = suggestShoppingAction({
+    elements: [
+      {
+        ref: '45',
+        tag: 'summary',
+        label: 'Marque',
+        detailsOpen: false,
+        inViewport: true,
+      },
+      {
+        ref: '109',
+        tag: 'bl-button',
+        label: 'Afficher les 838 résultats',
+        className: 'facets-popin__btn-search',
+        inViewport: true,
+      },
+    ],
+    parameters: { marque: 'BEKO' },
+    pageUrl:
+      'https://www.boulanger.com/resultats?tr=aspirateur&sorting_price_f905=asc',
+    searchSubmitted: true,
+    steps: 2,
+    history: [
+      {
+        type: 'click',
+        ref: '45',
+        ok: true,
+        changed: false,
+        effect: 'no_effect',
+      },
+    ],
+  });
+  assert.ok(action);
+  assert.strictEqual(String(action.ref), '45', action && action.why);
+  assert.ok(/marque/i.test(action.why || ''), action.why);
+});
+
+check('brand follow-up opens Filtrer before covered Marque in closed popin (sid uwpfuc)', () => {
+  // Results page: Filtrer is visible. Facet DOM still has Marque/Beko stamped but
+  // covered (popin closed) — must NOT click those first or we get covered → ask.
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '10', tag: 'button', label: 'Filtrer', id: 'filterBtn', inViewport: true },
+      {
+        ref: '13',
+        tag: 'summary',
+        label: 'Marque',
+        detailsOpen: false,
+        inViewport: false,
+      },
+      {
+        ref: '40',
+        tag: 'div',
+        role: 'checkbox',
+        label: 'Beko',
+        ariaChecked: 'false',
+        insideClosedDetails: true,
+        detailsOpen: false,
+        detailsLabel: 'Marque',
+        inViewport: false,
+      },
+    ],
+    parameters: { query: 'aspirateur', marque: 'Beko', sort: 'asc' },
+    userInput: 'filtrer aussi selon marque Beko',
+    pageUrl:
+      'https://www.boulanger.com/resultats?tr=aspirateur&sorting_price_f905=asc',
+    searchSubmitted: true,
+    steps: 0,
+  });
+  assert.ok(action);
+  assert.strictEqual(String(action.ref), '10', action && action.why);
+  assert.ok(/filtre|marque/i.test(action.why), action.why);
+  assert.notStrictEqual(String(action.ref), '13');
+  assert.notStrictEqual(String(action.ref), '40');
+});
+
+check('hidden Afficher in closed popin must not block opening Filtrer (sid jvytyk)', () => {
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '10', tag: 'button', label: 'Filtrer', id: 'filterBtn', inViewport: true },
+      {
+        ref: '12',
+        tag: 'h2',
+        label: 'Famille de produits',
+        inViewport: false,
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+      },
+      {
+        ref: '116',
+        tag: 'bl-button',
+        label: 'Afficher les 842 résultats',
+        className: 'facets-popin__btn-search',
+        inViewport: false,
+        rect: { x: 16, y: 515, width: 0, height: 0 },
+      },
+      {
+        ref: '40',
+        tag: 'div',
+        role: 'checkbox',
+        label: 'Beko',
+        ariaChecked: 'false',
+        inViewport: false,
+      },
+    ],
+    parameters: { marque: 'Beko' },
+    userInput: 'filtrer aussi selon marque Beko',
+    pageUrl:
+      'https://www.boulanger.com/resultats?tr=aspirateur&sorting_price_f905=asc',
+    searchSubmitted: true,
+    steps: 0,
+  });
+  assert.ok(action);
+  assert.strictEqual(String(action.ref), '10', action && action.why);
+  assert.ok(/panneau de filtres/i.test(action.why), action.why);
+});
+
+check('zero-size Trier par must open Filtrer first (sid ve0isr)', () => {
+  // Filter popin closed: Trier par / Prix croissant stamped at 0×0. Must not
+  // click them (false opened_container → ask) — even after a prior false open.
+  const action = suggestShoppingAction({
+    elements: [
+      { ref: '10', tag: 'button', label: 'Filtrer', id: 'filterBtn', inViewport: true },
+      {
+        ref: '109',
+        tag: 'summary',
+        label: 'Trier par',
+        inViewport: false,
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+      },
+      {
+        ref: '114',
+        tag: 'div',
+        role: 'radio',
+        label: 'Prix croissant',
+        ariaChecked: 'false',
+        insideClosedDetails: true,
+        detailsOpen: false,
+        detailsLabel: 'Trier par',
+        inViewport: false,
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+      },
+      {
+        ref: '116',
+        tag: 'bl-button',
+        label: 'Afficher les 838 résultats',
+        className: 'facets-popin__btn-search',
+        inViewport: false,
+        rect: { x: 0, y: 0, width: 0, height: 0 },
+      },
+    ],
+    parameters: { query: 'aspirateur', sort: 'prix croissant' },
+    pageUrl: 'https://shop-test.example/resultats?tr=aspirateur',
+    searchSubmitted: true,
+    steps: 0,
+    history: [
+      {
+        type: 'click',
+        ref: '109',
+        ok: true,
+        changed: true,
+        effect: 'opened_container',
+      },
+    ],
+  });
+  assert.ok(action);
+  assert.strictEqual(String(action.ref), '10', action && action.why);
+  assert.ok(/filtre/i.test(action.why || ''), action.why);
+  assert.notStrictEqual(String(action.ref), '109');
+  assert.notStrictEqual(String(action.ref), '114');
 });
 
 console.log(`\n${checks} checks passed`);

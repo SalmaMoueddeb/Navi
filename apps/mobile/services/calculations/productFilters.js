@@ -133,7 +133,14 @@ function parseFilterCommand(text) {
     parts.push('note ≥ 4');
   }
 
-  if (!Object.keys(filters).length && !sort) {
+  // Brand / marque follow-ups belong on the live page (Boulanger Filtrer sheet),
+  // not this in-memory card re-sort. The vague « filtr… » fallback below used to
+  // turn « filtrer aussi selon marque Beko » into price_asc and leave the WebView
+  // untouched — user sees "Navi did nothing".
+  if (/\bmarque\b|\bbrand\b|\bfabricant\b/.test(raw)) {
+    if (!Object.keys(filters).length && !sort) return null;
+    // Keep price/rating ops if also present, but do not invent a default sort.
+  } else if (!Object.keys(filters).length && !sort) {
     if (/\bfiltr/.test(raw) || /\btri(er)?\b/.test(raw) || /\bmontre[- ]moi\b/.test(raw)) {
       // Vague filter ask — default to cheapest when results exist.
       sort = 'price_asc';
@@ -141,6 +148,10 @@ function parseFilterCommand(text) {
     } else {
       return null;
     }
+  }
+
+  if (!Object.keys(filters).length && !sort) {
+    return null;
   }
 
   return {

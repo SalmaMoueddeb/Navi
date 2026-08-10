@@ -36,6 +36,10 @@ const CMP_COVER_RE =
 const ACCORDION_COVER_RE =
   /\bdetails\b|\bsummary\b|accordion|facets?-items|collapse|expander|disclosure/i;
 
+/** Sticky site chrome covering Filtrer / CTAs (Boulanger header nav). */
+const STICKY_CHROME_COVER_RE =
+  /\bheader\b|\bnav\b|header__content|content-navigation|fixed-top|masthead|toolbar/i;
+
 const COVERED_ASK =
   'Un élément cache le lien. Fermez le bandeau cookies ou la pub, ou indiquez lequel cliquer.';
 
@@ -73,6 +77,21 @@ function looksLikeAccordionCover(result) {
     .filter(Boolean)
     .join(' ');
   return hay.length > 0 && ACCORDION_COVER_RE.test(hay);
+}
+
+/**
+ * Sticky header / nav chrome covering a CTA (Boulanger Filtrer under
+ * `div.header__content-navigation` — sid et9dl5).
+ */
+function looksLikeStickyChromeCover(result) {
+  const hay = [
+    result?.coveredBy,
+    result?.coveredBySelector,
+    result?.coveredByText,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return hay.length > 0 && STICKY_CHROME_COVER_RE.test(hay);
 }
 
 /**
@@ -219,6 +238,16 @@ function suggestRecovery(action, result, snapshot, context = {}) {
       }
     }
 
+    // Sticky header over Filtrer: scroll the CTA into a clear band, clear
+    // coveredRefs, retry — do NOT burn a vision turn or permanently avoid Filtrer.
+    if (looksLikeStickyChromeCover(result) && action?.ref && attemptCount < MAX_ATTEMPTS_BEFORE_ASKING + 1) {
+      return {
+        strategy: 'scroll_to_target',
+        ref: String(action.ref),
+        reason: 'covered_by_sticky_header',
+      };
+    }
+
     if (attemptCount < MAX_ATTEMPTS_BEFORE_ASKING) {
       return {
         strategy: 'use_vision',
@@ -278,6 +307,7 @@ module.exports = {
   MAX_ATTEMPTS_BEFORE_ASKING,
   looksLikeCmpCover,
   looksLikeAccordionCover,
+  looksLikeStickyChromeCover,
   resolveCovererRef,
   sameSiteHttpHref,
   COVERED_ASK,

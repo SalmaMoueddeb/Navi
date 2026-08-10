@@ -109,10 +109,13 @@ check('click opens closed details ancestor before hit-testing the target', () =>
   assert.ok(source.includes('function directSummary'));
   const idx = source.indexOf("case 'click'");
   assert.ok(idx > 0);
-  const block = source.slice(idx, idx + 3500);
+  const block = source.slice(idx, idx + 5000);
   assert.ok(block.includes('findClosedDetailsAncestor'));
   assert.ok(block.includes("opened_container"));
   assert.ok(block.includes('deferredTargetRef'));
+  // Zero-size summary (closed popin) must not fake opened_container (sid ve0isr).
+  assert.ok(block.includes('sumBox'), 'must measure summary box before open');
+  assert.ok(block.includes("not_visible"));
   // Must run before the covered failure path.
   const closedIdx = block.indexOf('findClosedDetailsAncestor');
   const coveredIdx = block.indexOf("result.error = 'covered'");
@@ -141,8 +144,48 @@ check('stamp reserves slots for Afficher les N résultats apply buttons', () => 
   assert.ok(source.includes('APPLY_STAMP_RESERVE') || source.includes('facets-popin__btn-search'));
   const stampFn = source.indexOf('function stamp()');
   assert.ok(stampFn > 0);
-  const stampBlock = source.slice(stampFn, stampFn + 800);
+  const stampBlock = source.slice(stampFn, stampFn + 900);
   assert.ok(stampBlock.includes('stampApplyFilterButtons'));
+  assert.ok(stampBlock.includes('stampFacetFilterControls'));
+});
+
+check('stampFacetFilterControls covers Marque / facet checkboxes', () => {
+  assert.ok(source.includes('function stampFacetFilterControls'));
+  assert.ok(/marque|brand/i.test(source.slice(source.indexOf('stampFacetFilterControls'))));
+});
+
+check('stampFilterOpenButtons covers Filtrer / filterBtn', () => {
+  assert.ok(source.includes('function stampFilterOpenButtons'));
+  assert.ok(source.includes('stampFilterOpenButtons(out, state)'));
+  assert.ok(/filterBtn|button--filter/.test(source));
+});
+
+check('click clears sticky header cover before giving up (sid et9dl5)', () => {
+  assert.ok(source.includes('function looksLikeStickyChrome'));
+  assert.ok(source.includes('function clearStickyCoverThenHit'));
+  const idx = source.indexOf("case 'click'");
+  assert.ok(idx > 0);
+  const block = source.slice(idx, idx + 9000);
+  assert.ok(block.includes('clearStickyCoverThenHit'));
+  assert.ok(block.includes('looksLikeStickyChrome'));
+});
+
+check('click scrolls overflow parents inside filter popin (sid szsot2)', () => {
+  assert.ok(source.includes('function scrollElementIntoClickView'));
+  const idx = source.indexOf("case 'click'");
+  assert.ok(idx > 0);
+  const block = source.slice(idx, idx + 6000);
+  assert.ok(block.includes('scrollElementIntoClickView'));
+  assert.ok(source.includes('facets-selected'));
+});
+
+check('facet Marque summary forces details.open when click is silent (sid ys1mhj)', () => {
+  const idx = source.indexOf("case 'click'");
+  assert.ok(idx > 0);
+  const block = source.slice(idx, idx + 12000);
+  assert.ok(/detailsBefore\.open\s*=\s*true/.test(block));
+  assert.ok(/marque\|brand\|trier/.test(block));
+  assert.ok(source.includes('inClosedDetails'));
 });
 
 check('click treats aria-checked flip on radio as changed', () => {
@@ -159,6 +202,31 @@ check('click treats aria-checked flip on radio as changed', () => {
       block.includes('facets-items__label'),
     'must strengthen radio / sort option activation'
   );
+});
+
+check('resolveRadioClickTarget prefers role=radio over parent LI', () => {
+  const start = source.indexOf('function resolveRadioClickTarget');
+  assert.ok(start > 0);
+  const block = source.slice(start, start + 1200);
+  assert.ok(/role === ['"]radio['"]/.test(block), 'must detect role=radio');
+  // Must not promote radios to LI (that caused no_effect on Boulanger).
+  assert.ok(
+    !/closest\(['"]li['"]\)/.test(block),
+    'must not promote radio click target to parent LI'
+  );
+  // Prefer the radio DIV itself (sid qdej1d) — label-first left aria-checked false.
+  assert.ok(
+    /if \(role === ['"]radio['"]\) return el/.test(block),
+    'must click role=radio host, not only the inner label'
+  );
+});
+
+check('radio click tries Space when aria-checked stays false', () => {
+  const idx = source.indexOf("case 'click'");
+  assert.ok(idx > 0);
+  const block = source.slice(idx, idx + 14000);
+  assert.ok(block.includes("code: 'Space'") || block.includes('code: "Space"'));
+  assert.ok(block.includes('KeyboardEvent'));
 });
 
 console.log(`\n${checks} checks passed`);

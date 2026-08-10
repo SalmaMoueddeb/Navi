@@ -229,7 +229,7 @@ function isStepComplete(goal, context) {
           step &&
           step.ok !== false &&
           step.type === 'click' &&
-          /prix\s*croissant|prix\s*decroissant|moins\s*cher|plus\s*cher|trier du /i.test(
+          /prix\s*croissant|prix\s*decroissant|moins\s*cher|plus\s*cher|trier du |choisir la marque|filtre marque|ouvrir le filtre marque/i.test(
             String(step.why || '')
           )
       );
