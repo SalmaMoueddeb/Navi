@@ -41,8 +41,8 @@ import {
   type VoiceConsent
 } from "~lib/storage"
 
-import "~style.css"
 import "~design-tokens.css"
+import "~style.css"
 
 // ============================================================================
 // TYPES & CONSTANTS

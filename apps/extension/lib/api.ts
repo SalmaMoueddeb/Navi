@@ -242,12 +242,13 @@ export async function syncCapabilities(
     title?: string
     main_content_text?: string
     headings?: string[]
-  }
+  },
+  source = "extension_autodetect"
 ) {
   return naviFetch("/api/v1/capabilities/sync", {
     method: "POST",
     body: {
-      source: "extension_autodetect",
+      source,
       capabilities,
       ...(page_extract ? { page_extract } : {})
     }
@@ -263,4 +264,74 @@ export async function respondAdaptation(profile_id: string, decision: "accepted"
     method: "POST",
     body: { profile_id, decision }
   })
+}
+
+export type AgentLiveStartResult = {
+  ok: boolean
+  session_id?: string
+  refused?: boolean
+  reason?: string
+  message?: string
+  error?: string
+}
+
+export async function startAgentLive(
+  task_description: string,
+  consent_token = "acknowledged"
+): Promise<AgentLiveStartResult> {
+  return naviFetch<AgentLiveStartResult>("/api/v1/agent-live/start", {
+    method: "POST",
+    body: { task_description, consent_token }
+  })
+}
+
+export async function stopAgentLive(session_id: string) {
+  return naviFetch(`/api/v1/agent-live/stop/${session_id}`, { method: "POST" })
+}
+
+export async function agentLiveStatus(session_id: string) {
+  return naviFetch<{ ok: boolean; status?: string; task?: string }>(
+    `/api/v1/agent-live/status/${session_id}`
+  )
+}
+
+/** SSE stream for a live-browser agent session. */
+export async function streamAgentLive(
+  session_id: string,
+  onEvent: (event: string, data: Record<string, unknown>) => void
+): Promise<void> {
+  const headers = await authHeaders(false)
+  const res = await fetch(`${API_URL}/api/v1/agent-live/stream/${session_id}`, { headers })
+  if (!res.ok || !res.body) {
+    const text = await res.text().catch(() => "")
+    throw new Error(`Agent live ${res.status}: ${text.slice(0, 180)}`)
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const chunks = buffer.split("\n\n")
+    buffer = chunks.pop() || ""
+    for (const chunk of chunks) {
+      const lines = chunk.split("\n")
+      let event = "message"
+      let data = ""
+      for (const line of lines) {
+        if (line.startsWith("event:")) event = line.slice(6).trim()
+        if (line.startsWith("data:")) data += line.slice(5).trim()
+      }
+      if (!data) continue
+      try {
+        onEvent(event, JSON.parse(data) as Record<string, unknown>)
+      } catch {
+        /* ignore */
+      }
+      if (event === "done") return
+    }
+  }
 }

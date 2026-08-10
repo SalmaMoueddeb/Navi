@@ -2,9 +2,9 @@
  * Navi Extension Design Tokens
  * Generated from ui-ux-pro-max design system
  * Date: 2026-08-10
+ *
+ * Fonts: Atkinson/Inter via system stack in --font-body (no @import — breaks Plasmo/Parcel bundle).
  */
-
-@import url('https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap');
 
 :root {
   /* ============================================

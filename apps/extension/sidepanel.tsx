@@ -1,12 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
+import { ProfileOnboarding } from "~components/ProfileOnboarding"
 import {
   confirmAndRun,
   runUserMessage,
   type ChatTurn,
   type PendingTask
 } from "~lib/agentLoop"
-import { fetchProfile, respondAdaptation, speakText, transcribeAudio } from "~lib/api"
+import {
+  agentLiveStatus,
+  fetchProfile,
+  respondAdaptation,
+  speakText,
+  startAgentLive,
+  stopAgentLive,
+  streamAgentLive,
+  transcribeAudio
+} from "~lib/api"
 import {
   clearAgentSession,
   ensureBrowsableTab,
@@ -20,17 +30,23 @@ import {
 } from "~lib/tabBridge"
 import {
   getAdaptationModePref,
+  getAgentLiveConsent,
+  getOnboardingDone,
   getVoiceConsent,
   setAdaptationModePref,
+  setAgentLiveConsent,
   setVoiceConsent,
   storage,
+  type AgentLiveConsent,
   type VoiceConsent
 } from "~lib/storage"
 
+import "~design-tokens.css"
 import "~style.css"
 
 type TabId = "chat" | "voice" | "adapt" | "agent"
 type StatusKind = "online" | "listening" | "thinking" | "speaking" | "acting"
+type AgentMode = "dom" | "live"
 
 const STOP_PHRASE = /^(stop|arrête|arrete|merci|ça suffit|ca suffit)\b/i
 const MAX_TURNS = 40
@@ -59,6 +75,16 @@ function SidePanel() {
     reason?: string
   } | null>(null)
   const [ttsMute, setTtsMute] = useState(false)
+  const [showOnboarding, setShowOnboarding] = useState(false)
+  const [onboardingDone, setOnboardingDone] = useState(true)
+  const [agentMode, setAgentMode] = useState<AgentMode>("dom")
+  const [liveConsent, setLiveConsent] = useState<AgentLiveConsent>("unknown")
+  const [liveTask, setLiveTask] = useState("")
+  const [liveSessionId, setLiveSessionId] = useState<string | null>(null)
+  const [liveRunning, setLiveRunning] = useState(false)
+  const [liveLog, setLiveLog] = useState<string[]>([])
+
+  const liveAbortRef = useRef(false)
 
   const mediaRef = useRef<MediaRecorder | null>(null)
   const chunksRef = useRef<Blob[]>([])
@@ -80,6 +106,13 @@ function SidePanel() {
       setConsent(await getVoiceConsent())
       setAdaptMode(await getAdaptationModePref())
       setTtsMute((await storage.get("navi_tts_mute")) === true)
+      setLiveConsent(await getAgentLiveConsent())
+      setOnboardingDone(await getOnboardingDone())
+      if ((await storage.get("navi_open_onboarding")) === true) {
+        await storage.remove("navi_open_onboarding")
+        setShowOnboarding(true)
+        setTab("adapt")
+      }
       const session = await loadAgentSession<{ turns?: ChatTurn[]; url?: string }>()
       if (session?.turns?.length) {
         setAgentLog((prev) => [
@@ -88,6 +121,31 @@ function SidePanel() {
         ])
       }
     })()
+
+    const onStorage = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      area: string
+    ) => {
+      if (area === "local" && changes.navi_open_onboarding?.newValue === true) {
+        void storage.remove("navi_open_onboarding")
+        setShowOnboarding(true)
+        setTab("adapt")
+      }
+    }
+    chrome.storage.onChanged.addListener(onStorage)
+
+    const onMsg = (message: { action?: string }) => {
+      if (message?.action === "NAVI_OPEN_ONBOARDING") {
+        setShowOnboarding(true)
+        setTab("adapt")
+      }
+    }
+    chrome.runtime.onMessage.addListener(onMsg)
+
+    return () => {
+      chrome.storage.onChanged.removeListener(onStorage)
+      chrome.runtime.onMessage.removeListener(onMsg)
+    }
   }, [])
 
   const refreshAdaptation = useCallback(async () => {
@@ -118,6 +176,91 @@ function SidePanel() {
   useEffect(() => {
     void refreshAdaptation()
   }, [refreshAdaptation])
+
+  const grantLiveConsent = useCallback(async () => {
+    await setAgentLiveConsent("granted")
+    setLiveConsent("granted")
+  }, [])
+
+  const denyLiveConsent = useCallback(async () => {
+    await setAgentLiveConsent("denied")
+    setLiveConsent("denied")
+  }, [])
+
+  const stopLive = useCallback(async () => {
+    liveAbortRef.current = true
+    if (liveSessionId) {
+      try {
+        await stopAgentLive(liveSessionId)
+      } catch {
+        /* ignore */
+      }
+    }
+    setLiveRunning(false)
+    setLiveSessionId(null)
+    setAgentLog((prev) => [...prev, "Navigateur automatisé arrêté."])
+  }, [liveSessionId])
+
+  const runLiveAgent = useCallback(async () => {
+    const task = liveTask.trim()
+    if (!task || liveRunning) return
+    if (liveConsent !== "granted") {
+      setAgentLog((prev) => [...prev, "Consentement requis pour le navigateur automatisé."])
+      return
+    }
+
+    setLiveRunning(true)
+    liveAbortRef.current = false
+    setTab("agent")
+    setAgentMode("live")
+    setLiveLog([])
+    setAgentLog((prev) => [...prev, `Live: ${task}`])
+
+    try {
+      const start = await startAgentLive(task)
+      if (!start.ok || start.refused) {
+        setAgentLog((prev) => [
+          ...prev,
+          start.message || start.error || "Tâche refusée par le serveur."
+        ])
+        setLiveRunning(false)
+        return
+      }
+      const sid = start.session_id
+      if (!sid) throw new Error("Pas de session_id")
+      setLiveSessionId(sid)
+
+      await streamAgentLive(sid, (event, data) => {
+        if (liveAbortRef.current) return
+        if (event === "step" && typeof data.message === "string") {
+          setLiveLog((prev) => [...prev, data.message as string])
+          setAgentLog((prev) => [...prev, data.message as string])
+        }
+        if (event === "status" && typeof data.message === "string") {
+          setLiveLog((prev) => [...prev, data.message as string])
+        }
+        if (event === "final" && typeof data.output === "string") {
+          setAgentLog((prev) => [...prev, `Résultat: ${data.output}`])
+        }
+        if (event === "error" && typeof data.message === "string") {
+          setAgentLog((prev) => [...prev, `Erreur: ${data.message}`])
+        }
+      })
+
+      const status = await agentLiveStatus(sid)
+      if (status.status) {
+        setAgentLog((prev) => [...prev, `Session terminée (${status.status}).`])
+      }
+    } catch (e) {
+      setAgentLog((prev) => [
+        ...prev,
+        e instanceof Error ? e.message : String(e)
+      ])
+    } finally {
+      setLiveRunning(false)
+      setLiveSessionId(null)
+    }
+  }, [liveConsent, liveRunning, liveTask])
 
   const playTts = useCallback(
     async (text: string) => {
@@ -418,7 +561,7 @@ function SidePanel() {
 
       <div className="sp-body">
         {proposal && (
-          <div className="confirm-card proposal-accent">
+          <div className="confirm-card adapt-proposal">
             <h3>Adaptation proposée</h3>
             <p>{proposal.reason || "Adapter l’affichage de cette page"}</p>
             <div className="confirm-actions">
@@ -467,7 +610,7 @@ function SidePanel() {
             </div>
 
             {pending && (
-              <div className="confirm-card action-accent">
+              <div className="confirm-card">
                 <h3>Confirmer l’action</h3>
                 <p>
                   {String(pending.task.task_description || pending.message)}
@@ -577,6 +720,15 @@ function SidePanel() {
 
         {tab === "adapt" && (
           <div className="adapt-panel">
+            {!onboardingDone && (
+              <div className="confirm-card adapt-proposal" style={{ marginBottom: 12 }}>
+                <h3>Profil non configuré</h3>
+                <p>Complétez l&apos;onboarding pour des adaptations personnalisées.</p>
+                <button type="button" className="primary-btn" onClick={() => setShowOnboarding(true)}>
+                  Configurer mon profil
+                </button>
+              </div>
+            )}
             <label>
               Mode adaptation
               <select
@@ -599,6 +751,9 @@ function SidePanel() {
             <button type="button" className="primary-btn" onClick={() => void refreshAdaptation()}>
               Recharger le profil
             </button>
+            <button type="button" className="ghost" onClick={() => setShowOnboarding(true)}>
+              {onboardingDone ? "Refaire l'onboarding" : "Configurer mon profil"}
+            </button>
             <button
               type="button"
               className="ghost"
@@ -615,14 +770,75 @@ function SidePanel() {
 
         {tab === "agent" && (
           <div>
-            <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>
-              Actions dans l’onglet courant (DOM) — pas de second navigateur.
-            </p>
-            <div className="sp-thread" style={{ maxHeight: "60vh" }}>
-              {agentLog.length === 0 && (
-                <div className="msg bot step">Aucune étape pour l’instant.</div>
+            <label style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
+              <span style={{ fontSize: 13, fontWeight: 600 }}>Mode agent</span>
+              <select
+                value={agentMode}
+                disabled={liveRunning}
+                onChange={(e) => setAgentMode(e.target.value as AgentMode)}>
+                <option value="dom">Agent (page actuelle)</option>
+                <option value="live">Navigateur automatisé (bêta)</option>
+              </select>
+            </label>
+
+            {agentMode === "dom" && (
+              <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>
+                Actions dans l&apos;onglet courant (DOM) — pas de second navigateur.
+              </p>
+            )}
+
+            {agentMode === "live" && liveConsent !== "granted" && (
+              <div className="confirm-card live-agent-banner">
+                <h3>Navigateur automatisé (bêta)</h3>
+                <p>
+                  Ouvre un Chrome isolé (déconnecté de vos sessions). Visible par défaut.
+                  Utilise OpenRouter (google/gemini-2.5-flash). Clé OPENROUTER_API_KEY requise côté serveur.
+                </p>
+                <div className="confirm-actions">
+                  <button type="button" className="ok" onClick={() => void grantLiveConsent()}>
+                    J&apos;accepte
+                  </button>
+                  <button type="button" onClick={() => void denyLiveConsent()}>
+                    Refuser
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {agentMode === "live" && liveConsent === "granted" && (
+              <>
+                {liveRunning && (
+                  <div className="confirm-card live-agent-banner">
+                    <h3>Navigateur automatisé actif</h3>
+                    <p>Navi contrôle un navigateur séparé. Vous pouvez l&apos;arrêter à tout moment.</p>
+                    <button type="button" className="primary-btn" onClick={() => void stopLive()}>
+                      Arrêter
+                    </button>
+                  </div>
+                )}
+                <input
+                  className="field"
+                  value={liveTask}
+                  onChange={(e) => setLiveTask(e.target.value)}
+                  placeholder="Ex: cherche des avis sur Wikipedia…"
+                  disabled={liveRunning}
+                  style={{ marginBottom: 8 }}
+                />
+                <button
+                  type="button"
+                  className="primary-btn"
+                  disabled={liveRunning || !liveTask.trim()}
+                  onClick={() => void runLiveAgent()}>
+                  {liveRunning ? "En cours…" : "Lancer"}
+                </button>
+              </>
+            )}
+
+            <div className="sp-thread" style={{ maxHeight: "50vh", marginTop: 12 }}>
+              {(agentMode === "live" ? liveLog : agentLog).length === 0 && (
+                <div className="msg bot step">Aucune étape pour l&apos;instant.</div>
               )}
-              {agentLog.map((line, i) => (
+              {(agentMode === "live" ? liveLog : agentLog).map((line, i) => (
                 <div key={i} className="msg bot step">
                   {line}
                 </div>
@@ -632,8 +848,11 @@ function SidePanel() {
               type="button"
               className="ghost"
               onClick={() => {
-                setAgentLog([])
-                void clearAgentSession()
+                if (agentMode === "live") setLiveLog([])
+                else {
+                  setAgentLog([])
+                  void clearAgentSession()
+                }
               }}>
               Effacer le journal
             </button>
@@ -662,7 +881,7 @@ function SidePanel() {
           </button>
           <button
             type="button"
-            className="icon-btn send"
+            className={`icon-btn send${busy ? " busy" : ""}`}
             title="Envoyer"
             aria-label="Envoyer"
             disabled={busy}
@@ -670,6 +889,27 @@ function SidePanel() {
             <SendIcon />
           </button>
         </div>
+      )}
+      {showOnboarding && (
+        <ProfileOnboarding
+          onClose={() => setShowOnboarding(false)}
+          onComplete={() => {
+            setShowOnboarding(false)
+            setOnboardingDone(true)
+            void refreshAdaptation()
+            chrome.tabs.query({}, (tabs) => {
+              for (const tab of tabs) {
+                if (tab.id != null) {
+                  chrome.tabs.sendMessage(
+                    tab.id,
+                    { action: "NAVI_ADAPTATION_REFRESH" },
+                    () => void chrome.runtime.lastError
+                  )
+                }
+              }
+            })
+          }}
+        />
       )}
     </div>
   )
