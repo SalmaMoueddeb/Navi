@@ -296,9 +296,8 @@ async function runAgentLoop(
       return { turns, done: true, phase: "done" }
     }
 
-    history.push({ action, step, url: current.url, fingerprint: current.fingerprint })
-
     if (type === "done" || type === "ask") {
+      history.push({ action, step, url: current.url, fingerprint: current.fingerprint })
       const say =
         (typeof action.message === "string" && action.message) ||
         (typeof plan.message === "string" && plan.message) ||
@@ -313,18 +312,23 @@ async function runAgentLoop(
     opts.onStep?.(stepText)
 
     const prevUrl = current.url
-    const prevFp = current.fingerprint
     const result = await opts.execute(action)
 
+    // Single merged entry per step — the planner's history normalizer reads
+    // action.{type,ref,text} + result.{ok,error,changed,effect,...} together;
+    // splitting these across separate pushes made every action look like it
+    // failed (no ok/result on the action entry) and caused repeat-same-step loops.
     history.push({
-      outcome: {
+      action,
+      result: {
         ok: result.ok,
+        error: result.detail,
         effect: result.effect,
-        detail: result.detail,
         changed: result.changed
       },
       step,
-      url: current.url
+      url: current.url,
+      fingerprint: current.fingerprint
     })
 
     await opts.persistState?.({
@@ -340,7 +344,6 @@ async function runAgentLoop(
     if (!result.ok) {
       if ((type === "type" || type === "fill") && typeFailures < 1) {
         typeFailures += 1
-        history.push({ recovery: "type_retry", detail: result.detail })
         continue
       }
       if (type === "type" || type === "fill") {
@@ -369,7 +372,6 @@ async function runAgentLoop(
         await opts.persistState?.(null)
         return { turns, done: false, phase: "done" }
       }
-      history.push({ recovery: "no_effect_replan", fingerprint: prevFp })
       await sleep(200)
       continue
     }

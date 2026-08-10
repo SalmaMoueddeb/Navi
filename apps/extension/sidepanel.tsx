@@ -242,8 +242,36 @@ function SidePanel() {
         if (event === "status" && typeof data.message === "string") {
           setLiveLog((prev) => [...prev, data.message as string])
         }
+        if (event === "plan" && Array.isArray(data.subtasks)) {
+          const steps = data.subtasks as Array<{ instruction?: string }>
+          setAgentLog((prev) => [
+            ...prev,
+            `Plan (${steps.length} étape${steps.length > 1 ? "s" : ""}): ${steps
+              .map((s, i) => `${i + 1}. ${s.instruction ?? ""}`)
+              .join(" ")}`
+          ])
+        }
+        if (event === "subtask" && typeof data.instruction === "string") {
+          const idx = (typeof data.index === "number" ? data.index : 0) + 1
+          const total = typeof data.total === "number" ? data.total : idx
+          const label =
+            data.status === "running"
+              ? `Étape ${idx}/${total}: ${data.instruction}`
+              : data.status === "retrying"
+                ? `Étape ${idx}/${total}: nouvelle tentative…`
+                : data.status === "skipped"
+                  ? `Étape ${idx}/${total}: ignorée (échec)`
+                  : `Étape ${idx}/${total} terminée${typeof data.output === "string" && data.output ? `: ${data.output}` : ""}`
+          setLiveLog((prev) => [...prev, label])
+          if (data.status === "done" || data.status === "skipped") {
+            setAgentLog((prev) => [...prev, label])
+          }
+        }
         if (event === "final" && typeof data.output === "string") {
           setAgentLog((prev) => [...prev, `Résultat: ${data.output}`])
+        }
+        if (event === "summary" && typeof data.text === "string") {
+          setAgentLog((prev) => [...prev, `Résumé de la page: ${data.text}`])
         }
         if (event === "error" && typeof data.message === "string") {
           setAgentLog((prev) => [...prev, `Erreur: ${data.message}`])
