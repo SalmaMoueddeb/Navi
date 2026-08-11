@@ -1,5 +1,6 @@
 import type { PlasmoCSConfig } from "plasmo"
 import { useCallback, useEffect, useRef, useState } from "react"
+import aiActBadge from "url:~assets/ai-act-badge.png"
 
 import { runUserMessage, type ChatTurn } from "~lib/agentLoop"
 import { fetchProfile, respondAdaptation, speakText, transcribeAudio } from "~lib/api"
@@ -83,6 +84,8 @@ function NaviWidget() {
   const abortControllerRef = useRef<AbortController | null>(null)
   const wakeRecognitionRef = useRef<SpeechRecognition | null>(null)
   const wakePausedRef = useRef(false)
+  const wakeBlockedRef = useRef(false)
+  const [wakeIssue, setWakeIssue] = useState<string | null>(null)
   // Server-proposed adaptation (from the profile) and the user's own manual
   // toggles in this panel are kept separate and merged on every apply — a
   // manual choice always wins on an overlapping key, and neither overwrites
@@ -629,6 +632,8 @@ function NaviWidget() {
       }
       recognition = null
       wakeRecognitionRef.current = null
+      wakeBlockedRef.current = false
+      setWakeIssue(null)
       if (!on || !granted) return
       const w = window as unknown as {
         SpeechRecognition?: typeof SpeechRecognition
@@ -647,12 +652,39 @@ function NaviWidget() {
         for (let i = event.resultIndex; i < event.results.length; i++) {
           text += event.results[i][0].transcript
         }
-        if (/hey\s*navi|salut\s*navi|ok\s*navi/i.test(text)) {
+        // \bnavi\b alone (not just "hey navi") so a bare "Navi" — as asked for,
+        // mirroring how mobile assistants react to their name alone — also
+        // triggers. \b keeps it from matching inside "navigateur"/"navigation".
+        if (/\bnavi\b/i.test(text)) {
           setBubble("triggered")
           setPanel("voice")
           setTimeout(() => setBubble("armed"), 800)
           void startVoiceRef.current?.(true)
         }
+      }
+      // Mic permission is per-page-origin, separate from the extension's own
+      // popup — granting it once in the popup does NOT grant it on every
+      // website. The browser prompts for it here, on the site itself, the
+      // first time this runs on that origin. If it's denied (or there's no
+      // mic at all), stop retrying and say why instead of failing silently
+      // forever — previously these errors were swallowed with no feedback,
+      // which is indistinguishable from "the wake word feature is broken."
+      rec.onerror = (event) => {
+        const err = event.error
+        if (err === "not-allowed" || err === "service-not-allowed") {
+          wakeBlockedRef.current = true
+          setBubble("off")
+          setWakeIssue(
+            "Micro refusé pour ce site — autorisez-le (icône micro dans la barre d’adresse) pour que « Navi » fonctionne ici."
+          )
+        } else if (err === "audio-capture") {
+          wakeBlockedRef.current = true
+          setBubble("off")
+          setWakeIssue("Aucun micro détecté.")
+        }
+        // "no-speech" / "aborted" / "network" are expected noise in continuous
+        // mode (silence, pause/resume, brief connectivity blips) — onend's
+        // auto-restart already handles recovering from those.
       }
       // Auto-restart keeps continuous wake listening alive across the browser's
       // periodic session timeouts — EXCEPT while `wakePausedRef` is set, which
@@ -661,8 +693,11 @@ function NaviWidget() {
       // gate, this recognizer kept listening throughout that capture and could
       // hear the tail of the user's own utterance, re-match the wake phrase,
       // and re-trigger startVoice on top of the recording already underway.
+      // Also stops for good once `wakeBlockedRef` is set (permission denied /
+      // no mic) — restarting a recognizer that will just fail again the same
+      // way spins forever and can retrigger the permission prompt repeatedly.
       rec.onend = () => {
-        if (recognition === rec && !wakePausedRef.current) {
+        if (recognition === rec && !wakePausedRef.current && !wakeBlockedRef.current) {
           try {
             rec.start()
           } catch {
@@ -677,7 +712,23 @@ function NaviWidget() {
       }
     }
     void syncWakeListener()
+
+    // Turning the wake toggle on/off happens in the popup, a separate
+    // extension context — this effect only ran once at content-script
+    // mount, so a toggle flipped afterwards never (re)built the recognizer:
+    // the bubble icon updated (via the NAVI_WAKE_SET message → refreshWake)
+    // but no SpeechRecognition instance actually existed. storage.onChanged
+    // fires in every context, so re-sync here whenever the flag changes.
+    const onStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      area: string
+    ) => {
+      if (area === "local" && changes["navi_wake_on"]) void syncWakeListener()
+    }
+    chrome.storage.onChanged.addListener(onStorageChange)
+
     return () => {
+      chrome.storage.onChanged.removeListener(onStorageChange)
       try {
         recognition?.stop()
       } catch {
@@ -785,6 +836,17 @@ function NaviWidget() {
               {statusLabel}
             </div>
           </div>
+          <span
+            className="ai-badge"
+            title="Vous interagissez avec un système d'intelligence artificielle — les réponses sont générées automatiquement.">
+            <img src={aiActBadge} alt="" aria-hidden="true" />
+            IA
+            <span className="sr-only">
+              {" "}
+              — vous interagissez avec un système d'intelligence artificielle, les réponses sont
+              générées automatiquement.
+            </span>
+          </span>
           {!voice && (
             <button
               type="button"
@@ -1009,6 +1071,7 @@ function NaviWidget() {
                 </button>
               )}
             </div>
+            <div className="ai-disclaimer">Navi peut faire des erreurs. Contenu généré par une IA.</div>
           </>
         )}
 
@@ -1045,7 +1108,8 @@ function NaviWidget() {
         type="button"
         className={`bubble ${bubble}`}
         onClick={() => setPanel(open ? "collapsed" : "open")}
-        aria-label="Ouvrir Navi">
+        title={wakeIssue || undefined}
+        aria-label={wakeIssue ? `Ouvrir Navi — ${wakeIssue}` : "Ouvrir Navi"}>
         <span className="ring" />
         <ChatIcon />
         {(bubble === "armed" || bubble === "triggered") && <span className="status-dot" />}
@@ -1193,6 +1257,20 @@ const WIDGET_CSS = `
   display: flex; align-items: center; gap: 6px;
 }
 .titles .d { width: 6px; height: 6px; border-radius: 50%; background: #2f9a84; }
+.ai-badge {
+  display: flex; align-items: center; gap: 4px; flex-shrink: 0;
+  padding: 3px 8px 3px 6px; border-radius: 999px; background: #f1f5f9;
+  border: 1px solid #e2e8f0; font-size: 10.5px; font-weight: 700; color: #475569;
+  letter-spacing: 0.02em; cursor: default;
+}
+.ai-badge img { width: 14px; height: 14px; display: block; }
+.ai-disclaimer {
+  text-align: center; font-size: 10.5px; color: #94a3b8; padding: 6px 14px 10px;
+}
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
 .head-btn {
   width: 28px; height: 28px; border: none; border-radius: 10px; background: transparent;
   color: #64748b; cursor: pointer; display: flex; align-items: center; justify-content: center;
