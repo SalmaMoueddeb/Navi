@@ -256,6 +256,56 @@ check('a filter that changed nothing does not count', () => {
   assert.strictEqual(subGoals[0].done, false);
 });
 
+// --- resultCountChanged: a facet click that filters in place ---------------
+//
+// THE BOULANGER LOG. BEKO (5) is clicked, the URL does not change (yet — the
+// site updates it asynchronously), the element count barely moves, but
+// "Afficher les 796 résultats" becomes "Afficher les 5 résultats". None of
+// the existing signals in this case see it; `resultCountChanged` — computed
+// device-side by `actionEvaluation.js::detectChanges` and threaded through
+// `NaviBrowserAgent.js::_updateGoalProgress` — is the one that does.
+
+check('a moved result counter completes filter/sort even with the same URL', () => {
+  const goals = [{ order: 1, action: 'filter', what: 'marque Beko', done: false }];
+  const { subGoals } = updateSubGoals(goals, {
+    beforeUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    afterUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    targetSite: 'boulanger.com',
+    beforeElementCount: 120,
+    afterElementCount: 120,
+    resultCountChanged: true,
+  });
+  assert.strictEqual(subGoals[0].done, true);
+});
+
+check('resultCountChanged: false does not complete filter/sort by itself', () => {
+  const goals = [{ order: 1, action: 'sort', what: 'prix croissant', done: false }];
+  const { subGoals } = updateSubGoals(goals, {
+    beforeUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    afterUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    targetSite: 'boulanger.com',
+    beforeElementCount: 120,
+    afterElementCount: 120,
+    resultCountChanged: false,
+  });
+  assert.strictEqual(subGoals[0].done, false);
+});
+
+check('omitting resultCountChanged entirely behaves exactly as before', () => {
+  // Regression guard: older callers (or a context object with no signal at
+  // all) must fall through to the pre-existing checks, not throw and not
+  // silently mark anything done.
+  const goals = [{ order: 1, action: 'filter', what: 'moins de 300€', done: false }];
+  const { subGoals } = updateSubGoals(goals, {
+    beforeUrl: 'https://x.com/s?q=aspirateur',
+    afterUrl: 'https://x.com/s?q=aspirateur',
+    targetSite: 'x.com',
+    beforeElementCount: 40,
+    afterElementCount: 41,
+  });
+  assert.strictEqual(subGoals[0].done, false);
+});
+
 check('landing on results alone does NOT complete filter/sort', () => {
   const goals = [{ order: 1, action: 'filter', what: 'prix croissant', done: false }];
   const { subGoals } = updateSubGoals(goals, {

@@ -8,6 +8,7 @@
 import ScanBlockView from '@/components/ScanBlockView';
 import naviVoice from '@/components/NaviVoice';
 import GlassCard from '@/components/ui/GlassCard';
+import GradientButton from '@/components/ui/GradientButton';
 import NaviOrb from '@/components/ui/NaviOrb';
 import NaviScreenBackground from '@/components/ui/NaviScreenBackground';
 import { NAVI_TAB_BAR_SPACE } from '@/components/ui/NaviTabBar';
@@ -838,7 +839,6 @@ function makeStyles(t, presentation) {
       justifyContent: 'center',
       alignItems: 'center',
     },
-    scanGuide: { alignSelf: 'center', width: 280, height: 180, justifyContent: 'center', alignItems: 'center' },
     scanText: { color: 'rgba(255,255,255,0.85)', fontFamily: f.semibold, fontSize: font(13), marginTop: 8 },
     corner: { position: 'absolute', width: 30, height: 30, borderColor: c.accent, borderWidth: 3 },
     cornerTL: { top: 0, left: 0, borderRightWidth: 0, borderBottomWidth: 0, borderTopLeftRadius: 8 },

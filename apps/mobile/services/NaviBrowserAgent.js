@@ -87,19 +87,14 @@ import {
   looksLikeSearchUrl,
   updateSubGoals,
 } from '@/services/calculations/subGoalProgress';
-import {
-  normalizeTask,
-  allSubGoalsComplete,
-  currentSubGoal,
-  markSubGoalDone,
-  DONE_BY,
-} from '@/services/schemas/task';
+import { normalizeTask, DONE_BY } from '@/services/schemas/task';
 import { rankResults, sampleLabels } from '@/services/calculations/resultSampling';
 import {
   MIN_INTERVAL_MS as ANALYSIS_MIN_INTERVAL_MS,
   shouldAnalyse,
 } from '@/services/calculations/analysisPolicy';
 import { bindFields, boundRefForValue } from '@/services/calculations/fieldBinding';
+import { detectImperativeCommand } from '@/services/calculations/imperativeCommand';
 import {
   detectCheapestIntent,
   detectPriceSortIntent,
@@ -166,6 +161,13 @@ const ACTION_NAV_POLL_MS = 250;
 const SETTLE_MS = 700;
 /** After a search submit, wait for navigation before judging the click. */
 const SEARCH_SETTLE_MS = 2200;
+// A page that never truly goes quiet (YouTube mobile: thumbnails, ads,
+// telemetry keep the DOM lightly mutating) can pass `_snapshotWhenReady`'s
+// stability check a beat before the click's real effect — a navigation, a
+// content swap — actually lands. Cheap insurance against paying for a
+// `use_vision` recovery on a click that was, in fact, already working: one
+// short extra look, only when the executor itself claimed no_effect.
+const SECOND_LOOK_DELAY_MS = 1800;
 /** Auto page-down when a ref is missing / not yet rendered (infinite scroll). */
 const MAX_SCROLL_RECOVERIES = 3;
 
@@ -484,7 +486,7 @@ export class NaviBrowserAgent {
    * Never fatal: progress tracking is an enhancement over a run that already
    * worked without it.
    */
-  _updateGoalProgress(beforeSnapshot, afterSnapshot) {
+  _updateGoalProgress(beforeSnapshot, afterSnapshot, resultCountChanged = false) {
     const goals = this._task?.subGoals;
     if (!Array.isArray(goals) || goals.length === 0) return;
 
@@ -498,6 +500,11 @@ export class NaviBrowserAgent {
         snapshot: afterSnapshot || beforeSnapshot,
         beforeElementCount: (beforeSnapshot?.elements || []).length,
         afterElementCount: (afterSnapshot?.elements || []).length,
+        // Already computed by `evaluateActionResult` a moment ago (see the
+        // caller) — a facet click (brand checkbox, sort radio) that filters
+        // the page in place moves this counter and nothing else this context
+        // could otherwise see.
+        resultCountChanged: !!resultCountChanged,
       });
 
       // Mark any newly completed goals with the device-observation evidence trail.
@@ -730,6 +737,16 @@ export class NaviBrowserAgent {
       title: live?.title || structure.headings?.[0] || '',
       site_type: analysis?.site_type || '',
       page_summary: analysis?.page_summary || '',
+      // FRESHNESS, MADE EXPLICIT. `analysis` (page_summary/headings/site_type)
+      // is Agent 6's read of whichever page was current the last time it
+      // finished running — `_refreshAnalysisIfUrlChanged` re-fires it on
+      // navigation, but re-analysis is async, rate-limited, and budgeted, so
+      // a fast follow-up question can land before it catches up. `url` and
+      // `result_sample` are always the CURRENT snapshot, no exceptions. A
+      // caller answering "qu'est-ce qu'il y a sur cette page ?" needs to
+      // know which half of this object it can trust when they disagree,
+      // rather than silently describing the page before this one.
+      analysis_matches_current_page: !!analysis?.url && analysis.url === (live?.url || ''),
       headings: (structure.headings || []).slice(0, 10),
       form_fields: formFields,
       controls: (structure.interactive_elements || [])
@@ -1683,7 +1700,17 @@ export class NaviBrowserAgent {
     }
 
     this._pendingUserInput = trimmed;
-    this._authorizeUserValue(trimmed);
+    // AN INSTRUCTION IS NOT A VALUE. "clique sur le premier lien" used to be
+    // authorised whole, the same as a real answer to "que voulez-vous
+    // chercher ?" — nothing here distinguished the two. Authorised text can
+    // later be typed anywhere `checkAction`'s provenance guard allows an
+    // authorised value, which is exactly how this sentence became a literal
+    // query string. A detected brand/sort value inside the same sentence is
+    // authorised separately, above — this only withholds authorisation for
+    // the sentence AS A WHOLE.
+    if (!detectImperativeCommand(trimmed)) {
+      this._authorizeUserValue(trimmed);
+    }
     this._history.push({ type: 'user_answer', text: trimmed, ok: true });
 
     if (this._resolveUserInput(trimmed)) {
@@ -3284,8 +3311,37 @@ export class NaviBrowserAgent {
         // a fresh look at the page, which the next pass would take anyway — but
         // the comparison has to happen while the BEFORE snapshot is still in
         // hand, so it is taken here.
-        const afterSnapshot = await this._snapshotWhenReady('elements', { quiet: true });
-        const postEval = evaluateActionResult(action, result, snapshot, afterSnapshot);
+        let afterSnapshot = await this._snapshotWhenReady('elements', { quiet: true });
+        let postEval = evaluateActionResult(action, result, snapshot, afterSnapshot);
+
+        // ONE MORE LOOK, CHEAP INSURANCE AGAINST A SLOW PAGE. Real session:
+        // three clicks in a row on youtube.com — a search submit, a result
+        // link, a search submit again — each genuinely worked, each reported
+        // `effect: "no_effect"` from the in-page executor because the site's
+        // own response had not landed yet, and each paid for a `use_vision`
+        // recovery that the very next step's routine observe would have
+        // shown was unnecessary. `SECOND_LOOK_DELAY_MS` costs a couple of
+        // seconds; the vision call it can skip costs a screenshot, an LLM
+        // round trip, and a step off the recovery budget. Scoped narrowly —
+        // only when the executor's OWN verdict was "nothing happened", never
+        // for an actual failure (`covered`, `stale_ref`, …), where a second
+        // look changes nothing and only delays a recovery that is genuinely
+        // needed.
+        if (postEval.recovery?.needsStrategy && result?.effect === 'no_effect') {
+          await sleep(SECOND_LOOK_DELAY_MS);
+          const secondLook = await this._snapshotWhenReady('elements', { quiet: true });
+          const secondEval = evaluateActionResult(action, result, snapshot, secondLook);
+          this._debug('second_look', {
+            recovered: !secondEval.recovery?.needsStrategy,
+            impact: secondEval.impact,
+            url: secondLook?.url || null,
+          });
+          if (!secondEval.recovery?.needsStrategy) {
+            afterSnapshot = secondLook;
+            postEval = secondEval;
+          }
+        }
+
         if (postEval.recovery?.needsStrategy) {
           this._runner.verificationFailed(action, {
             impact: postEval.impact,
@@ -3341,7 +3397,7 @@ export class NaviBrowserAgent {
           reserve: RECOVERY_RESERVE,
         });
 
-        this._updateGoalProgress(snapshot, afterSnapshot);
+        this._updateGoalProgress(snapshot, afterSnapshot, postEval.changes?.resultCountChanged);
 
         // EVERY STEP THE USER ASKED FOR IS DONE.
         //

@@ -46,7 +46,6 @@ import {
   FEATURE_MAP_CHANNEL,
   FEATURE_MAP_SCRIPT,
 } from '@/components/webview/naviInjectedScripts';
-import { FONT_LABELS } from '@/constants/accessibleFonts';
 import { BRAND_COLORS } from '@/constants/brandColors';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { analyzePage } from '@/services/NaviPageAnalysis';
@@ -216,6 +215,23 @@ export default function BrowserScreen() {
    * itself out with, so the two cannot drift apart.
    */
   const browserControlsLift = Math.max(insets.bottom, 14) + naviTabBarHeight(tokens) + 8;
+
+  // The nav row's own rendered height: `navBtn` (minHeight: tap) + `navBar`'s
+  // paddingVertical (6, both edges) + `navBarWrap`'s paddingBottom (10, no
+  // paddingTop). Must track those three style values below or this and the
+  // dock drift apart again.
+  const browserNavBarHeight = minTouchTarget + 6 * 2 + 10;
+
+  // THE CHAT DOCK, STUCK TO THE NAV ROW ABOVE IT. `NaviChatDock` used to float
+  // at `tabBarClearance + (minTouchTarget + 16)` — a guess at the nav row's
+  // height, computed independently of the nav row's OWN position formula
+  // (`browserControlsLift`, above). The two approximations were close enough
+  // to look like a gap on some devices and an overlap on others, because
+  // nothing tied them to the same number. This solves for the `chromeLift`
+  // that makes the dock's bottom edge land exactly on the nav row's top edge:
+  // dock's floor (`tabBarClearance + chromeLift`) must equal the nav row's
+  // ceiling (`browserControlsLift + browserNavBarHeight`).
+  const dockChromeLift = browserControlsLift + browserNavBarHeight - tabBarClearance;
 
   const webViewRef = useRef(null);
   // WHAT THE SCREENSHOT IS TAKEN OF, and why it is not `webViewRef`.
@@ -1955,58 +1971,10 @@ export default function BrowserScreen() {
             </View>
           ) : null}
         </GlassCard>
-
-        {/* THE READING CONTROLS GET THEIR OWN ROW.
-            Sharing the address bar, they ran off the right edge: "Système" was
-            cut in half on a 412dp phone, and it is the control that tells the
-            reader which font they are on. A row of its own also lets the labels
-            stay words rather than shrink to icons — which would be a strange
-            trade on the one surface built for people who find small things hard
-            to read. */}
-        {adaptationOn ? (
-          <View style={s.adaptControls} accessibilityRole="toolbar">
-            <TouchableOpacity
-              onPress={() => setAdaptFontScaleOffset((v) => Math.max(-3, v - 1))}
-              style={s.adaptControlBtn}
-              accessibilityRole="button"
-              accessibilityLabel="Réduire le texte"
-            >
-              <Text style={s.adaptControlText}>A−</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => setAdaptFontScaleOffset((v) => Math.min(10, v + 1))}
-              style={s.adaptControlBtn}
-              accessibilityRole="button"
-              accessibilityLabel="Agrandir le texte"
-            >
-              <Text style={s.adaptControlText}>A+</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => {
-                const order = ['system', 'dyslexia', 'atkinson'];
-                const idx = order.indexOf(adaptFontFamily);
-                const next = order[(idx + 1) % order.length];
-                setAdaptFontFamily(next);
-                setContentFontFamily(next);
-              }}
-              style={s.adaptControlBtnWide}
-              accessibilityRole="button"
-              accessibilityLabel={`Police : ${FONT_LABELS[adaptFontFamily] || 'Système'}. Changer.`}
-            >
-              <Ionicons name="text" size={14} color={colors.textPrimary} />
-              <Text style={s.adaptControlText} numberOfLines={1}>
-                {FONT_LABELS[adaptFontFamily] || 'Police'}
-              </Text>
-            </TouchableOpacity>
-          </View>
-        ) : null}
       </View>
 
       {adaptToast ? (
-        <View
-          style={[s.adaptToast, adaptationOn ? s.adaptToastBelowControls : null]}
-          pointerEvents="none"
-        >
+        <View style={s.adaptToast} pointerEvents="none">
           <Text style={s.adaptToastText} numberOfLines={1}>
             {adaptToast}
           </Text>
@@ -2220,7 +2188,8 @@ export default function BrowserScreen() {
       <NaviChatDock
         onOpenTask={startAgentForTask}
         agentState={agentState}
-        chromeLift={minTouchTarget + 16}
+        chromeLift={dockChromeLift}
+        pageOpen={!!currentUrl}
         onAgentStop={() => agentRef.current?.stop()}
         onAgentPause={() => agentRef.current?.pause()}
         onAgentResume={() => agentRef.current?.resume()}
@@ -2507,9 +2476,8 @@ function makeStyles(t) {
     adaptToast: {
       position: 'absolute',
       // CLEAR OF THE BAR, NOT ON TOP OF IT. At 72 this landed across the
-      // address bar and covered "Rétablir" and the size controls — a toast
-      // announcing the page was adapted, hiding the buttons that adapt it.
-      // The caller adds the controls row's height when adaptation is on.
+      // address bar and covered "Rétablir" — a toast announcing the page was
+      // adapted, hiding the button that adapts it.
       top: 96,
       alignSelf: 'center',
       zIndex: 20,
@@ -2519,10 +2487,6 @@ function makeStyles(t) {
       backgroundColor: c.surfaceAlt,
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: c.border,
-    },
-    /** The controls row adds a line; the toast has to clear that too. */
-    adaptToastBelowControls: {
-      top: 148,
     },
     adaptToastText: {
       fontSize: font(13),
@@ -2545,46 +2509,6 @@ function makeStyles(t) {
       fontSize: font(13),
       fontWeight: '700',
       color: c.textOnPrimary,
-    },
-    // Its own row under the address bar. `flex-start` rather than stretching:
-    // three controls spread across a phone width become a target the thumb has
-    // to travel to, and they belong together as one group.
-    adaptControls: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-      marginTop: 6,
-      paddingHorizontal: 4,
-    },
-    adaptControlBtn: {
-      minWidth: 48,
-      // Full tap height now that the row is not fighting the address bar for
-      // space. `tap` follows the profile's minTouchTarget.
-      minHeight: Math.max(tap - 6, 40),
-      paddingHorizontal: 10,
-      borderRadius: 10,
-      backgroundColor: c.surfaceAlt,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    adaptControlBtnWide: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 6,
-      minHeight: Math.max(tap - 6, 40),
-      paddingHorizontal: 12,
-      borderRadius: 10,
-      backgroundColor: c.surfaceAlt,
-      // Shrinks instead of overflowing when the label is long and the profile
-      // has scaled the font up. `numberOfLines={1}` then truncates inside it,
-      // which beats being clipped by the screen edge.
-      flexShrink: 1,
-    },
-    adaptControlText: {
-      fontSize: font(12),
-      fontWeight: '700',
-      color: c.textPrimary,
     },
     suggestReaderBtn: {
       flexDirection: 'row',

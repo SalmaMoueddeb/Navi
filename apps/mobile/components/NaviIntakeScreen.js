@@ -1,7 +1,8 @@
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import { buildNaviType } from '@/constants/naviFonts';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { submitUserTurn } from '@/services/NaviBrowserConversation';
+import { getSharedBrowserAgent, submitUserTurn } from '@/services/NaviBrowserConversation';
+import { getNaviContextManager } from '@/services/NaviContextManager';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { admitTask } from '@/services/calculations/agentGuards';
 import {
@@ -406,6 +407,19 @@ export default function NaviIntakeScreen() {
   const onPickOption = (option) => send(option);
 
   const onReset = () => {
+    // THE AGENT FIRST. `resetChatSession()` only ever touched the chat
+    // stream — if `NaviBrowserAgent` was mid-task, its own loop kept calling
+    // `/api/v1/browser/plan` every step, oblivious to the chat looking
+    // "reset". Stopping it before clearing anything else means no request
+    // is still in flight by the time the reset finishes, and stopping it
+    // is itself cheap/idempotent when nothing is running (`getSharedBrowserAgent`
+    // returns null, `?.stop` is a no-op).
+    getSharedBrowserAgent()?.stop('Conversation réinitialisée.');
+    // Product/session context (last search results, applied filters) is
+    // conversational state exactly like the chat history it sits beside —
+    // carrying it into a "reset" conversation would let a follow-up like
+    // "lis-moi le premier" answer from a search that no longer exists.
+    getNaviContextManager().reset();
     resetChatSession();
     setMood('idle');
     setAttachedImage(null);

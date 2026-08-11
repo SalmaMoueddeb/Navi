@@ -214,6 +214,16 @@ NAVIGATION_WORDS = [
     "connecte toi a", "connecte-toi a", "rends toi sur", "rends-toi sur",
 ]
 
+# Every individual word out of NAVIGATION_WORDS, for `_has_search_topic` —
+# word-level membership sidesteps the overlap problem a substring `.replace`
+# of the phrases themselves runs into (see that function's docstring).
+_NAVIGATION_STOP_WORDS = {
+    word
+    for phrase in NAVIGATION_WORDS
+    for word in re.split(r"[\s\-']+", phrase)
+    if word
+}
+
 # Verbs that mean "do something on the web" rather than "answer me in chat".
 # Extracted from the inline list in `_looks_like_pure_greeting` so the French
 # half is visible and maintainable rather than buried in a boolean.
@@ -844,6 +854,30 @@ _QUERY_LEAD_INS = [
     "find me",
     "search",
     "find",
+    # LECTURE DE MÉDIA. « mettre la chanson la vie en rose » n'avait aucune
+    # amorce reconnue et tapait la phrase entière — verbe compris — dans le
+    # champ de recherche YouTube. Le verbe seul ("mettre") serait trop large
+    # (« mettre un favori sur ce produit » n'a rien à chercher après lui) ;
+    # verbe + nom couvre le cas réel sans ce risque. "ecoute"/"ecouter" n'ont
+    # pas ce problème — aucun autre sens n'attend un complément après eux.
+    "mettre la chanson",
+    "mets la chanson",
+    "mettre la musique",
+    "mets la musique",
+    "mettre la video",
+    "mets la video",
+    "jouer la chanson",
+    "joue la chanson",
+    "jouer la musique",
+    "joue la musique",
+    "lancer la chanson",
+    "lance la chanson",
+    "lancer la video",
+    "lance la video",
+    "passer la chanson",
+    "passe la chanson",
+    "ecoute",
+    "ecouter",
 ]
 
 # Mots vides à retirer des BORDS du terme extrait uniquement — jamais du milieu,
@@ -1998,6 +2032,36 @@ class Agent5:
             "proposed_options": [],
         }
 
+    def _has_search_topic(self, user_text: str) -> bool:
+        """
+        Is there something real to search a site FOR, or is this the bare
+        navigation command itself ("va sur le site") with nothing behind it?
+
+        `_ensure_site_and_confirmation` falls back to `user_text` as the
+        search-API query when `task_description` is empty (the usual case for
+        `direct_navigation`). Left unguarded, a bare "va sur le site" became
+        the query itself — `search_recommendations` was asked to find a site
+        matching the sentence "va sur le site", and whatever it returned first
+        was used silently: the read-only confirmation tier this file's own
+        system prompt promises ("une confirmation sera demandée même pour une
+        tâche de lecture") does not actually fire for `direct_navigation`, by
+        an earlier, documented decision in `_ensure_site_and_confirmation`
+        (search this file for "NARROWED"). So a bare command produced a
+        random guessed site with no way to say no.
+
+        WORD-LEVEL, NOT SUBSTRING. An earlier version stripped whole
+        `NAVIGATION_WORDS` phrases out of the raw sentence with `.replace`,
+        and phrases sharing a word ate each other: matching " site" (itself a
+        listed phrase, the tail of "website") before "sur le site" gets a
+        turn leaves "sur le" behind looking like content; matching "sur le
+        site" first instead orphans "va" the same way. Tokenising both sides
+        into words sidesteps the overlap — a navigation word is a navigation
+        word regardless of which multi-word phrase in the list it came from.
+        """
+        words = re.findall(r"[a-z0-9]+", _normalize(user_text))
+        remaining = [w for w in words if w not in _NAVIGATION_STOP_WORDS]
+        return len("".join(remaining)) >= 4
+
     def _ensure_site_and_confirmation(self, result: dict, user_text: str) -> dict:
         if not isinstance(result, dict) or result.get("status") != "feasible":
             return result
@@ -2013,6 +2077,24 @@ class Agent5:
         site_was_guessed = False
         alternates = []
         if not target_site and search_api_configured():
+            # NOTHING TO GUESS FROM. `task_description` is empty for the
+            # ordinary `direct_navigation` case ("va sur le site"), so the
+            # query below would have fallen back to `user_text` — and if
+            # `user_text` IS the bare command, the query becomes the command
+            # sentence itself. Asking a person "quel site ?" is what this
+            # branch is for; searching for a site that matches "va sur le
+            # site" is not.
+            if not result.get("task_description") and not self._has_search_topic(user_text):
+                return {
+                    "status": "needs_clarification",
+                    "intent_type": "vague_task",
+                    "target_site": None,
+                    "task_description": None,
+                    "parameters": {},
+                    "confidence": result.get("confidence", 0.5),
+                    "message_for_user": "Quel site voulez-vous visiter ?",
+                    "proposed_options": [],
+                }
             kind = "reviews" if (
                 result.get("task_description") == "check_brand_reviews"
                 or _looks_like_review_request(user_text)

@@ -85,3 +85,29 @@ export async function setOnboardingDone(done: boolean) {
   if (done) await storage.set("navi_onboarding_done", true)
   else await storage.remove("navi_onboarding_done")
 }
+
+/**
+ * Manual accessibility adaptation (text size, contrast, dyslexia font,
+ * reduced motion...) set directly by the user, from either the popup or the
+ * widget. Shared key + helpers so both surfaces read/write the exact same
+ * value — the widget listens for `chrome.storage.onChanged` on this key so a
+ * change made in the popup applies live on the page without a reload.
+ */
+export const MANUAL_ADAPTATION_KEY = "navi_manual_adaptation"
+
+export async function getManualAdaptation(): Promise<Record<string, unknown>> {
+  const v = await storage.get<Record<string, unknown>>(MANUAL_ADAPTATION_KEY)
+  return v && typeof v === "object" ? v : {}
+}
+
+export async function setManualAdaptation(
+  patch: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const next = { ...(await getManualAdaptation()), ...patch }
+  await storage.set(MANUAL_ADAPTATION_KEY, next)
+  return next
+}
+
+export async function clearManualAdaptation() {
+  await storage.remove(MANUAL_ADAPTATION_KEY)
+}

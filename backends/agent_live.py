@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Optional
 
 import config
+import database
 
 log = logging.getLogger("agent_live")
 
@@ -30,7 +31,11 @@ PAYMENT_PATTERN = re.compile(
 MAX_STEPS = int(os.getenv("AGENT_LIVE_MAX_STEPS", "8"))
 WALL_CLOCK_TIMEOUT_S = int(os.getenv("AGENT_LIVE_TIMEOUT_S", "180"))
 HEADLESS = os.getenv("AGENT_LIVE_HEADLESS", "0").lower() in ("1", "true", "yes")
-CONSENT_TOKEN = "acknowledged"
+# How long a finished session's record survives in `_sessions` before being
+# dropped — long enough for a trailing `status`/`stream` request to still see
+# the terminal state, short enough not to accumulate across a busy process.
+SESSION_RETENTION_S = int(os.getenv("AGENT_LIVE_RETENTION_S", "120"))
+MAX_CONCURRENT_PER_USER = int(os.getenv("AGENT_LIVE_MAX_CONCURRENT_PER_USER", "1"))
 
 # Safety ceiling on decomposition, not a target — the planner picks however many
 # subtasks the prompt actually needs. Bounds worst case against the wall-clock
@@ -298,6 +303,40 @@ async def _maybe_summarize_final_page(session: LiveSession, browser: Any) -> Non
     await _push(session, "summary", {"url": url, "title": title, "text": summary})
 
 
+STALE_PROFILE_MAX_AGE_S = int(os.getenv("AGENT_LIVE_STALE_PROFILE_MAX_AGE_S", str(6 * 3600)))
+
+
+def sweep_stale_profile_dirs() -> int:
+    """
+    Remove leftover `navi-live-*` temp profile dirs from a prior process that
+    crashed or was killed before `_cleanup_session` ran. Call once at backend
+    startup. Returns the number of directories removed.
+    """
+    removed = 0
+    base = tempfile.gettempdir()
+    now = time.time()
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        return 0
+    for name in entries:
+        if not name.startswith("navi-live-"):
+            continue
+        path = os.path.join(base, name)
+        try:
+            if not os.path.isdir(path):
+                continue
+            if now - os.path.getmtime(path) < STALE_PROFILE_MAX_AGE_S:
+                continue
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    if removed:
+        log.info("agent_live: swept %d stale profile dir(s)", removed)
+    return removed
+
+
 async def _cleanup_session(session: LiveSession) -> None:
     try:
         if session.browser:
@@ -306,6 +345,39 @@ async def _cleanup_session(session: LiveSession) -> None:
         pass
     if session.profile_dir and os.path.isdir(session.profile_dir):
         shutil.rmtree(session.profile_dir, ignore_errors=True)
+
+    # Drop the session record itself once the browser/profile are gone —
+    # otherwise every session (its asyncio.Queue included) stays resident in
+    # `_sessions` for the lifetime of the process. A short grace period
+    # (rather than deleting immediately) lets a `status`/`stream` request that
+    # arrives just as the run finishes still see the terminal state instead of
+    # "not_found".
+    async def _drop_after_grace() -> None:
+        await asyncio.sleep(SESSION_RETENTION_S)
+        async with _lock:
+            _sessions.pop(session.session_id, None)
+
+    asyncio.create_task(_drop_after_grace())
+
+
+class DangerousActionBlocked(Exception):
+    """Raised when a proposed browser_use action matched PAYMENT_PATTERN mid-run."""
+
+    def __init__(self, action_text: str):
+        super().__init__(f"blocked dangerous action: {action_text[:200]}")
+        self.action_text = action_text
+
+
+def _action_text(agent_output: Any) -> str:
+    """Best-effort flat text of the model's proposed action(s), for pattern matching."""
+    actions = getattr(agent_output, "action", None) or []
+    parts = []
+    for a in actions:
+        try:
+            parts.append(str(a.model_dump(exclude_none=True)) if hasattr(a, "model_dump") else str(a))
+        except Exception:  # noqa: BLE001
+            parts.append(str(a))
+    return " ".join(parts)
 
 
 async def _run_subtask(*, agent_cls: Any, llm: Any, browser: Any, instruction: str, timeout: float) -> Optional[str]:
@@ -316,9 +388,31 @@ async def _run_subtask(*, agent_cls: Any, llm: Any, browser: Any, instruction: s
     carries forward — a "search" subtask's navigation is still on-page for the
     next "navigate_execute" subtask). Returns the subtask's final_result(), or
     None on any failure/timeout so the caller can retry or skip.
+
+    SAFETY: `browser_planner.py`'s DOM-based mode re-checks every single action
+    against `isPaymentOrIrreversible`-style rules before it executes — this is
+    the equivalent guard for the live-browser mode. `refuses_task()` in
+    `start_session` only ever sees the user's ORIGINAL task text, once, before
+    any browser opens; browser_use's own Agent then decides its own clicks and
+    fills step by step from live page content, so a task that reads as safe
+    up front can still drift into a payment/irreversible action mid-run. This
+    wires PAYMENT_PATTERN into browser_use's own per-action stop check
+    (`register_should_stop_callback`, consulted inside `multi_act` before each
+    individual action dispatches — not merely between steps) so a dangerous
+    action is blocked before it runs, not merely regretted after.
     """
     if timeout <= 0:
         return None
+    danger: dict[str, Optional[str]] = {"blocked": None}
+
+    async def _on_new_step(_browser_state: Any, agent_output: Any, _step_number: int) -> None:
+        text = _action_text(agent_output)
+        if PAYMENT_PATTERN.search(text):
+            danger["blocked"] = text
+
+    async def _should_stop() -> bool:
+        return danger["blocked"] is not None
+
     try:
         agent = agent_cls(
             task=(
@@ -328,13 +422,23 @@ async def _run_subtask(*, agent_cls: Any, llm: Any, browser: Any, instruction: s
             llm=llm,
             browser=browser,
             use_vision=True,
+            register_new_step_callback=_on_new_step,
+            register_should_stop_callback=_should_stop,
         )
         history = await asyncio.wait_for(agent.run(max_steps=MAX_STEPS), timeout=timeout)
+        if danger["blocked"] is not None:
+            raise DangerousActionBlocked(danger["blocked"])
         return (history.final_result() if history else "") or ""
+    except DangerousActionBlocked:
+        raise
     except asyncio.TimeoutError:
         log.warning("agent_live: subtask timed out: %s", instruction)
+        if danger["blocked"] is not None:
+            raise DangerousActionBlocked(danger["blocked"]) from None
         return None
     except Exception as exc:  # noqa: BLE001
+        if danger["blocked"] is not None:
+            raise DangerousActionBlocked(danger["blocked"]) from None
         log.warning("agent_live: subtask failed (%s): %s", type(exc).__name__, exc)
         return None
 
@@ -382,6 +486,7 @@ async def _run_agent(session: LiveSession) -> None:
 
         deadline = time.monotonic() + WALL_CLOCK_TIMEOUT_S
         results: list[str] = []
+        blocked = False
 
         for index, subtask in enumerate(subtasks):
             remaining = deadline - time.monotonic()
@@ -403,18 +508,42 @@ async def _run_agent(session: LiveSession) -> None:
                 else:
                     instruction = f"Search the web for: {instruction}. Then continue from the best result."
 
-            outcome = await _run_subtask(agent_cls=Agent, llm=llm, browser=browser, instruction=instruction, timeout=remaining)
+            try:
+                outcome = await _run_subtask(
+                    agent_cls=Agent, llm=llm, browser=browser, instruction=instruction, timeout=remaining
+                )
 
-            if outcome is None:
-                # One retry with a fresh instruction/snapshot, then skip — a single
-                # bad subtask (element not found, page didn't load) should not
-                # take the rest of the plan down with it.
-                await _push(session, "subtask", {"index": index, "total": len(subtasks), "status": "retrying"})
-                remaining = deadline - time.monotonic()
-                if remaining > 0:
-                    outcome = await _run_subtask(
-                        agent_cls=Agent, llm=llm, browser=browser, instruction=instruction, timeout=remaining
-                    )
+                if outcome is None:
+                    # One retry with a fresh instruction/snapshot, then skip — a single
+                    # bad subtask (element not found, page didn't load) should not
+                    # take the rest of the plan down with it.
+                    await _push(session, "subtask", {"index": index, "total": len(subtasks), "status": "retrying"})
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        outcome = await _run_subtask(
+                            agent_cls=Agent, llm=llm, browser=browser, instruction=instruction, timeout=remaining
+                        )
+            except DangerousActionBlocked as exc:
+                # Not a retry-and-skip case: the whole session stops here, the
+                # same posture as `isPaymentOrIrreversible` in the DOM-safe
+                # mode — one sensitive action is reason to distrust the rest
+                # of the plan, not just this step.
+                log.warning("agent_live: blocked dangerous action: %s", exc.action_text[:200])
+                await _push(
+                    session,
+                    "subtask",
+                    {"index": index, "total": len(subtasks), "status": "blocked"},
+                )
+                await _push(
+                    session,
+                    "error",
+                    {
+                        "message": "Action sensible détectée (paiement / irréversible) — session arrêtée.",
+                        "blocked": True,
+                    },
+                )
+                blocked = True
+                break
 
             if outcome is None:
                 await _push(session, "subtask", {"index": index, "total": len(subtasks), "status": "skipped"})
@@ -423,11 +552,15 @@ async def _run_agent(session: LiveSession) -> None:
             results.append(outcome)
             await _push(session, "subtask", {"index": index, "total": len(subtasks), "status": "done", "output": outcome})
 
-        final_output = "\n".join(r for r in results if r) or "Terminé."
-        session.status = "done"
-        await _push(session, "final", {"output": final_output})
-        await _maybe_summarize_final_page(session, browser)
-        await _push(session, "done", {"status": "done"})
+        if blocked:
+            session.status = "blocked"
+            await _push(session, "done", {"status": "blocked"})
+        else:
+            final_output = "\n".join(r for r in results if r) or "Terminé."
+            session.status = "done"
+            await _push(session, "final", {"output": final_output})
+            await _maybe_summarize_final_page(session, browser)
+            await _push(session, "done", {"status": "done"})
     except asyncio.TimeoutError:
         session.status = "stopped"
         await _push(session, "error", {"message": "Délai dépassé — session arrêtée."})
@@ -445,12 +578,35 @@ async def _run_agent(session: LiveSession) -> None:
         await _cleanup_session(session)
 
 
-async def start_session(user_id: str, task: str, consent_token: str) -> dict:
+def has_consent(user_id: str) -> bool:
+    """
+    The real consent gate: a preference persisted server-side, set only by
+    `POST /agent-live/consent` when the user clicked "J'accepte" in the UI.
+
+    Not a client-supplied token — a token the client can always resend is not
+    consent, it is a constant. Reading it from the user's own profile row
+    means the only way to set it is the endpoint that requires the user's own
+    auth token, same guarantee as every other per-user preference.
+    """
+    profile = database.fetch_profile(user_id) or {}
+    preferences = profile.get("preferences") or {}
+    return preferences.get("agentLiveConsent") is True
+
+
+def grant_consent(user_id: str) -> dict:
+    return database.update_preferences(user_id, {"agentLiveConsent": True})
+
+
+def revoke_consent(user_id: str) -> dict:
+    return database.update_preferences(user_id, {"agentLiveConsent": False})
+
+
+async def start_session(user_id: str, task: str) -> dict:
     refused = refuses_task(task)
     if refused:
         return {"ok": False, "refused": True, "reason": refused[0], "message": refused[1]}
 
-    if consent_token != CONSENT_TOKEN:
+    if not has_consent(user_id):
         return {
             "ok": False,
             "error": "consent_required",
@@ -461,6 +617,17 @@ async def start_session(user_id: str, task: str, consent_token: str) -> dict:
     session = LiveSession(session_id=session_id, user_id=user_id, task=task.strip())
 
     async with _lock:
+        active = sum(
+            1
+            for s in _sessions.values()
+            if s.user_id == user_id and s.status in ("pending", "running")
+        )
+        if active >= MAX_CONCURRENT_PER_USER:
+            return {
+                "ok": False,
+                "error": "too_many_sessions",
+                "message": "Une session de navigateur automatisé est déjà en cours.",
+            }
         _sessions[session_id] = session
 
     session._task_handle = asyncio.create_task(_run_agent(session))

@@ -2,6 +2,7 @@ import MiniGamesOnboarding from '@/components/mini-games/MiniGamesOnboarding';
 import NaviAdaptationPrompt from '@/components/NaviAdaptationPrompt';
 import NaviAuthScreen from '@/components/NaviAuthScreen';
 import NaviFloatingMic from '@/components/NaviFloatingMic';
+import NaviStartupErrorBoundary from '@/components/NaviStartupErrorBoundary';
 import NaviTouchCapture from '@/components/NaviTouchCapture';
 import NaviUserStateBackground from '@/components/NaviUserStateBackground';
 import naviVoice from '@/components/NaviVoice';
@@ -586,8 +587,10 @@ export default function RootLayout() {
   if (fontError) console.warn('[fonts] falling back to system faces:', fontError?.message || fontError);
 
   return (
-    <NaviAdaptationProvider>
-      <RootNavigator />
-    </NaviAdaptationProvider>
+    <NaviStartupErrorBoundary>
+      <NaviAdaptationProvider>
+        <RootNavigator />
+      </NaviAdaptationProvider>
+    </NaviStartupErrorBoundary>
   );
 }

@@ -122,6 +122,13 @@ function logVoice(event, detail = '') {
 class NaviVoiceService {
   constructor() {
     this.isSpeaking = false;
+    // A TRAILING GUARD, PAST WHEN isSpeaking ITSELF SAYS TRUE ENDED. Room
+    // echo and the microphone's own buffer tail outlive `onDone` by a beat —
+    // the wake-word engine picked up "Navy a besoin de vous…", Navi's own
+    // sentence, moments after `isSpeaking` had already flipped back to
+    // false. `hasFloor` below holds the gate a little longer than the
+    // narrower promise `isSpeaking` alone ever made.
+    this._speechCooldownUntil = 0;
     // WHAT NAVI STILL OWES THE USER. `isSpeaking` covers one utterance;
     // this covers the whole floor, including the gap between two of them —
     // which is when the microphone used to open onto Navi's own voice.
@@ -170,8 +177,12 @@ class NaviVoiceService {
     rnVoiceEngine.setSpeakingGate(() => this.isSpeaking || this.hasFloor);
     whisperEngine.setSpeakingGate(() => this.isSpeaking || this.hasFloor);
 
+    // Defer model download/init — doing it in the constructor races first paint
+    // and has hard-closed some Android dev builds on cold start.
     if (whisperEngine.available) {
-      whisperEngine.ensureReady().catch(() => {});
+      setTimeout(() => {
+        whisperEngine.ensureReady().catch(() => {});
+      }, 1500);
     }
   }
 
@@ -319,8 +330,21 @@ class NaviVoiceService {
     await this.stop();
   }
 
-  /** Does Navi still owe the user a sentence? Includes what is only queued. */
+  /**
+   * Does Navi still owe the user a sentence? Includes what is only queued —
+   * and the `POST_TTS_GRACE_MS` beat right after the last one ends.
+   *
+   * THE GAP THIS CLOSES. That grace period already existed, but only as an
+   * explicit `await sleep(POST_TTS_GRACE_MS)` dropped into specific call
+   * sequences (`_listenOneTurn`, the conversation loop) — never reaching the
+   * WAKE-WORD engine's own gate (`setSpeakingGate`, below), which polls
+   * `hasFloor` continuously and independently of those sequences. The wake
+   * engine picked up "Navy a besoin de vous…" — Navi's own sentence — the
+   * instant `isSpeaking` flipped back to false, because nothing in ITS gate
+   * knew a grace period was supposed to apply too.
+   */
   get hasFloor() {
+    if (Date.now() < this._speechCooldownUntil) return true;
     return speechQueue.hasFloor(this._speech);
   }
 
@@ -336,6 +360,7 @@ class NaviVoiceService {
         settled = true;
         if (safety) clearTimeout(safety);
         this.isSpeaking = false;
+        this._speechCooldownUntil = Date.now() + POST_TTS_GRACE_MS;
         this._voiceSpeakEnd();
         resolve();
       };

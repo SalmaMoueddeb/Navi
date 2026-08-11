@@ -275,13 +275,18 @@ export type AgentLiveStartResult = {
   error?: string
 }
 
-export async function startAgentLive(
-  task_description: string,
-  consent_token = "acknowledged"
-): Promise<AgentLiveStartResult> {
+export async function startAgentLive(task_description: string): Promise<AgentLiveStartResult> {
   return naviFetch<AgentLiveStartResult>("/api/v1/agent-live/start", {
     method: "POST",
-    body: { task_description, consent_token }
+    body: { task_description }
+  })
+}
+
+/** Persists explicit live-browser consent server-side — the actual gate `start_session` checks. */
+export async function setAgentLiveConsentServer(granted: boolean) {
+  return naviFetch<{ ok: boolean; agentLiveConsent: boolean }>("/api/v1/agent-live/consent", {
+    method: "POST",
+    body: { granted }
   })
 }
 
@@ -295,14 +300,45 @@ export async function agentLiveStatus(session_id: string) {
   )
 }
 
+/**
+ * How long to wait without receiving ANY event (including the server's
+ * keepalive "ping", sent every 30s while idle — see `agent_live.stream_events`)
+ * before treating the connection as dead. A few missed pings' worth of margin
+ * absorbs network jitter without letting a truly wedged stream hang the
+ * sidepanel forever if the backend crashes or the connection silently drops.
+ */
+const AGENT_LIVE_STREAM_IDLE_TIMEOUT_MS = 75_000
+
 /** SSE stream for a live-browser agent session. */
 export async function streamAgentLive(
   session_id: string,
   onEvent: (event: string, data: Record<string, unknown>) => void
 ): Promise<void> {
   const headers = await authHeaders(false)
-  const res = await fetch(`${API_URL}/api/v1/agent-live/stream/${session_id}`, { headers })
+  const controller = new AbortController()
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  const armIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => controller.abort(), AGENT_LIVE_STREAM_IDLE_TIMEOUT_MS)
+  }
+
+  let res: Response
+  try {
+    armIdleTimer()
+    res = await fetch(`${API_URL}/api/v1/agent-live/stream/${session_id}`, {
+      headers,
+      signal: controller.signal
+    })
+  } catch (e) {
+    if (idleTimer) clearTimeout(idleTimer)
+    if (e instanceof DOMException && e.name === "AbortError") {
+      throw new Error("Connexion au navigateur automatisé perdue (délai dépassé).")
+    }
+    throw e
+  }
+
   if (!res.ok || !res.body) {
+    if (idleTimer) clearTimeout(idleTimer)
     const text = await res.text().catch(() => "")
     throw new Error(`Agent live ${res.status}: ${text.slice(0, 180)}`)
   }
@@ -311,27 +347,41 @@ export async function streamAgentLive(
   const decoder = new TextDecoder()
   let buffer = ""
 
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-    const chunks = buffer.split("\n\n")
-    buffer = chunks.pop() || ""
-    for (const chunk of chunks) {
-      const lines = chunk.split("\n")
-      let event = "message"
-      let data = ""
-      for (const line of lines) {
-        if (line.startsWith("event:")) event = line.slice(6).trim()
-        if (line.startsWith("data:")) data += line.slice(5).trim()
-      }
-      if (!data) continue
+  try {
+    while (true) {
+      let chunk: ReadableStreamReadResult<Uint8Array>
       try {
-        onEvent(event, JSON.parse(data) as Record<string, unknown>)
-      } catch {
-        /* ignore */
+        chunk = await reader.read()
+      } catch (e) {
+        if (controller.signal.aborted) {
+          throw new Error("Connexion au navigateur automatisé perdue (délai dépassé).")
+        }
+        throw e
       }
-      if (event === "done") return
+      const { done, value } = chunk
+      if (done) break
+      armIdleTimer()
+      buffer += decoder.decode(value, { stream: true })
+      const parts = buffer.split("\n\n")
+      buffer = parts.pop() || ""
+      for (const part of parts) {
+        const lines = part.split("\n")
+        let event = "message"
+        let data = ""
+        for (const line of lines) {
+          if (line.startsWith("event:")) event = line.slice(6).trim()
+          if (line.startsWith("data:")) data += line.slice(5).trim()
+        }
+        if (!data) continue
+        try {
+          onEvent(event, JSON.parse(data) as Record<string, unknown>)
+        } catch {
+          /* ignore */
+        }
+        if (event === "done") return
+      }
     }
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer)
   }
 }

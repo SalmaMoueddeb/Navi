@@ -46,6 +46,15 @@ from schemas import MAX_SUB_GOALS, VALID_SUB_GOAL_ACTIONS  # noqa: E402
 ACTIONABLE_INTENTS = {"direct_navigation", "specific_task"}
 MIN_CONFIDENCE = 0.6
 
+# Mirrors Agent5's own `_SUB_GOAL_VERBS` "open_result" pattern and
+# `_EXPLORATORY_MARKERS`' search verbs (duplicated deliberately, same
+# reasoning as ACTIONABLE_INTENTS above) — see `_click_already_satisfied`.
+_OPEN_RESULT_ONLY_RE = re.compile(
+    r"^\s*(?:clique|clic\s|ouvre|ouvrir|ouvrez|selectionne|s[ée]lectionne|choisis)\b",
+    re.IGNORECASE,
+)
+_SEARCH_VERB_RE = re.compile(r"cherch|recherch|trouv|search|find", re.IGNORECASE)
+
 PLANNABLE_ACTIONS = {
     "click",
     "type",
@@ -442,6 +451,46 @@ def admit_task(task: dict[str, Any]) -> dict[str, Any]:
         "success_criteria": _clean_goal_text(task.get("success_criteria"), 300),
         "sub_goals": _admit_sub_goals(task.get("sub_goals")),
     }
+
+
+def _click_already_satisfied(admitted: dict[str, Any], history: Optional[list[dict]]) -> bool:
+    """
+    True for a plain "click X" request whose one and only action already
+    succeeded and navigated — so the request is done, whatever leftover
+    `parameters` says.
+
+    THE BUG THIS GUARDS AGAINST. « Clique sur la première vidéo » is a click on
+    something already visible, not a search — but Agent 5 still has to name a
+    KNOWN_TASK_TYPES value and often falls back to `search_general` with a
+    `query` salvaged from the sentence (here, "premier video"). Rule 12 in
+    SYSTEM_PROMPT then reads that leftover `query` as still-unfulfilled work:
+    the planner lands on the new page — a video watch page, which has its own
+    search bar too — sees a query parameter and a search field, and launches a
+    search nobody asked for in this turn. One click-and-navigate, with no
+    `sub_goals` to say there was ever a second step, IS the whole request.
+
+    DELIBERATELY NARROW. Fires only when history has EXACTLY one entry (right
+    after the first action), that action was a successful `click` with
+    `effect == "navigation"`, there are no `sub_goals` (a real multi-step
+    request would have them), and `user_goal` both opens with a click/open
+    verb and contains no search verb anywhere — so "cherche des chatons sur
+    youtube" is never mistaken for "clique sur la première vidéo" just because
+    its first successful step also happened to be a click.
+    """
+    if admitted.get("sub_goals"):
+        return False
+    entries = history or []
+    if len(entries) != 1:
+        return False
+    first = _normalize_history_entry(entries[0] if isinstance(entries[0], dict) else {})
+    if not first or first.get("type") != "click" or not first.get("ok"):
+        return False
+    if first.get("effect") != "navigation":
+        return False
+    user_goal = str(admitted.get("user_goal") or "").strip()
+    if not user_goal or _SEARCH_VERB_RE.search(user_goal):
+        return False
+    return bool(_OPEN_RESULT_ONLY_RE.search(user_goal))
 
 
 def _search_field_refs(
@@ -1694,6 +1743,24 @@ def plan_next_action(
     """
     admitted = admit_task(task)
     elements = page.get("elements") or []
+
+    if _click_already_satisfied(admitted, history):
+        # Deterministic, no LLM call — same shortcut philosophy as the search-URL
+        # rewrite below: a rule that can be asserted on beats prompt wording that
+        # drifts with every model change. See `_click_already_satisfied`.
+        action = {
+            "type": "done",
+            "why": "Le clic demandé a déjà réussi et amené une nouvelle page — "
+            "aucune autre étape n'a été demandée.",
+            "task": admitted,
+            "provider": "deterministic",
+            "confidence": 0.95,
+        }
+        print(
+            "[navi-agent] plan_shortcut",
+            {"site": admitted.get("target_site"), "reason": "click_already_satisfied"},
+        )
+        return action
 
     import llm_gateway
     import vision_planner

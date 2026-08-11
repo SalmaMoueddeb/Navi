@@ -213,6 +213,17 @@ function isStepComplete(goal, context) {
       ) {
         return true;
       }
+      // THE BOULANGER CASE. A brand checkbox or sort radio that filters the
+      // page IN PLACE — no navigation, same element count — moves nothing
+      // this switch could see except the "Afficher les N résultats" counter
+      // itself. `resultCountChanged` (computed device-side by
+      // `actionEvaluation.js::detectChanges`, threaded through from
+      // `_updateGoalProgress`) is the one signal that actually witnessed the
+      // filter take effect; trust it before falling back to the weaker,
+      // site-specific heuristics below.
+      if (context.resultCountChanged) {
+        return true;
+      }
       const before = Number(context.beforeElementCount);
       const after = Number(context.afterElementCount);
       if (
