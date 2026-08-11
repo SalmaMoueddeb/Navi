@@ -171,7 +171,7 @@ function Index() {
 
       <footer className="mx-auto max-w-6xl px-6 pb-12 text-center text-xs text-muted-foreground">
         © {new Date().getFullYear()} Navi · Built with people with reduced mobility and impairments
-        at the centre.
+        at the centre. Navi is an AI and may make mistakes.
       </footer>
     </div>
   );

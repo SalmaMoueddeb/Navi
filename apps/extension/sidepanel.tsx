@@ -1,16 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 
 import { ProfileOnboarding } from "~components/ProfileOnboarding"
-import {
-  confirmAndRun,
-  runUserMessage,
-  type ChatTurn,
-  type PendingTask
-} from "~lib/agentLoop"
+import { runUserMessage, type ChatTurn } from "~lib/agentLoop"
 import {
   agentLiveStatus,
   fetchProfile,
   respondAdaptation,
+  setAgentLiveConsentServer,
   speakText,
   startAgentLive,
   stopAgentLive,
@@ -64,7 +60,6 @@ function SidePanel() {
   const [busy, setBusy] = useState(false)
   const [streaming, setStreaming] = useState("")
   const [statusKind, setStatusKind] = useState<StatusKind>("online")
-  const [pending, setPending] = useState<PendingTask | null>(null)
   const [voiceStatus, setVoiceStatus] = useState("Maintenir pour parler")
   const [transcript, setTranscript] = useState("")
   const [holding, setHolding] = useState(false)
@@ -77,7 +72,11 @@ function SidePanel() {
   } | null>(null)
   const [ttsMute, setTtsMute] = useState(false)
   const [showOnboarding, setShowOnboarding] = useState(false)
-  const [onboardingDone, setOnboardingDone] = useState(true)
+  // Safe default is "not done": the mount effect below resolves the real
+  // value from storage almost immediately, but assuming `true` here would
+  // hide the "Profil non configuré" nudge for a genuinely new user during
+  // that window — or permanently, if the storage read ever fails silently.
+  const [onboardingDone, setOnboardingDone] = useState(false)
   const [agentMode, setAgentMode] = useState<AgentMode>("dom")
   const [liveConsent, setLiveConsent] = useState<AgentLiveConsent>("unknown")
   const [liveTask, setLiveTask] = useState("")
@@ -110,11 +109,6 @@ function SidePanel() {
       setTtsMute((await storage.get("navi_tts_mute")) === true)
       setLiveConsent(await getAgentLiveConsent())
       setOnboardingDone(await getOnboardingDone())
-      if ((await storage.get("navi_open_onboarding")) === true) {
-        await storage.remove("navi_open_onboarding")
-        setShowOnboarding(true)
-        setTab("adapt")
-      }
       const session = await loadAgentSession<{ turns?: ChatTurn[]; url?: string }>()
       if (session?.turns?.length) {
         setAgentLog((prev) => [
@@ -123,31 +117,6 @@ function SidePanel() {
         ])
       }
     })()
-
-    const onStorage = (
-      changes: Record<string, chrome.storage.StorageChange>,
-      area: string
-    ) => {
-      if (area === "local" && changes.navi_open_onboarding?.newValue === true) {
-        void storage.remove("navi_open_onboarding")
-        setShowOnboarding(true)
-        setTab("adapt")
-      }
-    }
-    chrome.storage.onChanged.addListener(onStorage)
-
-    const onMsg = (message: { action?: string }) => {
-      if (message?.action === "NAVI_OPEN_ONBOARDING") {
-        setShowOnboarding(true)
-        setTab("adapt")
-      }
-    }
-    chrome.runtime.onMessage.addListener(onMsg)
-
-    return () => {
-      chrome.storage.onChanged.removeListener(onStorage)
-      chrome.runtime.onMessage.removeListener(onMsg)
-    }
   }, [])
 
   const refreshAdaptation = useCallback(async () => {
@@ -181,11 +150,16 @@ function SidePanel() {
   }, [refreshAdaptation])
 
   const grantLiveConsent = useCallback(async () => {
+    // Server first: this is the record `start_session` actually trusts.
+    // Local flag only mirrors it for fast UI state (avoid re-fetching to
+    // decide whether to show the consent banner on every render).
+    await setAgentLiveConsentServer(true)
     await setAgentLiveConsent("granted")
     setLiveConsent("granted")
   }, [])
 
   const denyLiveConsent = useCallback(async () => {
+    await setAgentLiveConsentServer(false)
     await setAgentLiveConsent("denied")
     setLiveConsent("denied")
   }, [])
@@ -329,48 +303,6 @@ function SidePanel() {
     })
   }, [])
 
-  const runConfirmed = useCallback(
-    async (task: PendingTask, seed: ChatTurn[]) => {
-      setBusy(true)
-      setStatusKind("acting")
-      setTab("agent")
-      try {
-        const nav = await ensureBrowsableTab(
-          `${task.message} ${String(task.task.target_site || "")}`
-        )
-        if (nav.navigated) {
-          setAgentLog((prev) => [...prev.slice(-40), `Navigation → ${nav.url}`])
-        }
-        await tabSetAdaptMode("agent_safe")
-        const hidden = await tabHiddenSelectors().catch(() => [])
-        const { turns: next } = await confirmAndRun(task, {
-          getSnapshot: () => tabSnapshot(),
-          execute: (action) => tabExecute(action),
-          conversationHistory: seed,
-          adaptationActive: true,
-          hiddenSelectors: hidden,
-          onStep: (t) => setAgentLog((prev) => [...prev.slice(-40), t]),
-          persistState: (s) => persistAgentSession(s)
-        })
-        const bots = next.filter((t) => t.role === "bot")
-        appendTurns(bots)
-        await clearAgentSession()
-        await tabSetAdaptMode(await getAdaptationModePref())
-        const last = [...bots].reverse().find((t) => t.kind !== "step")
-        if (last?.text) await playTts(last.text)
-      } catch (e) {
-        appendTurns([{ role: "bot", text: e instanceof Error ? e.message : String(e) }])
-        await tabSetAdaptMode(await getAdaptationModePref())
-      } finally {
-        setPending(null)
-        setBusy(false)
-        setStatusKind("online")
-        setTab("chat")
-      }
-    },
-    [appendTurns, playTts]
-  )
-
   const sendText = useCallback(
     async (text: string, voice = false) => {
       const trimmed = text.trim()
@@ -420,6 +352,21 @@ function SidePanel() {
       else setTab("chat")
       appendTurns([{ role: "user", text: trimmed }])
 
+      // Agent-safe mode (elements hidden by adaptation stay reachable), the
+      // "agent" tab, and its log only activate once the loop actually acts on
+      // the page — not pre-emptively for every message, which would flicker
+      // hidden elements back into view for a plain chat reply.
+      let actedOnPage = false
+      const executeWithAdaptation = async (action: Record<string, unknown>) => {
+        if (!actedOnPage) {
+          actedOnPage = true
+          setStatusKind("acting")
+          setTab("agent")
+          await tabSetAdaptMode("agent_safe")
+        }
+        return tabExecute(action)
+      }
+
       try {
         const nav = await ensureBrowsableTab(trimmed)
         if (nav.navigated) {
@@ -433,24 +380,20 @@ function SidePanel() {
           setAgentLog((prev) => [...prev.slice(-40), `Navigation → ${nav.url}`])
         }
         const snap = await tabSnapshot()
-        const result = await runUserMessage(trimmed, snap, (action) => tabExecute(action), {
+        const hidden = await tabHiddenSelectors().catch(() => [])
+        const result = await runUserMessage(trimmed, snap, executeWithAdaptation, {
           voice,
           onToken: (acc) => setStreaming(acc),
           getSnapshot: () => tabSnapshot(),
           conversationHistory: turnsRef.current,
+          adaptationActive: true,
+          hiddenSelectors: hidden,
           onStep: (t) => setAgentLog((prev) => [...prev.slice(-40), t]),
           persistState: (s) => persistAgentSession(s)
         })
         setStreaming("")
         const bots = result.turns.filter((t) => t.role === "bot")
         appendTurns(bots)
-
-        if (result.phase === "needs_confirm" && result.pending) {
-          setPending(result.pending)
-          setTab("chat")
-        } else if (result.phase === "acting" || result.phase === "done") {
-          /* already narrated */
-        }
 
         const lastBot = [...bots].reverse().find((t) => t.kind !== "step")
         if (voice && lastBot?.text) await playTts(lastBot.text)
@@ -460,6 +403,11 @@ function SidePanel() {
         appendTurns([{ role: "bot", text: e instanceof Error ? e.message : String(e) }])
         setStatusKind("online")
       } finally {
+        if (actedOnPage) {
+          await clearAgentSession()
+          await tabSetAdaptMode(await getAdaptationModePref())
+          setTab("chat")
+        }
         setBusy(false)
       }
     },
@@ -664,35 +612,6 @@ function SidePanel() {
                 </div>
               )}
             </div>
-
-            {pending && (
-              <div className="confirm-card">
-                <h3>Confirmer l’action</h3>
-                <p>
-                  {String(pending.task.task_description || pending.message)}
-                  {"\n"}
-                  {String(pending.task.target_site || pending.snapshot.url || "")}
-                </p>
-                <div className="confirm-actions">
-                  <button
-                    type="button"
-                    className="ok"
-                    disabled={busy}
-                    onClick={() => void runConfirmed(pending, turns)}>
-                    Confirmer
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setPending(null)
-                      appendTurns([{ role: "bot", text: "D’accord, j’annule." }])
-                    }}>
-                    Annuler
-                  </button>
-                </div>
-              </div>
-            )}
 
             <div className="sugg-row">
               {[

@@ -35,21 +35,35 @@ async function openSidePanel(tabId?: number) {
   }
 }
 
+/**
+ * Try the floating widget first, side panel if that fails.
+ *
+ * The widget is a content script — Chrome refuses to inject those into
+ * chrome://, chrome-extension:// and the Web Store, no matter what the
+ * manifest declares (a platform restriction, not something this extension
+ * can opt out of). `sendMessage` to a tab with no listener there sets
+ * `chrome.runtime.lastError` instead of throwing, which is the only signal
+ * available to detect this and fall back. Only `chrome.action.onClicked`
+ * used to do this; the keyboard shortcut and the popup's "Ouvrir le widget"
+ * button silently did nothing on those pages.
+ */
+function openWidgetOrFallback(tabId: number, action: "NAVI_OPEN_WIDGET" | "NAVI_TOGGLE_WIDGET") {
+  chrome.tabs.sendMessage(tabId, { action }, () => {
+    if (chrome.runtime.lastError) void openSidePanel(tabId)
+  })
+}
+
 chrome.commands.onCommand.addListener((command) => {
   if (command === "toggle-widget") {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const id = tabs[0]?.id
-      if (id != null) chrome.tabs.sendMessage(id, { action: "NAVI_TOGGLE_WIDGET" })
+      if (id != null) openWidgetOrFallback(id, "NAVI_TOGGLE_WIDGET")
     })
   }
 })
 
 chrome.action?.onClicked?.addListener((tab) => {
-  if (tab.id != null) {
-    chrome.tabs.sendMessage(tab.id, { action: "NAVI_OPEN_WIDGET" }, () => {
-      if (chrome.runtime.lastError) void openSidePanel(tab.id)
-    })
-  }
+  if (tab.id != null) openWidgetOrFallback(tab.id, "NAVI_OPEN_WIDGET")
 })
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -63,10 +77,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const id = tabs[0]?.id
       if (id != null) {
-        chrome.tabs.sendMessage(
+        openWidgetOrFallback(
           id,
-          { action: message.action === "NAVI_TOGGLE_WIDGET" ? "NAVI_TOGGLE_WIDGET" : "NAVI_OPEN_WIDGET" },
-          () => void chrome.runtime.lastError
+          message.action === "NAVI_TOGGLE_WIDGET" ? "NAVI_TOGGLE_WIDGET" : "NAVI_OPEN_WIDGET"
         )
       }
     })
@@ -76,18 +89,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.action === "NAVI_OPEN_SIDE_PANEL") {
     void openSidePanel(sender.tab?.id).then(() => sendResponse({ ok: true }))
-    return true
-  }
-
-  if (message?.action === "NAVI_OPEN_ONBOARDING") {
-    void (async () => {
-      await storage.set("navi_open_onboarding", true)
-      await openSidePanel(sender.tab?.id)
-      chrome.runtime.sendMessage({ action: "NAVI_OPEN_ONBOARDING" }, () =>
-        void chrome.runtime.lastError
-      )
-      sendResponse({ ok: true })
-    })()
     return true
   }
 

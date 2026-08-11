@@ -2,10 +2,11 @@
 Navi web-extension API — separate process from the mobile backend.
 
 Shares agent code under `backends/` (imported via sys.path) but loads its own
-`.env` so LLM quotas never collide with the phone. Default port: 8001.
+`.env` so LLM quotas never collide with the phone. Default port: 8002 — must
+match PLASMO_PUBLIC_NAVI_API_URL in apps/extension/.env.
 
   cd backends-extension
-  uvicorn main:app --reload --reload-dir . --reload-dir ../backends --port 8001
+  uvicorn main:app --reload --reload-dir . --reload-dir ../backends --port 8002
 """
 
 from __future__ import annotations
@@ -39,9 +40,10 @@ from starlette.middleware.base import BaseHTTPMiddleware  # noqa: E402
 
 import agent4_runtime  # noqa: E402
 import agent6_runtime  # noqa: E402
+import agent_live  # noqa: E402
 import config  # noqa: E402
 from navi_client import set_navi_client  # noqa: E402
-from routers import browser, capabilities, chat, extension_agent, profile, voice, web, agent_live  # noqa: E402
+from routers import browser, capabilities, chat, extension_agent, profile, voice, web, agent_live as agent_live_router  # noqa: E402
 
 
 class ForceExtensionClient(BaseHTTPMiddleware):
@@ -73,7 +75,13 @@ app.include_router(web.router)
 app.include_router(browser.router)
 app.include_router(voice.router)
 app.include_router(extension_agent.router)
-app.include_router(agent_live.router)
+app.include_router(agent_live_router.router)
+
+
+@app.on_event("startup")
+async def _sweep_agent_live_temp_dirs() -> None:
+    """Remove `navi-live-*` profile dirs orphaned by a crash/restart mid-session."""
+    agent_live.sweep_stale_profile_dirs()
 
 
 def _probe(module_name: str, attribute: str) -> dict:

@@ -19,7 +19,10 @@ router = APIRouter(prefix="/api/v1/agent-live", tags=["agent-live"])
 
 class StartBody(BaseModel):
     task_description: str = Field(..., min_length=4, max_length=2000)
-    consent_token: str = Field(..., min_length=1, max_length=64)
+
+
+class ConsentBody(BaseModel):
+    granted: bool
 
 
 @router.post("/start")
@@ -32,8 +35,24 @@ async def start_live_agent(
     return await agent_live.start_session(
         user.user_id,
         payload.task_description,
-        payload.consent_token,
     )
+
+
+@router.post("/consent")
+async def set_live_agent_consent(
+    payload: ConsentBody,
+    user: AuthenticatedUser = Depends(current_user),
+):
+    """
+    Records (or revokes) explicit consent for the live-browser mode. This is
+    the only thing `start_session` trusts — see `agent_live.has_consent`.
+    """
+    preferences = (
+        agent_live.grant_consent(user.user_id)
+        if payload.granted
+        else agent_live.revoke_consent(user.user_id)
+    )
+    return {"ok": True, "agentLiveConsent": preferences.get("agentLiveConsent", False)}
 
 
 @router.get("/stream/{session_id}")

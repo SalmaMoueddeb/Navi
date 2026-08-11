@@ -14,7 +14,7 @@
  */
 
 const assert = require('assert');
-const { routeUserTurn } = require('../calculations/conversationRouting');
+const { routeUserTurn, looksLikePageQuestion } = require('../calculations/conversationRouting');
 
 let checks = 0;
 function check(label, fn) {
@@ -83,6 +83,94 @@ check('a photo never goes to the agent, even while it waits', () => {
     routeUserTurn(browsing({ hasImage: true, isAwaitingUser: true })),
     'chat'
   );
+});
+
+// --- isQuestion: a question about the page reaches the Q&A-capable chat --
+
+check('a page question after a finished task reaches the chat, not the agent', () => {
+  // THE BUG. "qu'est-ce qu'il y a sur cette page ?" right after a search
+  // used to go to agent.continueWithUserInput — a browsing instruction
+  // handler with no way to answer a question.
+  assert.strictEqual(routeUserTurn(browsing({ isQuestion: true })), 'chat');
+});
+
+check('a pending clarification still wins over a question', () => {
+  // Answering "oui" to a parked confirmation must never be read as a fresh
+  // question about the page, even if it happened to look like one.
+  assert.strictEqual(
+    routeUserTurn(browsing({ isQuestion: true, isAwaitingUser: true })),
+    'agent'
+  );
+});
+
+check('without isQuestion, the existing follow-up case is untouched', () => {
+  // Regression guard: omitting the new signal must behave exactly as before.
+  assert.strictEqual(routeUserTurn(browsing()), 'agent');
+  assert.strictEqual(routeUserTurn(browsing({ isQuestion: false })), 'agent');
+});
+
+check('a question with no page open still goes to chat (same as before)', () => {
+  assert.strictEqual(
+    routeUserTurn(browsing({ isPageOpen: false, isQuestion: true })),
+    'chat'
+  );
+});
+
+// --- looksLikePageQuestion ------------------------------------------------
+
+check('a trailing question mark is always a question', () => {
+  assert.strictEqual(looksLikePageQuestion('le prix ?'), true);
+});
+
+check('common French interrogatives are recognised, accents or not', () => {
+  for (const text of [
+    "Qu'est-ce qu'il y a sur cette page",
+    'Quel est le prix du premier',
+    'Comment ça marche',
+    'Pourquoi ce produit est en rupture',
+    'Combien coûte la livraison',
+    "Est-ce que c'est en stock",
+  ]) {
+    assert.strictEqual(looksLikePageQuestion(text), true, text);
+  }
+});
+
+check('où (opener only) is recognised, accented or not', () => {
+  assert.strictEqual(looksLikePageQuestion('Où sont les moins chers'), true);
+  assert.strictEqual(looksLikePageQuestion('ou sont les moins chers'), true);
+});
+
+check('qui (opener only) is recognised', () => {
+  assert.strictEqual(looksLikePageQuestion('Qui a écrit cet article'), true);
+});
+
+check('ordinary sentences containing "ou" or "qui" mid-sentence are not questions', () => {
+  // THE FALSE-POSITIVE THIS AVOIDS. "ou" (or) and "qui" (relative pronoun)
+  // are everyday words unrelated to "où" (where) and "qui a…" (who) once
+  // accents are stripped — anchoring them to the sentence opener is what
+  // keeps ordinary browsing instructions from being misread as questions.
+  assert.strictEqual(looksLikePageQuestion('un café ou un thé'), false);
+  assert.strictEqual(
+    looksLikePageQuestion('choisis le produit qui coûte le moins cher'),
+    false
+  );
+});
+
+check('browsing instructions are not questions', () => {
+  for (const text of [
+    'filtre selon le prix',
+    'clique sur le premier',
+    'va sur amazon.fr',
+    'ajoute au panier',
+  ]) {
+    assert.strictEqual(looksLikePageQuestion(text), false, text);
+  }
+});
+
+check('garbage input never throws', () => {
+  for (const bad of [null, undefined, '', '   ', 42, {}]) {
+    assert.strictEqual(looksLikePageQuestion(bad), false, JSON.stringify(bad));
+  }
 });
 
 check('the decision is a pure function of its signals', () => {

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react"
 
 import { createClient } from "@supabase/supabase-js"
 
+import { ProfileOnboarding } from "~components/ProfileOnboarding"
 import {
   getVoiceConsent,
   isMicGranted,
@@ -26,6 +27,7 @@ function Popup() {
   const [micGranted, setMicGranted] = useState(false)
   const [status, setStatus] = useState("")
   const [busy, setBusy] = useState(false)
+  const [showOnboarding, setShowOnboarding] = useState(false)
 
   useEffect(() => {
     ;(async () => {
@@ -117,6 +119,17 @@ function Popup() {
         </div>
       </div>
 
+      {showOnboarding ? (
+        <div className="popup-body">
+          <ProfileOnboarding
+            onClose={() => setShowOnboarding(false)}
+            onComplete={() => {
+              setShowOnboarding(false)
+              setStatus("Profil enregistré.")
+            }}
+          />
+        </div>
+      ) : (
       <div className="popup-body">
         {!signedIn ? (
           <div className="setting-card">
@@ -203,9 +216,7 @@ function Popup() {
           type="button"
           className="ghost"
           style={{ marginTop: 8 }}
-          onClick={() => {
-            chrome.runtime.sendMessage({ action: "NAVI_OPEN_ONBOARDING" })
-          }}>
+          onClick={() => setShowOnboarding(true)}>
           Configurer mon profil
         </button>
 
@@ -213,6 +224,7 @@ function Popup() {
           <p style={{ fontSize: 12, color: "var(--c3)", textAlign: "center", margin: 0 }}>{status}</p>
         )}
       </div>
+      )}
     </div>
   )
 }

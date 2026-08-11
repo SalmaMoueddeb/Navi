@@ -1,12 +1,7 @@
 import type { PlasmoCSConfig } from "plasmo"
 import { useCallback, useEffect, useRef, useState } from "react"
 
-import {
-  confirmAndRun,
-  runUserMessage,
-  type ChatTurn,
-  type PendingTask
-} from "~lib/agentLoop"
+import { runUserMessage, type ChatTurn } from "~lib/agentLoop"
 import { fetchProfile, respondAdaptation, speakText, transcribeAudio } from "~lib/api"
 import {
   accessibilityIntentFromMessage,
@@ -21,7 +16,13 @@ import {
   type AdaptationMode
 } from "~lib/pageBridge"
 import { guessSiteUrlFromMessage } from "~lib/tabBridge"
-import { isMicGranted, storage } from "~lib/storage"
+import {
+  clearManualAdaptation,
+  getManualAdaptation,
+  isMicGranted,
+  MANUAL_ADAPTATION_KEY,
+  storage
+} from "~lib/storage"
 
 export const config: PlasmoCSConfig = {
   matches: ["<all_urls>"],
@@ -39,18 +40,18 @@ type BubbleMode = "off" | "armed" | "triggered"
 type PanelMode = "collapsed" | "open" | "voice"
 type StatusKind = "online" | "listening" | "thinking" | "speaking" | "acting"
 
+const INITIAL_GREETING: ChatTurn = {
+  role: "bot",
+  text: "Salut ! J’ai analysé cette page. Tu veux un résumé ou je t’aide à chercher quelque chose ?"
+}
+
 const STOP_PHRASE = /^(stop|arrête|arrete|merci|ça suffit|ca suffit)\b/i
 const MAX_TURNS = 40
 
 function NaviWidget() {
   const [panel, setPanel] = useState<PanelMode>("collapsed")
   const [bubble, setBubble] = useState<BubbleMode>("off")
-  const [turns, setTurns] = useState<ChatTurn[]>([
-    {
-      role: "bot",
-      text: "Salut ! J’ai analysé cette page. Tu veux un résumé ou je t’aide à chercher quelque chose ?"
-    }
-  ])
+  const [turns, setTurns] = useState<ChatTurn[]>([INITIAL_GREETING])
   const [input, setInput] = useState("")
   const [busy, setBusy] = useState(false)
   const [streaming, setStreaming] = useState("")
@@ -58,7 +59,8 @@ function NaviWidget() {
   const [transcript, setTranscript] = useState("")
   const [statusKind, setStatusKind] = useState<StatusKind>("online")
   const [voiceLoop, setVoiceLoop] = useState(false)
-  const [pending, setPending] = useState<PendingTask | null>(null)
+  const [showAdapt, setShowAdapt] = useState(false)
+  const [manualAdaptation, setManualAdaptation] = useState<Record<string, unknown>>({})
   const [proposal, setProposal] = useState<{
     profile_id: string
     reason?: string
@@ -72,9 +74,19 @@ function NaviWidget() {
   const voiceLoopRef = useRef(false)
   const emptyTurnsRef = useRef(0)
   const panelRef = useRef<PanelMode>("collapsed")
+  // Server-proposed adaptation (from the profile) and the user's own manual
+  // toggles in this panel are kept separate and merged on every apply — a
+  // manual choice always wins on an overlapping key, and neither overwrites
+  // the other when only one of them changes.
   const lastAdaptationRef = useRef<Record<string, unknown> | null>(null)
+  const manualAdaptationRef = useRef<Record<string, unknown>>({})
   const turnsRef = useRef<ChatTurn[]>(turns)
   const startVoiceRef = useRef<(keepLoop?: boolean) => Promise<void>>()
+
+  const applyCombinedAdaptation = useCallback(() => {
+    const combined = { ...(lastAdaptationRef.current || {}), ...manualAdaptationRef.current }
+    applyPageAdaptation(combined)
+  }, [])
 
   useEffect(() => {
     voiceLoopRef.current = voiceLoop
@@ -88,7 +100,7 @@ function NaviWidget() {
   useEffect(() => {
     const el = threadRef.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [turns, streaming, busy, pending])
+  }, [turns, streaming, busy])
 
   const refreshWake = useCallback(async () => {
     const on = (await storage.get("navi_wake_on")) === true
@@ -104,7 +116,7 @@ function NaviWidget() {
       }
       if (profile.adaptation) {
         lastAdaptationRef.current = profile.adaptation
-        applyPageAdaptation(profile.adaptation)
+        applyCombinedAdaptation()
       }
       const mode = profile.preferences?.adaptationMode || "ask"
       const pendingAd = profile.metadata?.proposed_adaptation as
@@ -129,7 +141,7 @@ function NaviWidget() {
     } catch {
       /* not signed in */
     }
-  }, [])
+  }, [applyCombinedAdaptation])
 
   useEffect(() => {
     void refreshWake()
@@ -141,17 +153,42 @@ function NaviWidget() {
     void refreshAdaptation()
   }, [refreshAdaptation])
 
+  // Manual toggles persist across pages AND across surfaces — the popup
+  // writes the same storage key (see lib/storage.ts), so a change made there
+  // must apply here live, not just on the next page load.
+  useEffect(() => {
+    ;(async () => {
+      const saved = await getManualAdaptation()
+      manualAdaptationRef.current = saved
+      setManualAdaptation(saved)
+      applyCombinedAdaptation()
+    })()
+
+    const onStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      area: string
+    ) => {
+      if (area !== "local" || !changes[MANUAL_ADAPTATION_KEY]) return
+      const next = (changes[MANUAL_ADAPTATION_KEY].newValue as Record<string, unknown>) || {}
+      manualAdaptationRef.current = next
+      setManualAdaptation(next)
+      applyCombinedAdaptation()
+    }
+    chrome.storage.onChanged.addListener(onStorageChange)
+    return () => chrome.storage.onChanged.removeListener(onStorageChange)
+  }, [applyCombinedAdaptation])
+
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | null = null
     const reapply = () => {
-      if (lastAdaptationRef.current) applyPageAdaptation(lastAdaptationRef.current)
+      if (lastAdaptationRef.current || Object.keys(manualAdaptationRef.current).length) {
+        applyCombinedAdaptation()
+      }
     }
     const obs = new MutationObserver(() => {
       if (timer) clearTimeout(timer)
       timer = setTimeout(() => {
-        if (!document.getElementById("navi-page-adaptation") && lastAdaptationRef.current) {
-          reapply()
-        }
+        if (!document.getElementById("navi-page-adaptation")) reapply()
       }, 800)
     })
     obs.observe(document.documentElement, { childList: true, subtree: true })
@@ -268,6 +305,52 @@ function NaviWidget() {
     })
   }, [])
 
+  const clearHistory = useCallback(() => {
+    setTurns([INITIAL_GREETING])
+  }, [])
+
+  const setManualAdapt = useCallback(
+    (patch: Record<string, unknown>) => {
+      const next = { ...manualAdaptationRef.current, ...patch }
+      manualAdaptationRef.current = next
+      setManualAdaptation(next)
+      applyCombinedAdaptation()
+      // Full value, not the patch — avoids a second read-merge race in
+      // persistManualAdaptation against the in-memory `next` just computed.
+      void storage.set(MANUAL_ADAPTATION_KEY, next)
+    },
+    [applyCombinedAdaptation]
+  )
+
+  const toggleManualAdapt = useCallback(
+    (key: string) => {
+      setManualAdapt({ [key]: !manualAdaptationRef.current[key] })
+    },
+    [setManualAdapt]
+  )
+
+  const setFontScale = useCallback(
+    (scale: number | undefined) => {
+      setManualAdapt({ fontScale: scale })
+    },
+    [setManualAdapt]
+  )
+
+  const setContrastTheme = useCallback(
+    (theme: "bw" | "yellow" | undefined) => {
+      setManualAdapt({ contrastTheme: theme })
+    },
+    [setManualAdapt]
+  )
+
+  const resetManualAdapt = useCallback(() => {
+    manualAdaptationRef.current = {}
+    setManualAdaptation({})
+    if (lastAdaptationRef.current) applyPageAdaptation(lastAdaptationRef.current)
+    else clearPageAdaptation()
+    void clearManualAdaptation()
+  }, [])
+
   async function maybeNavigateForSite(message: string) {
     const dest = guessSiteUrlFromMessage(message)
     if (!dest) return
@@ -280,36 +363,6 @@ function NaviWidget() {
     appendBots([{ role: "bot", text: `J’ouvre ${dest}…`, kind: "step" }])
     location.href = dest
   }
-
-  const runConfirmed = useCallback(
-    async (task: PendingTask) => {
-      setBusy(true)
-      setStatusKind("acting")
-      setPanel("open")
-      try {
-        setAdaptationMode("agent_safe")
-        const { turns: next } = await confirmAndRun(task, {
-          getSnapshot: () => snapshotPage(),
-          execute: (a) => executeAction(a),
-          conversationHistory: turnsRef.current,
-          adaptationActive: true,
-          hiddenSelectors: getHiddenSelectors(),
-          onStep: () => undefined
-        })
-        appendBots(next.filter((t) => t.role === "bot"))
-        setAdaptationMode("assist")
-        if (lastAdaptationRef.current) applyPageAdaptation(lastAdaptationRef.current)
-      } catch (e) {
-        appendBots([{ role: "bot", text: e instanceof Error ? e.message : String(e) }])
-        setAdaptationMode("assist")
-      } finally {
-        setPending(null)
-        setBusy(false)
-        setStatusKind("online")
-      }
-    },
-    [appendBots]
-  )
 
   const sendText = useCallback(
     async (text: string, voice = false) => {
@@ -362,22 +415,37 @@ function NaviWidget() {
       setPanel(voice ? "voice" : "open")
       setTurns((prev) => [...prev, { role: "user", text: trimmed }])
 
+      // Agent-safe mode (elements hidden by adaptation stay reachable to the
+      // agent) turns on only once the loop actually acts on the page — not
+      // pre-emptively for every message, which would flicker hidden elements
+      // back into view for a plain chat reply that never touches the DOM.
+      let actedOnPage = false
+      const executeWithAdaptation = async (action: Record<string, unknown>) => {
+        if (!actedOnPage) {
+          actedOnPage = true
+          setStatusKind("acting")
+          setAdaptationMode("agent_safe")
+        }
+        return executeAction(action)
+      }
+
       try {
         await maybeNavigateForSite(trimmed)
-        const { turns: next, phase, pending: pend } = await runUserMessage(
+        const { turns: next } = await runUserMessage(
           trimmed,
           snapshotPage(),
-          (action) => executeAction(action),
+          executeWithAdaptation,
           {
             voice,
             onToken: (acc) => setStreaming(acc),
             getSnapshot: () => snapshotPage(),
-            conversationHistory: turnsRef.current
+            conversationHistory: turnsRef.current,
+            adaptationActive: true,
+            hiddenSelectors: getHiddenSelectors()
           }
         )
         setStreaming("")
         appendBots(next.filter((t) => t.role === "bot"))
-        if (phase === "needs_confirm" && pend) setPending(pend)
 
         const lastBot = [...next].reverse().find((t) => t.role === "bot" && t.kind !== "step")
         if (voice && lastBot?.text) {
@@ -403,6 +471,10 @@ function NaviWidget() {
           }, 400)
         }
       } finally {
+        if (actedOnPage) {
+          setAdaptationMode("assist")
+          if (lastAdaptationRef.current) applyPageAdaptation(lastAdaptationRef.current)
+        }
         setBusy(false)
       }
     },
@@ -619,7 +691,7 @@ function NaviWidget() {
                       : {})
                   }
                   lastAdaptationRef.current = merged
-                  applyPageAdaptation(merged)
+                  applyCombinedAdaptation()
                 } catch {
                   /* ignore */
                 }
@@ -649,6 +721,27 @@ function NaviWidget() {
               {statusLabel}
             </div>
           </div>
+          {!voice && (
+            <button
+              type="button"
+              className={`head-btn ${showAdapt ? "active" : ""}`}
+              onClick={() => setShowAdapt((v) => !v)}
+              title="Adapter l’affichage"
+              aria-label="Adapter l’affichage"
+              aria-pressed={showAdapt}>
+              <SlidersIcon />
+            </button>
+          )}
+          {!voice && !showAdapt && turns.length > 1 && (
+            <button
+              type="button"
+              className="head-btn"
+              onClick={clearHistory}
+              title="Effacer l’historique"
+              aria-label="Effacer l’historique">
+              <TrashIcon />
+            </button>
+          )}
           <button
             type="button"
             className="head-btn"
@@ -662,7 +755,107 @@ function NaviWidget() {
           </button>
         </div>
 
-        {!voice && (
+        {!voice && showAdapt && (
+          <div className="adapt-panel">
+            <div className="adapt-section">
+              <div className="adapt-label">Taille du texte</div>
+              <div className="adapt-row">
+                <button
+                  type="button"
+                  className={`adapt-btn ${manualAdaptation.fontScale === 0.85 ? "on" : ""}`}
+                  onClick={() => setFontScale(0.85)}>
+                  A-
+                </button>
+                <button
+                  type="button"
+                  className={`adapt-btn ${!manualAdaptation.fontScale ? "on" : ""}`}
+                  onClick={() => setFontScale(undefined)}>
+                  A
+                </button>
+                <button
+                  type="button"
+                  className={`adapt-btn ${manualAdaptation.fontScale === 1.25 ? "on" : ""}`}
+                  onClick={() => setFontScale(1.25)}>
+                  A+
+                </button>
+                <button
+                  type="button"
+                  className={`adapt-btn ${manualAdaptation.fontScale === 1.5 ? "on" : ""}`}
+                  onClick={() => setFontScale(1.5)}>
+                  A++
+                </button>
+              </div>
+            </div>
+
+            <div className="adapt-section">
+              <div className="adapt-label">Couleurs</div>
+              <div className="adapt-row">
+                <button
+                  type="button"
+                  className={`adapt-btn ${!manualAdaptation.contrastTheme ? "on" : ""}`}
+                  onClick={() => setContrastTheme(undefined)}>
+                  Normal
+                </button>
+                <button
+                  type="button"
+                  className={`adapt-btn ${manualAdaptation.contrastTheme === "bw" ? "on" : ""}`}
+                  onClick={() => setContrastTheme("bw")}>
+                  Noir/blanc
+                </button>
+                <button
+                  type="button"
+                  className={`adapt-btn ${manualAdaptation.contrastTheme === "yellow" ? "on" : ""}`}
+                  onClick={() => setContrastTheme("yellow")}>
+                  Jaune/noir
+                </button>
+              </div>
+            </div>
+
+            <label className="adapt-toggle">
+              <input
+                type="checkbox"
+                checked={!!manualAdaptation.dyslexiaFont}
+                onChange={() => toggleManualAdapt("dyslexiaFont")}
+              />
+              Police lecture facile (dyslexie)
+            </label>
+            <label className="adapt-toggle">
+              <input
+                type="checkbox"
+                checked={!!manualAdaptation.bigTargets}
+                onChange={() => toggleManualAdapt("bigTargets")}
+              />
+              Boutons et liens plus grands
+            </label>
+            <label className="adapt-toggle">
+              <input
+                type="checkbox"
+                checked={!!manualAdaptation.reduceMotion}
+                onChange={() => toggleManualAdapt("reduceMotion")}
+              />
+              Désactiver animations et transitions
+            </label>
+            <label className="adapt-toggle">
+              <input
+                type="checkbox"
+                checked={!!manualAdaptation.hideImages}
+                onChange={() => toggleManualAdapt("hideImages")}
+              />
+              Masquer les images
+            </label>
+
+            <div className="adapt-actions">
+              <button type="button" className="ghost" onClick={resetManualAdapt}>
+                Réinitialiser
+              </button>
+            </div>
+            <div className="adapt-hint">
+              La configuration complète du profil se fait depuis le popup Navi (icône dans la barre d’outils).
+            </div>
+          </div>
+        )}
+
+        {!voice && !showAdapt && (
           <>
             <div className="thread" ref={threadRef}>
               {turns.map((t, i) => (
@@ -683,30 +876,6 @@ function NaviWidget() {
                 </div>
               )}
             </div>
-
-            {pending && (
-              <div className="confirm-card">
-                <div className="confirm-title">Confirmer l’action</div>
-                <div className="confirm-body">
-                  {String(pending.task.task_description || pending.message)}
-                </div>
-                <div className="confirm-actions">
-                  <button type="button" className="ok" disabled={busy} onClick={() => void runConfirmed(pending)}>
-                    Confirmer
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost"
-                    disabled={busy}
-                    onClick={() => {
-                      setPending(null)
-                      appendBots([{ role: "bot", text: "D’accord, j’annule." }])
-                    }}>
-                    Annuler
-                  </button>
-                </div>
-              </div>
-            )}
 
             <div className="suggestions">
               {[
@@ -800,7 +969,7 @@ function NaviWidget() {
 
 function ChatIcon() {
   return (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2">
+    <svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="#fff" strokeWidth="2">
       <path d="M21 11.5a8.38 8.38 0 01-.9 3.8 8.5 8.5 0 01-7.6 4.7 8.38 8.38 0 01-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 01-.9-3.8 8.5 8.5 0 014.7-7.6 8.38 8.38 0 013.8-.9h.5a8.48 8.48 0 018 8v.5z" />
     </svg>
   )
@@ -825,6 +994,20 @@ function ChevronIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
       <path d="M6 9l6 6 6-6" />
+    </svg>
+  )
+}
+function TrashIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2m3 0-1 14a2 2 0 01-2 2H7a2 2 0 01-2-2L4 6h16z" />
+    </svg>
+  )
+}
+function SlidersIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6" />
     </svg>
   )
 }
@@ -864,7 +1047,7 @@ const WIDGET_CSS = `
   color: #0F172A;
 }
 .bubble {
-  width: 56px; height: 56px; border-radius: 50%; border: none; cursor: pointer;
+  width: 64px; height: 64px; border-radius: 50%; border: none; cursor: pointer;
   background:
     radial-gradient(circle at 32% 28%, rgba(255,255,255,.9), rgba(255,255,255,0) 40%),
     linear-gradient(150deg, #8b9cf0, #b98fe8 55%, #f3a6cf);
@@ -897,7 +1080,7 @@ const WIDGET_CSS = `
   50% { transform: scale(1.08); opacity: .9; }
 }
 .panel {
-  display: none; width: 360px; max-height: min(640px, 78vh);
+  display: none; width: 420px; max-height: min(700px, 82vh);
   background: rgba(255, 255, 255, 0.98);
   border-radius: 22px; margin-bottom: 14px;
   border: 1px solid #e2e8f0; box-shadow: 0 18px 40px -12px rgba(90,70,160,.28);
@@ -929,6 +1112,40 @@ const WIDGET_CSS = `
   transition: all 150ms ease-in-out;
 }
 .head-btn:hover { background: rgba(37, 99, 235, 0.1); color: #2563EB; }
+.head-btn.active { background: rgba(37, 99, 235, 0.15); color: #2563EB; }
+.adapt-panel {
+  flex: 1; overflow-y: auto; padding: 16px 14px; display: flex; flex-direction: column; gap: 14px;
+  background: rgba(250, 247, 252, 0.9);
+}
+.adapt-section { display: flex; flex-direction: column; gap: 6px; }
+.adapt-label { font-size: 12.5px; font-weight: 700; color: #334155; }
+.adapt-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.adapt-btn {
+  flex: 1; min-width: 64px; min-height: 38px; border-radius: 10px; cursor: pointer;
+  border: 1px solid #cbd5e1; background: #fff; color: #0F172A; font-weight: 600; font-size: 13px;
+  transition: all 150ms ease-in-out;
+}
+.adapt-btn:hover { background: rgba(37, 99, 235, 0.08); border-color: #2563EB; }
+.adapt-btn.on {
+  background: linear-gradient(135deg, #2563EB, #3B82F6); border-color: transparent; color: #fff;
+}
+.adapt-toggle {
+  display: flex; align-items: center; gap: 10px; font-size: 13px; color: #0F172A;
+  padding: 10px 12px; border-radius: 12px; background: #fff; border: 1px solid #e2e8f0;
+  cursor: pointer; min-height: 40px;
+}
+.adapt-toggle input { width: 17px; height: 17px; accent-color: #2563EB; cursor: pointer; }
+.adapt-actions { display: flex; gap: 8px; margin-top: 4px; }
+.adapt-actions button {
+  flex: 1; min-height: 40px; border-radius: 10px; font-weight: 700; cursor: pointer;
+  border: 1px solid #cbd5e1; background: #fff; color: #0F172A; transition: all 150ms ease-in-out;
+}
+.adapt-actions button:hover { background: rgba(248, 250, 252, 0.9); }
+.adapt-actions button.ok {
+  background: linear-gradient(135deg, #2f9a84, #3fb99e); border: none; color: #fff;
+}
+.adapt-actions button.ok:hover { opacity: 0.9; }
+.adapt-hint { font-size: 11.5px; color: #64748b; line-height: 1.5; text-align: center; }
 .thread {
   flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 8px;
   background: rgba(250, 247, 252, 0.9);
@@ -1031,31 +1248,6 @@ const WIDGET_CSS = `
   animation: send-spin .7s linear infinite;
 }
 @keyframes send-spin { to { transform: rotate(360deg); } }
-.confirm-card {
-  margin: 0 14px 10px; padding: 12px 12px 12px 14px; border-radius: 14px;
-  background: rgba(255, 255, 255, 0.98); border: 1px solid #e2e8f0;
-  border-left: 4px solid #2f9a84;
-  box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
-}
-.confirm-title { font-weight: 700; font-size: 13px; margin-bottom: 4px; color: #0F172A; }
-.confirm-body { font-size: 12px; color: #334155; margin-bottom: 10px; line-height: 1.45; }
-.confirm-actions { display: flex; gap: 8px; }
-.confirm-actions button {
-  flex: 1; min-height: 36px; border-radius: 10px; font-weight: 600; cursor: pointer;
-  border: 1px solid #cbd5e1; background: #fff; color: #0F172A;
-  transition: all 150ms ease-in-out;
-}
-.confirm-actions button:hover {
-  background: rgba(248, 250, 252, 0.9);
-  transform: translateY(-1px);
-}
-.confirm-actions button.ok {
-  background: linear-gradient(135deg, #2f9a84, #3fb99e); border: none; color: #fff;
-}
-.confirm-actions button.ok:hover {
-  opacity: 0.9;
-}
-.confirm-actions button.ghost { background: #fff; }
 .voice-mode {
   padding: 28px 18px 22px; display: flex; flex-direction: column; align-items: center; gap: 12px;
   background: rgba(250, 247, 252, 0.9);
@@ -1123,7 +1315,7 @@ const WIDGET_CSS = `
   transform: scale(1.05);
 }
 .navi-proposal {
-  width: 360px; margin-bottom: 10px; padding: 12px 14px 12px 16px; border-radius: 16px;
+  width: 420px; margin-bottom: 10px; padding: 12px 14px 12px 16px; border-radius: 16px;
   background: rgba(255, 255, 255, 0.98);
   border: 1px solid #e2e8f0;
   border-left: 4px solid #2563EB;
@@ -1149,7 +1341,7 @@ const WIDGET_CSS = `
 }
 @media (prefers-reduced-motion: reduce) {
   .bubble .ring, .orb-wave, .typing span, .voice-bars span, .icon-btn.send:disabled::after { animation: none !important; }
-  .head-btn, .icon-btn, .vbtn, .sugg, .confirm-actions button { transition: none !important; }
+  .head-btn, .icon-btn, .vbtn, .sugg { transition: none !important; }
 }
 `
 

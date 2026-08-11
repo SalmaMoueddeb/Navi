@@ -29,7 +29,6 @@ export type PendingTask = {
 
 export type RunPhase =
   | "reply"
-  | "needs_confirm"
   | "clarification"
   | "infeasible"
   | "acting"
@@ -39,7 +38,6 @@ export type RunResult = {
   turns: ChatTurn[]
   done: boolean
   phase: RunPhase
-  pending?: PendingTask
 }
 
 const MAX_STEPS = 16
@@ -179,9 +177,6 @@ export type AgentLoopOpts = {
   onStep?: (text: string) => void
   getSnapshot: () => Promise<PageSnapshot> | PageSnapshot
   execute: (action: Record<string, unknown>) => Promise<ActionResult>
-  /** When true, start acting without confirm card (user already confirmed). */
-  confirmed?: boolean
-  pending?: PendingTask
   adaptationActive?: boolean
   hiddenSelectors?: string[]
   conversationHistory?: ChatTurn[]
@@ -400,7 +395,7 @@ async function runAgentLoop(
   return { turns, done: true, phase: "done" }
 }
 
-/** Chat + optional confirm gate + Agent8 loop. */
+/** Chat + Agent8 loop — runs actions immediately, no confirm step. */
 export async function runUserMessage(
   message: string,
   snapshot: PageSnapshot | null,
@@ -414,10 +409,6 @@ export async function runUserMessage(
     ...opts,
     getSnapshot,
     execute
-  }
-
-  if (opts.confirmed && opts.pending) {
-    return runAgentLoop(opts.pending, loopOpts, opts.conversationHistory || [])
   }
 
   const turns: ChatTurn[] = [{ role: "user", text: message }]
@@ -491,7 +482,7 @@ export async function runUserMessage(
   }
 
   const task = taskFromWebTask(chat.webTask, message, snapshot.url)
-  if (task.confidence < 0.6 && !opts.confirmed) {
+  if (task.confidence < 0.6) {
     turns.push({
       role: "bot",
       text: "Je ne suis pas assez sûr pour agir — peux-tu préciser la tâche ?"
@@ -518,24 +509,5 @@ export async function runUserMessage(
     analysis
   }
 
-  // Confirm-first unless voice (hands-free) or already confirmed.
-  if (!opts.confirmed && !opts.voice) {
-    const site = String(task.target_site || snapshot.url || "")
-    const desc = String(task.task_description || message)
-    turns.push({
-      role: "bot",
-      text: `Je peux le faire sur cette page.\nSite: ${site}\nTâche: ${desc}\nConfirme pour que j’agisse.`,
-      kind: "system"
-    })
-    return { turns, done: false, phase: "needs_confirm", pending }
-  }
-
   return runAgentLoop(pending, loopOpts, turns)
-}
-
-export async function confirmAndRun(
-  pending: PendingTask,
-  opts: AgentLoopOpts
-): Promise<RunResult> {
-  return runAgentLoop(pending, { ...opts, confirmed: true, pending }, opts.conversationHistory || [])
 }

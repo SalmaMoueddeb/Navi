@@ -54,6 +54,7 @@ import { terminalActions } from '@/services/calculations/actionNarration';
 import { cancelChatMessage, getMessages, isSending, subscribeMessages, dismissVoiceReadPrompt } from '@/services/naviChatSession';
 import NaviActionNarration from './NaviActionNarration';
 import NaviMessageBubble from './NaviMessageBubble';
+import NaviChip from './ui/NaviChip';
 import naviVoice from './NaviVoice';
 import { interpretVoiceResult, messageForDictationError } from '@/services/voice/voiceMicHandler';
 
@@ -109,6 +110,9 @@ export default function NaviChatDock({
   onAgentDismiss,
   /** Extra px above the tab bar so the dock does not cover BrowserScreen Adapter. */
   chromeLift = 0,
+  /** A real page is loaded — not the search home screen, not an error. Gates
+   * the Q&A suggestion chips: there is nothing to ask about otherwise. */
+  pageOpen = false,
 }) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
@@ -715,7 +719,9 @@ export default function NaviChatDock({
         {
           bottom: keyboardHeight,
           // Keep the composer in the remaining viewport above the keyboard.
-          maxHeight: keyboardHeight > 0 ? '38%' : '45%',
+          // Smaller than before on purpose: at 45% the expanded transcript
+          // covered close to half the page the user was trying to read.
+          maxHeight: keyboardHeight > 0 ? '28%' : '34%',
         },
       ]}
     >
@@ -756,6 +762,31 @@ export default function NaviChatDock({
           ))
         )}
       </ScrollView>
+
+      {/* THE Q&A ENTRY POINT. The page-content pipeline
+          (routers/chat.py::_page_context_prompt_block) has been able to
+          answer "qu'est-ce qu'il y a sur cette page ?" since the previous
+          pass, but nothing invited the question — the only hint was an
+          empty-transcript message that stopped showing the moment any
+          search produced a result, which is to say almost immediately.
+          Gated on the same three things that make a question answerable
+          right now: a real page to ask about, and the agent neither waiting
+          on the user nor mid-action. Not gated on an empty transcript — that
+          was exactly the condition that made this invisible in practice. */}
+      {pageOpen && !needsAnswer && !busy && !agentIsLive(agentState) ? (
+        <View style={s.qnaChips}>
+          <NaviChip
+            label="Qu'y a-t-il sur cette page ?"
+            onPress={() => setInput("Qu'y a-t-il sur cette page ?")}
+            accessibilityHint="Place cette question dans le message"
+          />
+          <NaviChip
+            label="Résume cette page"
+            onPress={() => setInput('Résume cette page')}
+            accessibilityHint="Place cette question dans le message"
+          />
+        </View>
+      ) : null}
 
       <View
         style={[
@@ -974,6 +1005,14 @@ function makeStyles(t) {
       color: c.textMuted,
       paddingVertical: 16,
       textAlign: 'center',
+    },
+
+    qnaChips: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 8,
+      paddingHorizontal: 16,
+      paddingBottom: 10,
     },
 
     composer: {
