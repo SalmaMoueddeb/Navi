@@ -103,6 +103,11 @@ export function recordVisit(url, storage) {
   const existing = cache[host];
   cache[host] = {
     host,
+    // A NAME THE USER GAVE OUTLIVES EVERY LATER VISIT. Without carrying it
+    // forward here, renaming « ameli.fr » to « Ma sécu » would last exactly
+    // until the next time they opened it, which is the one moment they are
+    // guaranteed to be looking at the tile.
+    ...(existing?.label ? { label: existing.label } : null),
     // THE ROOT, never the page that happened to be open.
     //
     // Storing the visited URL made the tile a bookmark to whatever was last
@@ -139,6 +144,62 @@ function rank(a, b) {
 export function topSites(limit = 8) {
   if (!cache) return [];
   return Object.values(cache).sort(rank).slice(0, limit);
+}
+
+/**
+ * The sites this person opened most recently, newest first.
+ *
+ * SEPARATE FROM `topSites` RATHER THAN REPLACING ITS ORDER. The count-first rank
+ * exists for a reason written at the top of this file: recency alone reshuffles
+ * the grid after every visit, so the tile someone is reaching for moves while
+ * their thumb is already travelling — and this app is used by people for whom
+ * that is the difference between a tap and a misfire. Both orders are available
+ * so the screen can choose, and the choice stays visible in the caller.
+ */
+export function recentSites(limit = 8) {
+  if (!cache) return [];
+  return Object.values(cache)
+    .slice()
+    .sort((a, b) => (b.last || 0) - (a.last || 0))
+    .slice(0, limit);
+}
+
+/**
+ * Give a site a name of the user's choosing.
+ *
+ * An empty or whitespace-only name CLEARS the custom label rather than storing
+ * one, so a user who deletes the text is returned to the default rather than
+ * left with a nameless tile they cannot identify or fix.
+ */
+export function renameSite(host, label, storage) {
+  const key = hostOf(host) || String(host || '').trim();
+  if (!key || !cache?.[key]) return false;
+  const clean = String(label || '').trim().slice(0, 40);
+  if (clean) {
+    cache[key] = { ...cache[key], label: clean };
+  } else {
+    const { label: _dropped, ...rest } = cache[key];
+    cache[key] = rest;
+  }
+  if (storage) scheduleSave(storage);
+  notify();
+  return true;
+}
+
+/**
+ * Forget a site entirely.
+ *
+ * It can come back — this records visits, and visiting it again re-adds it.
+ * That is the honest behaviour for a usage list, and it is why removal is
+ * offered as tidying rather than as a promise never to show the site again.
+ */
+export function removeSite(host, storage) {
+  const key = hostOf(host) || String(host || '').trim();
+  if (!key || !cache?.[key]) return false;
+  delete cache[key];
+  if (storage) scheduleSave(storage);
+  notify();
+  return true;
 }
 
 export function subscribeSiteUsage(fn) {

@@ -32,7 +32,95 @@
 
 const STRINGS = {
   fr: {
+    // — Time-of-day greetings —
+    // French has TWO greetings where English has three: « Bonjour » covers both
+    // morning and afternoon. Mapping both buckets onto the same word here is
+    // the point of keying by time-of-day rather than by greeting word.
+    'time.morning': 'Bonjour',
+    'time.afternoon': 'Bonjour',
+    'time.evening': 'Bonsoir',
+    'time.night': 'Bonsoir',
+
+    // — Navigate (home) —
+    // TWO LINES, TWO KEYS. The greeting is one sentence split across two lines
+    // on screen, and where it breaks is a translator's decision, not a
+    // renderer's — so each line is its own string rather than one string cut on
+    // a newline the code inserted.
+    'nav.greeting.named': '{hello} {name}',
+    'nav.greeting.anon': '{hello}',
+    'nav.greeting.line2': 'C’est Navi !',
+    'nav.search.placeholder': 'Rechercher ou saisir une URL',
+    'nav.sites.recent': 'Vos sites récents',
+    'nav.sites.start': 'Pour commencer',
+    'nav.sites.edit': 'Modifier',
+    'nav.sites.done': 'Terminé',
+    'nav.sites.hint':
+      'Touchez un site pour le renommer, ou × pour le retirer. Un site retiré revient si vous le visitez à nouveau.',
+    'nav.rename.title': 'Nom du site',
+    'nav.rename.save': 'Enregistrer',
+    'nav.rename.hint': 'Laissez vide pour revenir au nom d’origine',
+
+    // — Tab bar —
+    'tab.navigate': 'Navigation',
+    'tab.navi': 'Navi',
+    'tab.scanner': 'Scanneur',
+    'tab.compte': 'Compte',
+
+    // — Welcome —
+    'welcome.title': 'Salut, moi c’est Navi !',
+    'welcome.subtitle':
+      'Je ne vais pas te demander de choisir un handicap, ni de fouiller dans un menu de réglages. Je regarde simplement comment tu aimes te servir des choses — et je réorganise le web autour de ça.',
+    'welcome.feature.sites': 'Adapte les sites web',
+    'welcome.feature.display': 'Personnalise l’affichage',
+    'welcome.feature.voice': 'Guidage vocal',
+    'welcome.cta': 'C’est parti !',
+    'welcome.haveAccount': 'Déjà un compte ? Connexion',
+    'welcome.hint': 'Dis « Navi » ou appuie pour continuer',
+    'welcome.sound.on': 'Le son est activé !',
+    'welcome.sound.mute': 'Couper le son',
+    'welcome.sound.unmute': 'Activer le son',
+
+    // — Navi chat —
+    'chat.hero.title': 'Discute avec Navi',
+    // No forced line break. Where a sentence should wrap depends on how long
+    // it is in each language and how big the user's text is set; a newline
+    // baked in here is right in French at one size and wrong everywhere else.
+    'chat.hero.sub': 'Pose-moi n’importe quelle question ou envoie-moi une photo !',
+    'chat.status.listening': 'Je t’écoute…',
+    'chat.status.speaking': 'Je réponds…',
+    'chat.status.typing': 'écrit…',
+    'chat.status.idle': 'Ici, tranquillement',
+    'chat.placeholder': 'Demande-moi ce que tu veux…',
+    'chat.disclaimer': 'Navi est une IA et peut se tromper.',
+    'chat.suggest.joke': 'Raconte-moi une blague',
+    'chat.suggest.focus': 'Aide-moi à rester concentré',
+    'chat.suggest.youtube': 'Ouvre YouTube',
+    'chat.send': 'Envoyer',
+    'chat.stop': 'Arrêter la réponse',
+    'chat.stop.hint': 'Vous pourrez modifier votre demande',
+    'chat.interrupted': 'Réponse interrompue',
+
     // — Compte, headings and chrome —
+    // — What Navi SAYS. Spoken, not drawn: these go through TTS, so they are
+    //   read in the voice locale that voiceLocale.js is pointing at. A French
+    //   sentence handed to an English voice is not merely untranslated, it is
+    //   mispronounced.
+    'voice.exit.0': 'D’accord, je repasse en veille. À bientôt !',
+    'voice.exit.1': 'Compris, je m’arrête. Dis « Navi » quand tu as besoin.',
+    'voice.exit.2': 'Pas de problème, je te laisse. À plus !',
+    'voice.exit.3': 'Ok, je me mets en pause. Appelle-moi si besoin.',
+    'voice.ok': 'D’accord.',
+    'voice.yes': 'Oui ?',
+    'voice.yesWhat': 'Oui ? Que voulez-vous faire ?',
+    'voice.sleep': 'Je repasse en veille. Dis « Navi » quand tu as besoin.',
+    'voice.welcome': 'Parfait ! Bienvenue dans l’aventure Navi !',
+    'voice.consent.prompt': 'Voulez-vous utiliser l’interaction vocale ? Dites oui ou non.',
+    'voice.consent.retry': 'Souhaitez-vous utiliser la voix ? Dites oui ou non.',
+    'voice.consent.declined':
+      'D’accord. Dites « Navi » ou appuyez sur le micro quand vous voulez réessayer.',
+    'voice.empty': 'Je n’ai rien entendu. Réessayez.',
+    'voice.yesOrNo': 'Dites oui ou non.',
+
     'compte.title': 'Mon compte',
     'compte.subtitle': 'Tes réglages et ton profil Navi.',
     'compte.section.preferences': 'Préférences',
@@ -115,6 +203,75 @@ const STRINGS = {
   },
 
   en: {
+    'time.morning': 'Good morning',
+    'time.afternoon': 'Good afternoon',
+    'time.evening': 'Good evening',
+    'time.night': 'Good evening',
+
+    'nav.greeting.named': '{hello} {name}',
+    'nav.greeting.anon': '{hello}',
+    'nav.greeting.line2': 'It’s Navi!',
+    'nav.search.placeholder': 'Search or enter a URL',
+    'nav.sites.recent': 'Your recent sites',
+    'nav.sites.start': 'To get started',
+    'nav.sites.edit': 'Edit',
+    'nav.sites.done': 'Done',
+    'nav.sites.hint':
+      'Tap a site to rename it, or × to remove it. A removed site comes back if you visit it again.',
+    'nav.rename.title': 'Site name',
+    'nav.rename.save': 'Save',
+    'nav.rename.hint': 'Leave empty to restore the original name',
+
+    'tab.navigate': 'Navigate',
+    'tab.navi': 'Navi',
+    'tab.scanner': 'Scanner',
+    'tab.compte': 'Account',
+
+    'welcome.title': 'Hi, I’m Navi!',
+    'welcome.subtitle':
+      'I won’t ask you to pick a disability, or to dig through a settings menu. I just watch how you like to use things — and I rearrange the web around that.',
+    'welcome.feature.sites': 'Adapts websites',
+    'welcome.feature.display': 'Personalises the display',
+    'welcome.feature.voice': 'Voice guidance',
+    'welcome.cta': 'Let’s go!',
+    'welcome.haveAccount': 'Already have an account? Sign in',
+    'welcome.hint': 'Say “Navi” or tap to continue',
+    'welcome.sound.on': 'Sound is on!',
+    'welcome.sound.mute': 'Mute',
+    'welcome.sound.unmute': 'Unmute',
+
+    'chat.hero.title': 'Chat with Navi',
+    'chat.hero.sub': 'Ask me anything or send me a photo!',
+    'chat.status.listening': 'Listening…',
+    'chat.status.speaking': 'Answering…',
+    'chat.status.typing': 'typing…',
+    'chat.status.idle': 'Here, whenever you need me',
+    'chat.placeholder': 'Ask me anything…',
+    'chat.disclaimer': 'Navi is an AI and can make mistakes.',
+    'chat.suggest.joke': 'Tell me a joke',
+    'chat.suggest.focus': 'Help me stay focused',
+    'chat.suggest.youtube': 'Open YouTube',
+    'chat.send': 'Send',
+    'chat.stop': 'Stop the answer',
+    'chat.stop.hint': 'You can then change your request',
+    'chat.interrupted': 'Answer interrupted',
+
+    'voice.exit.0': 'All right, going back to sleep. See you soon!',
+    'voice.exit.1': 'Got it, stopping there. Say “Navi” whenever you need me.',
+    'voice.exit.2': 'No problem, I’ll leave you to it. See you!',
+    'voice.exit.3': 'Okay, pausing. Call me if you need anything.',
+    'voice.ok': 'All right.',
+    'voice.yes': 'Yes?',
+    'voice.yesWhat': 'Yes? What would you like to do?',
+    'voice.sleep': 'Going back to sleep. Say “Navi” whenever you need me.',
+    'voice.welcome': 'Great! Welcome to Navi!',
+    'voice.consent.prompt': 'Would you like to use voice? Say yes or no.',
+    'voice.consent.retry': 'Do you want to use voice? Say yes or no.',
+    'voice.consent.declined':
+      'All right. Say “Navi” or tap the microphone whenever you want to try again.',
+    'voice.empty': 'I didn’t hear anything. Please try again.',
+    'voice.yesOrNo': 'Say yes or no.',
+
     'compte.title': 'My account',
     'compte.subtitle': 'Your settings and your Navi profile.',
     'compte.section.preferences': 'Preferences',
@@ -204,17 +361,36 @@ const LANGUAGES = ['fr', 'en'];
  * @param {string} key
  * @returns {string} the translation, the French, or the key — in that order.
  */
-function translate(language, key) {
+function translate(language, key, params) {
   const lang = LANGUAGES.includes(language) ? language : 'fr';
   const hit = STRINGS[lang]?.[key];
-  if (typeof hit === 'string') return hit;
   const fallback = STRINGS.fr[key];
-  return typeof fallback === 'string' ? fallback : key;
+  const template = typeof hit === 'string' ? hit : typeof fallback === 'string' ? fallback : key;
+  return params ? fill(template, params) : template;
+}
+
+/**
+ * `{name}` placeholders.
+ *
+ * A greeting cannot be assembled by concatenation. French puts the comma after
+ * the name and English does not necessarily; « Bonsoir Brahim, c'est Navi ! »
+ * and "Good evening Brahim, it's Navi!" differ in more than their words. The
+ * whole sentence has to live in the dictionary with slots in it, so a translator
+ * can move the slots rather than being handed fragments to reassemble.
+ *
+ * A placeholder with no matching param is left as-is rather than replaced with
+ * `undefined`: a visible `{name}` is a bug report, and the word "undefined" in
+ * the middle of a greeting is a mystery.
+ */
+function fill(template, params) {
+  return template.replace(/\{(\w+)\}/g, (whole, name) =>
+    Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : whole
+  );
 }
 
 /** Bind `translate` to one language, for a component that has many strings. */
 function translatorFor(language) {
-  return (key) => translate(language, key);
+  return (key, params) => translate(language, key, params);
 }
 
 module.exports = { STRINGS, LANGUAGES, translate, translatorFor };

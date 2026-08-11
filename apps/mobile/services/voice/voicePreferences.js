@@ -15,6 +15,17 @@ const DEFAULTS = {
   autoConversation: true,
   /** unknown | accepted | declined — see voiceConsent.js */
   voiceConsent: 'unknown',
+  /**
+   * Has Navi told this user how to call it back?
+   *
+   * The sentence « Dis "Navi" quand tu as besoin » is worth saying once. Said
+   * every time the room goes quiet it becomes the thing the user hears most
+   * often from an assistant that is supposed to be helping them, and repeating
+   * an instruction someone has already followed is its own kind of rudeness.
+   * Persisted rather than kept per-session: "the first time" means the first
+   * time, not the first time since the last launch.
+   */
+  wakeHintSpoken: false,
 };
 
 let cache = { ...DEFAULTS };

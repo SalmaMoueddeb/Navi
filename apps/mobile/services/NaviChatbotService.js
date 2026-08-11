@@ -23,6 +23,7 @@
  */
 
 import { NaviApiError, humanReadable, naviStream } from '@/lib/naviApi';
+import { getVoiceLanguage } from '@/services/voice/voiceLocale';
 import { claimBusy } from '@/lib/naviBusy';
 
 const CHAT_PATH = '/api/v1/chat';
@@ -116,6 +117,16 @@ export class NaviChatbotService {
           // This was hardcoded to 'text', so the voice branch of Agent 5's
           // prompt was unreachable and voice users got text-shaped replies.
           interaction_mode: interactionMode,
+          // THE ANSWER HAS TO MATCH THE SCREEN IT LANDS ON. Navi's replies are
+          // written by the server, so translating the interface does nothing to
+          // them on its own — an English user got English menus around French
+          // answers, which is the half that actually matters to them.
+          //
+          // Read from `voiceLocale` rather than a hook: this is a module-scope
+          // service with no component around it, and that store is already the
+          // one the speech engines follow, so the written and spoken answers
+          // cannot end up in different languages.
+          language: getVoiceLanguage(),
           ...(image && { image_base64: image }),
           ...(pageContext && { page_context: pageContext }),
           ...(sessionContext && { session_context: sessionContext }),

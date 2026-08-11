@@ -476,6 +476,48 @@ export async function sendChatMessage(
 }
 
 /**
+ * Stop the reply that is being written.
+ *
+ * WHY THIS IS A FIRST-CLASS ACTION. `NaviChatbotService.cancel()` has always
+ * existed and nothing outside this module could reach it, so a user who typed
+ * the wrong thing had no way to take it back — the only route to a corrected
+ * question was to sit through the answer to the wrong one, or send a second
+ * message, which aborts the first as a side effect and leaves a half-written
+ * reply stranded on screen.
+ *
+ * THE PARTIAL REPLY IS REMOVED, NOT KEPT. `cancel()` on the service leaves the
+ * text that already arrived, which is right when a send is superseded by
+ * another send — the words are still Navi answering the same conversation. It
+ * is wrong here: the user is saying "not that", and a severed half-sentence
+ * left sitting under their question reads as an answer they now have to
+ * mentally discount. An empty bubble is dropped entirely; one with text is
+ * marked so the transcript says plainly that it was interrupted.
+ *
+ * The user's own message stays. They asked it, and it is the thing they are
+ * about to edit.
+ */
+export function cancelChatMessage() {
+  if (!inFlight) return false;
+  getSharedChatbotService().cancel();
+  inFlight = false;
+
+  const last = messages[messages.length - 1];
+  if (last && last.role === 'navi') {
+    const partial = String(last.text || '').trim();
+    if (!partial) {
+      messages = messages.slice(0, -1);
+    } else {
+      messages = [
+        ...messages.slice(0, -1),
+        { ...last, text: partial, interrupted: true },
+      ];
+    }
+  }
+  notify();
+  return true;
+}
+
+/**
  * Record what the browser agent did, as a message and as history.
  *
  * THE 8 -> 5 RETURN LEG. `NaviBrowserAgent` is a control loop and holds no

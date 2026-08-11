@@ -25,6 +25,7 @@ import {
 import { correctUtterance } from '@/services/voice/correctUtterance';
 import { isExpoGo } from '@/services/voice/voiceDiagnostics';
 import { loadVoicePreferences } from '@/services/voice/voicePreferences';
+import { setVoiceLanguage } from '@/services/voice/voiceLocale';
 import {
   Manrope_400Regular,
   Manrope_500Medium,
@@ -125,6 +126,23 @@ function RootNavigator() {
   const authRef = useRef(null);
   const { applyLocalAdaptation, tokens } = useNaviTheme();
   const { colors, font } = tokens;
+
+  /**
+   * THE VOICE FOLLOWS THE INTERFACE.
+   *
+   * `tokens.language` is React state; the speech engines are module singletons
+   * that cannot read it. This is the one place the two meet — the root layout
+   * is mounted for the whole life of the app and re-renders when the preference
+   * changes, so pushing the value here means every engine is looking at the
+   * right language before the next utterance.
+   *
+   * Without it, choosing English gave an English screen read aloud by a French
+   * voice, and a recogniser that could not understand the reply — which reads
+   * as a broken microphone rather than as a setting in the wrong place.
+   */
+  useEffect(() => {
+    setVoiceLanguage(tokens.language);
+  }, [tokens.language]);
   const [dismissedVoiceNotice, setDismissedVoiceNotice] = useState(false);
 
   useEffect(() => {

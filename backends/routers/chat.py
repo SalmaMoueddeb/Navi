@@ -59,6 +59,10 @@ class ChatTurn(BaseModel):
     session_id: Optional[str] = None
     conversation_history: list[dict[str, Any]] = Field(default_factory=list)
     interaction_mode: str = "text"
+    # The interface language, so the ANSWER matches the screen it appears on.
+    # Defaults to French: an older client that does not send it keeps exactly
+    # the behaviour it has today.
+    language: str = "fr"
     response_time_seconds: Optional[float] = None
     session_duration_minutes: Optional[float] = None
     image_base64: Optional[str] = None
@@ -572,6 +576,10 @@ async def _stream_turn(
     system_prompt = config.CHAT_SYSTEM_PROMPT
     if turn.interaction_mode == "voice":
         system_prompt += config.VOICE_SYSTEM_PROMPT_SUFFIX
+    # AFTER the voice suffix and before the page context, so the language rule is
+    # read late enough to override the base prompt's "toujours en français" and
+    # early enough that the page-context lines cannot bury it.
+    system_prompt += config.language_directive(turn.language)
     system_prompt += session_context_prompt_block(session_context)
 
     page_context = _sanitize_page_context(turn.page_context)

@@ -8,6 +8,7 @@ import { Platform } from 'react-native';
 import naviVoice from '@/components/NaviVoice';
 import rnVoiceEngine from '@/services/voice/rnVoiceEngine';
 import { isVoxtralRecordingAvailable } from '@/services/voice/voxtralTranscribe';
+import { getVoiceLocale } from '@/services/voice/voiceLocale';
 
 let ExpoSpeechRecognitionModule = null;
 try {
@@ -59,7 +60,7 @@ export async function collectVoiceDiagnostics() {
   const [speechPerm, micPerm, onDeviceFr, rnSpeech] = await Promise.all([
     getSpeechPermissionStatus(),
     getMicrophonePermissionStatus(),
-    naviVoice.isOnDeviceAvailable?.('fr-FR').catch(() => false),
+    naviVoice.isOnDeviceAvailable?.(getVoiceLocale()).catch(() => false),
     rnVoiceEngine.isSpeechAvailable?.().catch(() => false),
   ]);
 

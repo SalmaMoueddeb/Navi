@@ -373,44 +373,29 @@ check('clearAdaptationJs removes media hold listeners', () => {
   assert.ok(undo.includes('delete player.__naviHold'));
 });
 
-check('the ribbon carries a close button the reader can actually hit', () => {
+check('THE BANDEAU IS GONE, and it took its clearance with it', () => {
+  // The « Navi — grand texte, couleurs, sans animation » ribbon used to be
+  // pinned to the top of every adapted page, with a close button and 2.75rem of
+  // padding pushing the article down to make room for it. Three checks here
+  // described that ribbon in detail; they are replaced by one that holds the
+  // removal, because the failure mode worth guarding is not the ribbon coming
+  // back — it is the CLEARANCE coming back without it, which reads as a band of
+  // empty page above the article that nothing on screen explains.
   const script = buildAdaptationScript({}, { fontScale: 1 });
-  assert.ok(script.includes('data-navi-ribbon-close'), 'close button');
-  assert.ok(script.includes("close.setAttribute('aria-label'"), 'labelled for screen readers');
-  assert.ok(script.includes('width:44px!important;height:44px!important'), 'target size');
-  // The ribbon itself stays transparent to taps so it never eats a link under
-  // it — the button is the one child that takes them back.
-  assert.ok(script.includes('pointer-events:auto!important'), 'button takes taps');
-});
+  assert.ok(!script.includes('navi-adapt-ribbon'), 'no ribbon node');
+  assert.ok(!script.includes('data-navi-ribbon-close'), 'no close button');
+  assert.ok(!script.includes('grand texte, couleurs'), 'no ribbon label');
+  assert.ok(!/padding-top['"]?\s*[,:]\s*['"]2\.75rem/.test(script), 'no inline clearance');
+  assert.ok(!script.includes('data-navi-ribbon-off'), 'no clearance marker');
 
-check('THE DISMISSAL STICKS: no ribbon, and no band of empty page either', () => {
-  const script = buildAdaptationScript({}, { fontScale: 1 });
-  // The SPA re-hide pass and every A+ / A- re-injection call ensureRibbon.
-  assert.ok(script.includes('if (window.__naviRibbonDismissed) return;'), 'ensureRibbon guard');
-  assert.ok(script.includes('if (!ribbonOff) setImportant('), 'inline clearance guard');
-  // Clearance lives in the permanent stylesheet as !important, so removing the
-  // inline value alone would leave 2.75rem of nothing above the article.
+  // The background rule the clearance used to sit beside must still stand.
   assert.ok(
-    script.includes("'html:not([data-navi-ribbon-off]) body, '"),
-    'stylesheet clearance is scoped to a ribbon that exists'
+    script.includes("'body, #__next, #root, #app { background: ' + bg + ' !important; '"),
+    'background rule survives'
   );
-  const backgroundRule = script.includes(
-    "'body, #__next, #root, #app { background: ' + bg + ' !important; '"
-  );
-  assert.ok(backgroundRule, 'background rule still stands on its own');
-  assert.ok(
-    !/#app \{ background[^}]*padding-top/.test(script),
-    'clearance must not ride along with the background rule'
-  );
-});
 
-check('Retablir takes the dismissal marker but not the reader decision', () => {
   const undo = clearAdaptationJs();
-  assert.ok(undo.includes("removeAttribute('data-navi-ribbon-off')"), 'marker cleared');
-  // Kept on purpose: this undo runs before every A+ / A- re-injection, and the
-  // re-injection re-stamps the marker from the flag.
-  assert.ok(!/__naviRibbonDismissed\s*=/.test(undo), 'the flag survives the undo');
-  assert.ok(!/delete\s+window\.__naviRibbonDismissed/.test(undo), 'the flag is not deleted');
+  assert.ok(!undo.includes('navi-adapt-ribbon'), 'undo has nothing to remove');
 });
 
 check('faint pass handles leaf wrappers and fnac footer', () => {

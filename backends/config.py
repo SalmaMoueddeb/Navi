@@ -544,6 +544,38 @@ CHAT_SYSTEM_PROMPT = os.getenv(
     "aides normalement.",
 )
 
+# The language Navi answers in, appended per turn.
+#
+# WHY THIS IS NOT BAKED INTO CHAT_SYSTEM_PROMPT. That prompt says "Tu réponds
+# toujours en français", which was true of the product until the interface
+# gained an English setting. A user who switches to English gets English menus
+# and French answers — and the answers are the part they actually came for, so
+# the setting looks broken rather than partial.
+#
+# LAST, AND EXPLICIT ABOUT OVERRIDING. It is appended after the base prompt so
+# it is the most recent instruction the model reads, and it says in words that
+# it supersedes the earlier line — otherwise the two instructions simply
+# contradict each other and the model picks one.
+LANGUAGE_DIRECTIVES = {
+    "fr": (
+        "\n\nLANGUE : réponds en français."
+    ),
+    "en": (
+        "\n\nLANGUAGE — THIS OVERRIDES ANY EARLIER INSTRUCTION ABOUT FRENCH. "
+        "The user has set the interface to English. Reply in English, always, "
+        "even if the user writes to you in French and even if the instructions "
+        "above tell you to answer in French. Keep the same short, warm, "
+        "plain-language style; only the language changes."
+    ),
+}
+
+
+def language_directive(language: str) -> str:
+    """The directive for a language code, defaulting to French."""
+    code = (language or "").strip().lower()[:2]
+    return LANGUAGE_DIRECTIVES.get(code, LANGUAGE_DIRECTIVES["fr"])
+
+
 # Appended to CHAT_SYSTEM_PROMPT when the turn arrived by voice.
 #
 # WHY IT IS A SUFFIX AND NOT A SECOND PROMPT. Everything above still holds when

@@ -14,6 +14,7 @@
 
 import { naviConfig } from '@/lib/naviConfig';
 import { supabase } from '@/lib/supabase';
+import { getVoiceLangCode } from '@/services/voice/voiceLocale';
 
 const DEFAULT_BIAS = [
   'Navi',
@@ -242,7 +243,8 @@ export async function transcribeUri(uri, { purpose = 'utterance', bias = DEFAULT
     name: name.includes('.') ? name : `utterance.${ext}`,
     type: mime,
   });
-  form.append('language', 'fr');
+  // ISO code, not the BCP-47 tag — Voxtral takes 'fr' / 'en'.
+  form.append('language', getVoiceLangCode());
   form.append('purpose', purpose);
   form.append('context_bias', JSON.stringify(bias));
 
