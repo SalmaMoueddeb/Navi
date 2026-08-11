@@ -5,6 +5,7 @@ import { NAVI_TAB_BAR_SPACE } from '@/components/ui/NaviTabBar';
 import VoiceSettingsPanel from '@/components/VoiceSettingsPanel';
 import { buildNaviType } from '@/constants/naviFonts';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { useTranslate } from '@/hooks/useTranslate';
 import { supabase } from '@/lib/supabase';
 import {
   CAP_LABELS,
@@ -60,41 +61,51 @@ import {
  * gradient is decorative here — the avatar, the trait bars — never under text.
  */
 
-// Each option carries its own label; nothing here is derived from an enum name,
-// because the stored value is English and the interface is French.
+// Each option carries a KEY, not a label. It used to carry the French directly,
+// with a comment explaining that the stored value is English and the interface
+// is French — which was true right up until the interface could also be
+// English. These are module constants, evaluated once at import, so a label
+// baked in here could never change language; the key is resolved at render
+// instead, where `t` knows which language is current.
 const TEXT_SIZE_OPTIONS = [
-  { value: 'small', label: 'Petit' },
-  { value: 'normal', label: 'Normal' },
-  { value: 'large', label: 'Grand' },
-  { value: 'xlarge', label: 'Très grand' },
+  { value: 'small', key: 'opt.size.small' },
+  { value: 'normal', key: 'opt.size.normal' },
+  { value: 'large', key: 'opt.size.large' },
+  { value: 'xlarge', key: 'opt.size.xlarge' },
 ];
 
+// Arrived in the merge with French labels. Converted to keys like its
+// neighbours — `ChoiceRow` honours `label` as a fallback, so it would have
+// worked untouched, but it would have stayed French in English mode.
 const FONT_OPTIONS = [
-  { value: 'system', label: 'Système' },
-  { value: 'lisible', label: 'Lisible' },
-  { value: 'dyslexie', label: 'Dyslexie' },
+  { value: 'system', key: 'opt.font.system' },
+  { value: 'lisible', key: 'opt.font.readable' },
+  { value: 'dyslexie', key: 'opt.font.dyslexia' },
 ];
 
 const CONTRAST_OPTIONS = [
-  { value: 'standard', label: 'Standard' },
-  { value: 'high', label: 'Élevé' },
+  { value: 'standard', key: 'opt.contrast.standard' },
+  { value: 'high', key: 'opt.contrast.high' },
 ];
 
 const THEME_OPTIONS = [
-  { value: 'auto', label: 'Auto' },
-  { value: 'light', label: 'Clair' },
-  { value: 'dark', label: 'Sombre' },
+  { value: 'auto', key: 'opt.theme.auto' },
+  { value: 'light', key: 'opt.theme.light' },
+  { value: 'dark', key: 'opt.theme.dark' },
 ];
 
+// The one list that does NOT translate. A language is always named in its own
+// language: someone looking for French looks for « Français », and "French" is
+// the single label they may be unable to read.
 const LANGUAGE_OPTIONS = [
-  { value: 'fr', label: 'Français' },
-  { value: 'en', label: 'English' },
+  { value: 'fr', key: 'compte.lang.fr' },
+  { value: 'en', key: 'compte.lang.en' },
 ];
 
 const ADAPTATION_OPTIONS = [
-  { value: 'ask', label: 'Me demander' },
-  { value: 'auto', label: 'Automatique' },
-  { value: 'off', label: 'Jamais' },
+  { value: 'ask', key: 'opt.adaptation.ask' },
+  { value: 'auto', key: 'opt.adaptation.auto' },
+  { value: 'off', key: 'opt.adaptation.off' },
 ];
 
 /** The design's uppercase accent eyebrow, above every card. */
@@ -117,6 +128,10 @@ function Eyebrow({ children, tone = 'accent', tokens, style }) {
 function ChoiceRow({ label, hint, options, selected, onSelect, tokens, isLast }) {
   const { colors, surfaces, minTouchTarget, font, fonts: f } = tokens;
   const s = useMemo(() => makeStyles(tokens), [tokens]);
+  const t = useTranslate();
+  // `key` is the translated path; `label` is still honoured for any caller that
+  // passes a literal (the traits list below builds its own labels from data).
+  const textOf = (option) => (option.key ? t(option.key) : option.label);
   return (
     <View
       style={[
@@ -137,7 +152,7 @@ function ChoiceRow({ label, hint, options, selected, onSelect, tokens, isLast })
               onPress={() => onSelect(option.value)}
               accessibilityRole="radio"
               accessibilityState={{ selected: active }}
-              accessibilityLabel={`${label} : ${option.label}`}
+              accessibilityLabel={`${label} : ${textOf(option)}`}
               style={[
                 s.choice,
                 {
@@ -158,7 +173,7 @@ function ChoiceRow({ label, hint, options, selected, onSelect, tokens, isLast })
                   fontSize: font(13),
                 }}
               >
-                {option.label}
+                {textOf(option)}
               </Text>
             </Pressable>
           );
@@ -227,6 +242,7 @@ function TraitBar({ name, valueLabel, ratio, tokens }) {
 }
 
 export default function CompteScreen() {
+  const t = useTranslate();
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
 
@@ -342,18 +358,18 @@ export default function CompteScreen() {
       const { error } = await supabase.auth.signOut();
       if (error) throw error;
     } catch {
-      Alert.alert('Erreur', 'Impossible de se déconnecter pour le moment.');
+      Alert.alert(t('common.error'), t('compte.logout.failed'));
     }
   };
 
-  const replayMiniGames = () => {
+  const replayMiniGames = useCallback(() => {
     Alert.alert(
-      'Refaire les mini-jeux',
-      'Tu rejoueras les quatre jeux pour que Navi mette à jour son réglage. Environ deux minutes.',
+      t('compte.games.replay'),
+      t('compte.replay.body'),
       [
-        { text: 'Annuler', style: 'cancel' },
+        { text: t('common.cancel'), style: 'cancel' },
         {
-          text: 'Commencer',
+          text: t('compte.replay.start'),
           onPress: async () => {
             // The startup flow decides what to show from this key, so clearing
             // it and re-entering is enough — no separate replay route to keep
@@ -371,10 +387,10 @@ export default function CompteScreen() {
         },
       ]
     );
-  };
+  }, [t]);
 
-  const userName = user?.user_metadata?.full_name || user?.email?.split('@')[0] || 'Utilisateur';
-  const userEmail = user?.email || 'Non renseigné';
+  const userName = user?.user_metadata?.full_name || user?.email?.split('@')[0] || t('compte.user.fallback');
+  const userEmail = user?.email || t('compte.email.none');
   const initials = userName
     .split(/[\s._-]+/)
     .filter(Boolean)
@@ -392,34 +408,38 @@ export default function CompteScreen() {
     const list = [];
     if (tokens.fontScale && Math.abs(tokens.fontScale - 1) > 0.001) {
       list.push({
-        name: 'Texte agrandi',
+        name: t('compte.trait.textSize'),
         valueLabel: `${Math.round(tokens.fontScale * 100)} %`,
         ratio: Math.min(1, (tokens.fontScale - 0.9) / (1.6 - 0.9)),
       });
     }
     if (tokens.minTouchTarget > 44) {
       list.push({
-        name: 'Cibles tactiles élargies',
+        name: t('compte.trait.touchTargets'),
         valueLabel: `${Math.round(tokens.minTouchTarget)} pt`,
         ratio: Math.min(1, (tokens.minTouchTarget - 44) / 28),
       });
     }
     if (tokens.highContrast) {
-      list.push({ name: 'Contraste renforcé', valueLabel: 'Actif', ratio: 1 });
+      list.push({ name: t('compte.trait.contrast'), valueLabel: t('compte.trait.on'), ratio: 1 });
     }
     if (tokens.reduceMotion) {
-      list.push({ name: 'Animations réduites', valueLabel: 'Actif', ratio: 1 });
+      list.push({ name: t('compte.trait.motion'), valueLabel: t('compte.trait.on'), ratio: 1 });
     }
     return list;
-  }, [tokens.fontScale, tokens.minTouchTarget, tokens.highContrast, tokens.reduceMotion]);
+    // `t` is a dependency, not noise: without it this list keeps the labels it
+    // was built with and the traits stay in the old language after a switch.
+  }, [tokens.fontScale, tokens.minTouchTarget, tokens.highContrast, tokens.reduceMotion, t]);
 
   const appSection = useMemo(
     () => [
-      { icon: 'game-controller-outline', label: 'Refaire les mini-jeux', onPress: replayMiniGames },
-      { icon: 'shield-checkmark-outline', label: 'Confidentialité' },
-      { icon: 'help-circle-outline', label: 'Aide & FAQ' },
+      { icon: 'game-controller-outline', label: t('compte.games.replay'), onPress: replayMiniGames },
+      { icon: 'shield-checkmark-outline', label: t('compte.link.privacy') },
+      { icon: 'help-circle-outline', label: t('compte.link.help') },
     ],
-    []
+    // Same reason as above — an empty array here froze these three labels in
+    // whichever language happened to be current when the screen first mounted.
+    [t, replayMiniGames]
   );
 
   return (
@@ -486,7 +506,7 @@ export default function CompteScreen() {
 
         {/* Reading size — the design's live-sample card. */}
         <GlassCard depth="base" radius={32} style={s.cardShell} contentStyle={s.cardPad}>
-          <Eyebrow tokens={tokens}>Taille de lecture</Eyebrow>
+          <Eyebrow tokens={tokens}>{t('compte.readingSize')}</Eyebrow>
           <Text style={[s.cardSub, { color: colors.textSecondary, fontSize: font(12.5) }]}>
             Choisis-en une. Tout bouge avec toi, tout de suite.
           </Text>
@@ -509,7 +529,7 @@ export default function CompteScreen() {
                   onPress={() => setPreference({ textSize: option.value })}
                   accessibilityRole="radio"
                   accessibilityState={{ selected: active }}
-                  accessibilityLabel={`Taille du texte : ${option.label}`}
+                  accessibilityLabel={`${t('compte.row.textSize')} : ${t(option.key)}`}
                   style={[
                     s.choice,
                     {
@@ -527,7 +547,7 @@ export default function CompteScreen() {
                       fontSize: font(13),
                     }}
                   >
-                    {option.label}
+                    {t(option.key)}
                   </Text>
                 </Pressable>
               );
@@ -537,38 +557,41 @@ export default function CompteScreen() {
 
         {/* Appearance */}
         <GlassCard depth="base" radius={32} style={s.cardShell} contentStyle={s.listPad}>
+          {/* Both sides of the merge wanted something here: upstream added this
+              Police row, and this branch translated the Contraste label below
+              it. Neither replaces the other. */}
           <ChoiceRow
-            label="Police"
-            hint="Lisible = Atkinson. Dyslexie = OpenDyslexic. Utilisée dans l’app et Adapter."
+            label={t('compte.row.font')}
+            hint={t('compte.row.font.hint')}
             options={FONT_OPTIONS}
             selected={preferences.fontFamily || 'system'}
             onSelect={(fontFamily) => setPreference({ fontFamily })}
             tokens={tokens}
           />
           <ChoiceRow
-            label="Contraste"
+            label={t('compte.row.contrast')}
             options={CONTRAST_OPTIONS}
             selected={preferences.contrast}
             onSelect={(contrast) => setPreference({ contrast })}
             tokens={tokens}
           />
           <ChoiceRow
-            label="Mode sombre"
+            label={t('compte.row.theme')}
             options={THEME_OPTIONS}
             selected={preferences.theme}
             onSelect={(theme) => setPreference({ theme })}
             tokens={tokens}
           />
           <ChoiceRow
-            label="Langue"
+            label={t('compte.row.language')}
             options={LANGUAGE_OPTIONS}
             selected={preferences.language}
             onSelect={(language) => setPreference({ language })}
             tokens={tokens}
           />
           <ToggleRow
-            label="Réduire les animations"
-            hint="Par défaut, Navi suit le réglage de ton téléphone."
+            label={t('compte.row.reduceMotion')}
+            hint={t('compte.row.reduceMotion.hint')}
             value={
               typeof preferences.reduceMotion === 'boolean'
                 ? preferences.reduceMotion
@@ -592,7 +615,7 @@ export default function CompteScreen() {
         </Eyebrow>
         <GlassCard depth="base" radius={32} style={s.cardShell} contentStyle={s.listPad}>
           <ChoiceRow
-            label="Adapter l’affichage"
+            label={t('compte.row.adaptDisplay')}
             hint="Quand Navi remarque que quelque chose te gêne, il peut ajuster l’affichage."
             options={ADAPTATION_OPTIONS}
             selected={preferences.adaptationMode}
@@ -600,7 +623,7 @@ export default function CompteScreen() {
             tokens={tokens}
           />
           <ToggleRow
-            label="Détection automatique"
+            label={t('compte.row.autoDetect')}
             hint="Navi observe comment tu utilises l’app pour repérer ce qui te gêne. Tout reste sur ton téléphone tant que tu ne synchronises pas. En désactivant, l’historique déjà collecté est supprimé."
             value={preferences.detectionConsent !== false}
             onChange={(detectionConsent) => setPreference({ detectionConsent })}
@@ -647,20 +670,20 @@ export default function CompteScreen() {
                 <Text style={[s.rowHint, { color: colors.textPrimary, fontSize: font(13) }]}>
                   {proposal.reason ||
                     (proposal.suggestions || []).map((x) => x.label).join(' · ') ||
-                    'Adaptation proposée'}
+                    t('compte.adaptation.proposed')}
                 </Text>
                 <View style={s.choices}>
                   <Pressable
                     onPress={() => respondToProposal('accepted')}
                     style={[s.choice, { backgroundColor: colors.primary, minHeight: minTouchTarget, paddingHorizontal: 16 }]}
                   >
-                    <Text style={{ color: '#fff', fontFamily: f.semibold }}>Accepter</Text>
+                    <Text style={{ color: '#fff', fontFamily: f.semibold }}>{t('compte.prompt.accept')}</Text>
                   </Pressable>
                   <Pressable
                     onPress={() => respondToProposal('refused')}
                     style={[s.choice, { borderColor: colors.cardBorder, minHeight: minTouchTarget, paddingHorizontal: 16 }]}
                   >
-                    <Text style={{ color: colors.textPrimary, fontFamily: f.regular }}>Refuser</Text>
+                    <Text style={{ color: colors.textPrimary, fontFamily: f.regular }}>{t('compte.prompt.decline')}</Text>
                   </Pressable>
                 </View>
               </View>
@@ -671,12 +694,18 @@ export default function CompteScreen() {
         {showLab && (
           <View style={s.section}>
             <Eyebrow tokens={tokens} tone="muted" style={s.sectionLabel}>
-              Lab capacités (dev)
+              {t('compte.section.lab')}
             </Eyebrow>
-            <View style={[s.card, { backgroundColor: colors.surface, borderColor: colors.cardBorder }, cardShadow]}>
+            {/* The same glass as every other section on this screen. It used to
+                be an opaque `colors.surface` card, on the reasoning recorded in
+                the styles below — that the lab's own dense content needs a
+                readable panel. In practice it just read as the one solid block
+                on a page of glass. `depth="base"` is the tier the rest of the
+                screen uses, so it now matches exactly rather than approximately. */}
+            <GlassCard depth="base" radius={32} contentStyle={s.listPad}>
               <View style={[s.row, { borderBottomWidth: 1, borderBottomColor: colors.cardBorder }]}>
                 <Text style={[s.rowHint, { color: colors.textMuted, fontSize: font(12) }]}>
-                  Préréglages
+                  {t('compte.lab.presets')}
                 </Text>
                 <View style={s.choices}>
                   {Object.entries(PRESETS).map(([key, preset]) => (
@@ -744,13 +773,13 @@ export default function CompteScreen() {
                   onPress={runLabPreview}
                   style={[s.choice, { backgroundColor: colors.primary, minHeight: minTouchTarget, flex: 1 }]}
                 >
-                  <Text style={{ color: '#fff', fontFamily: f.semibold }}>Aperçu</Text>
+                  <Text style={{ color: '#fff', fontFamily: f.semibold }}>{t('compte.lab.preview')}</Text>
                 </Pressable>
                 <Pressable
                   onPress={applyLabLocal}
                   style={[s.choice, { borderColor: colors.cardBorder, minHeight: minTouchTarget, flex: 1 }]}
                 >
-                  <Text style={{ color: colors.textPrimary }}>Appliquer local</Text>
+                  <Text style={{ color: colors.textPrimary }}>{t('compte.lab.applyLocal')}</Text>
                 </Pressable>
               </View>
               <View style={[s.row, { gap: 8, paddingTop: 0 }]}>
@@ -758,13 +787,13 @@ export default function CompteScreen() {
                   onPress={syncLab}
                   style={[s.choice, { borderColor: colors.cardBorder, minHeight: minTouchTarget, flex: 1 }]}
                 >
-                  <Text style={{ color: colors.textPrimary }}>Sync API</Text>
+                  <Text style={{ color: colors.textPrimary }}>{t('compte.lab.syncApi')}</Text>
                 </Pressable>
                 <Pressable
                   onPress={measureTremor}
                   style={[s.choice, { borderColor: colors.cardBorder, minHeight: minTouchTarget, flex: 1 }]}
                 >
-                  <Text style={{ color: colors.textPrimary }}>Mesurer tremor</Text>
+                  <Text style={{ color: colors.textPrimary }}>{t('compte.lab.measureTremor')}</Text>
                 </Pressable>
               </View>
               {!!labPreview?.suggestions?.length && (
@@ -774,7 +803,7 @@ export default function CompteScreen() {
                   </Text>
                 </View>
               )}
-            </View>
+            </GlassCard>
           </View>
         )}
 
@@ -782,9 +811,9 @@ export default function CompteScreen() {
           style={[s.logoutBtn, { minHeight: minTouchTarget, borderColor: colors.error }]}
           accessibilityRole="button"
           onPress={() =>
-            Alert.alert('Déconnexion', 'Tu veux te déconnecter ?', [
+            Alert.alert(t('compte.logout.confirm.title'), t('compte.logout.confirm.body'), [
               { text: 'Annuler', style: 'cancel' },
-              { text: 'Déconnexion', style: 'destructive', onPress: handleSignOut },
+              { text: t('compte.logout'), style: 'destructive', onPress: handleSignOut },
             ])
           }
         >

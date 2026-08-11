@@ -1,0 +1,226 @@
+/**
+ * Navi Extension Design Tokens
+ * Generated from ui-ux-pro-max design system
+ * Date: 2026-08-10
+ *
+ * Fonts: Atkinson/Inter via system stack in --font-body (no @import — breaks Plasmo/Parcel bundle).
+ */
+
+:root {
+  /* ============================================
+   * COLOR PALETTE (Light Mode Default)
+   * ============================================ */
+  
+  /* Primary Colors */
+  --color-primary: #2563EB;
+  --color-primary-hover: #1e40af;
+  --color-primary-light: #3B82F6;
+  --color-primary-alpha-10: rgba(37, 99, 235, 0.1);
+  --color-primary-alpha-20: rgba(37, 99, 235, 0.2);
+  --color-primary-alpha-30: rgba(37, 99, 235, 0.3);
+  
+  /* Secondary & Accent */
+  --color-secondary: #3B82F6;
+  --color-cta: #F97316;
+  --color-cta-hover: #ea580c;
+  
+  /* Teal (Brand Colors - Preserved) */
+  --color-teal: #3fb99e;
+  --color-teal-deep: #2f9a84;
+  --color-teal-light: #6fe3c9;
+  
+  /* Gradients */
+  --gradient-primary: linear-gradient(135deg, #2563EB, #3B82F6);
+  --gradient-teal: linear-gradient(135deg, #2f9a84, #3fb99e);
+  --gradient-brand: linear-gradient(150deg, #8b9cf0, #b98fe8 55%, #f3a6cf);
+  
+  /* Surface Colors (High Opacity for Readability) */
+  --color-surface: #ffffff;
+  --color-surface-elevated: rgba(255, 255, 255, 0.98);
+  --color-surface-overlay: rgba(255, 255, 255, 0.95);
+  --color-surface-glass: rgba(248, 250, 252, 0.9);
+  --color-background: #F8FAFC;
+  --color-background-soft: #faf7fc;
+  
+  /* Text Colors (WCAG AA Compliant) */
+  --color-text-primary: #0F172A;     /* slate-900 - High contrast */
+  --color-text-secondary: #475569;   /* slate-600 - Medium contrast */
+  --color-text-soft: #64748b;        /* slate-500 - Soft contrast */
+  --color-text-disabled: #94a3b8;    /* slate-400 - Disabled state */
+  --color-text-inverse: #ffffff;
+  
+  /* Border Colors (Visible in Light Mode) */
+  --color-border: #e2e8f0;           /* slate-200 */
+  --color-border-light: #f1f5f9;     /* slate-100 */
+  --color-border-medium: #cbd5e1;    /* slate-300 */
+  --color-border-accent: rgba(185, 143, 232, 0.3);
+  
+  /* Status Colors */
+  --color-success: #10b981;
+  --color-warning: #f59e0b;
+  --color-error: #ef4444;
+  --color-info: #3b82f6;
+  
+  /* ============================================
+   * DARK MODE COLORS
+   * ============================================ */
+  
+  --color-dark-surface: #1e293b;
+  --color-dark-surface-elevated: #334155;
+  --color-dark-text-primary: #f1f5f9;
+  --color-dark-text-secondary: #cbd5e1;
+  --color-dark-border: #475569;
+  
+  /* ============================================
+   * TYPOGRAPHY
+   * ============================================ */
+  
+  --font-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --font-body: "Atkinson Hyperlegible", "Inter", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Consolas", "Courier New", monospace;
+  
+  --font-size-xs: 0.75rem;    /* 12px */
+  --font-size-sm: 0.875rem;   /* 14px */
+  --font-size-base: 1rem;     /* 16px */
+  --font-size-lg: 1.125rem;   /* 18px */
+  --font-size-xl: 1.25rem;    /* 20px */
+  --font-size-2xl: 1.5rem;    /* 24px */
+  
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 700;
+  
+  --line-height-tight: 1.25;
+  --line-height-normal: 1.5;
+  --line-height-relaxed: 1.75;
+  
+  /* ============================================
+   * SPACING SYSTEM
+   * ============================================ */
+  
+  --space-xs: 0.25rem;    /* 4px */
+  --space-sm: 0.5rem;     /* 8px */
+  --space-md: 1rem;       /* 16px */
+  --space-lg: 1.5rem;     /* 24px */
+  --space-xl: 2rem;       /* 32px */
+  --space-2xl: 3rem;      /* 48px */
+  --space-3xl: 4rem;      /* 64px */
+  
+  /* ============================================
+   * SHADOWS
+   * ============================================ */
+  
+  --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+  --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.1);
+  --shadow-xl: 0 20px 25px -5px rgba(0, 0, 0, 0.15);
+  --shadow-2xl: 0 25px 50px -12px rgba(0, 0, 0, 0.25);
+  
+  /* Colored Shadows (Brand) */
+  --shadow-brand: 0 12px 26px -6px rgba(139, 156, 240, 0.55);
+  --shadow-teal: 0 8px 20px -4px rgba(63, 185, 158, 0.4);
+  
+  /* ============================================
+   * BORDER RADIUS
+   * ============================================ */
+  
+  --radius-sm: 0.375rem;   /* 6px */
+  --radius-md: 0.5rem;     /* 8px */
+  --radius-lg: 0.75rem;    /* 12px */
+  --radius-xl: 1rem;       /* 16px */
+  --radius-2xl: 1.375rem;  /* 22px */
+  --radius-full: 9999px;
+  
+  /* ============================================
+   * TRANSITIONS
+   * ============================================ */
+  
+  --transition-fast: 150ms ease-in-out;
+  --transition-normal: 200ms ease-in-out;
+  --transition-slow: 300ms ease-in-out;
+  
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-out: cubic-bezier(0, 0, 0.2, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  
+  /* ============================================
+   * Z-INDEX SCALE
+   * ============================================ */
+  
+  --z-base: 1;
+  --z-dropdown: 1000;
+  --z-sticky: 1020;
+  --z-fixed: 1030;
+  --z-modal-backdrop: 1040;
+  --z-modal: 1050;
+  --z-popover: 1060;
+  --z-tooltip: 1070;
+  --z-notification: 1080;
+  --z-widget: 2147483646;      /* Below max */
+  --z-max: 2147483647;
+}
+
+/* ============================================
+ * DARK MODE OVERRIDES
+ * ============================================ */
+
+[data-theme="dark"] {
+  --color-surface: var(--color-dark-surface);
+  --color-surface-elevated: var(--color-dark-surface-elevated);
+  --color-background: #0f172a;
+  --color-text-primary: var(--color-dark-text-primary);
+  --color-text-secondary: var(--color-dark-text-secondary);
+  --color-border: var(--color-dark-border);
+  
+  --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.4);
+  --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.5);
+}
+
+/* ============================================
+ * REDUCED MOTION
+ * ============================================ */
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ============================================
+ * UTILITY CLASSES
+ * ============================================ */
+
+.cursor-pointer {
+  cursor: pointer;
+}
+
+.transition-all {
+  transition: all var(--transition-normal);
+}
+
+.transition-colors {
+  transition: color var(--transition-normal),
+              background-color var(--transition-normal),
+              border-color var(--transition-normal);
+}
+
+.transition-transform {
+  transition: transform var(--transition-normal);
+}
+
+/* Focus Visible (Keyboard Navigation) */
+*:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* Remove default focus for mouse users */
+*:focus:not(:focus-visible) {
+  outline: none;
+}

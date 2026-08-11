@@ -4,7 +4,7 @@ interface SpeechRecognition extends EventTarget {
   interimResults: boolean
   onresult: ((ev: SpeechRecognitionEvent) => void) | null
   onend: (() => void) | null
-  onerror: ((ev: Event) => void) | null
+  onerror: ((ev: SpeechRecognitionErrorEvent) => void) | null
   start(): void
   stop(): void
 }
@@ -12,6 +12,11 @@ interface SpeechRecognition extends EventTarget {
 interface SpeechRecognitionEvent extends Event {
   resultIndex: number
   results: SpeechRecognitionResultList
+}
+
+interface SpeechRecognitionErrorEvent extends Event {
+  error: string
+  message: string
 }
 
 declare var SpeechRecognition: { new (): SpeechRecognition }

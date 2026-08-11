@@ -26,12 +26,14 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
+  PanResponder,
   Platform,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -47,10 +49,12 @@ import {
   submitUserTurn,
 } from '@/services/NaviBrowserConversation';
 import { useKeyboardOffset } from '@/hooks/useKeyboardOffset';
+import { useTranslate } from '@/hooks/useTranslate';
 import { terminalActions } from '@/services/calculations/actionNarration';
-import { getMessages, isSending, subscribeMessages, dismissVoiceReadPrompt } from '@/services/naviChatSession';
+import { cancelChatMessage, getMessages, isSending, subscribeMessages, dismissVoiceReadPrompt } from '@/services/naviChatSession';
 import NaviActionNarration from './NaviActionNarration';
 import NaviMessageBubble from './NaviMessageBubble';
+import NaviChip from './ui/NaviChip';
 import naviVoice from './NaviVoice';
 import { interpretVoiceResult, messageForDictationError } from '@/services/voice/voiceMicHandler';
 
@@ -106,6 +110,9 @@ export default function NaviChatDock({
   onAgentDismiss,
   /** Extra px above the tab bar so the dock does not cover BrowserScreen Adapter. */
   chromeLift = 0,
+  /** A real page is loaded — not the search home screen, not an error. Gates
+   * the Q&A suggestion chips: there is nothing to ask about otherwise. */
+  pageOpen = false,
 }) {
   const { tokens } = useNaviTheme();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
@@ -134,6 +141,7 @@ export default function NaviChatDock({
   // The same hook the Navi tab uses. The overlap measurement below was written
   // here first and moved out unchanged — one of the two composers being right
   // and the other wrong is how this bug stayed hidden.
+  const t = useTranslate();
   const keyboardHeight = useKeyboardOffset();
 
   useEffect(() => {
@@ -273,6 +281,83 @@ export default function NaviChatDock({
   // whether the agent is working or stuck; a bar that moves alongside a sentence
   // saying what it is doing does. Spring rather than linear so a step lands with
   // a visible motion instead of a jump.
+  /**
+   * SWIPE THE BAR AWAY TO THE RIGHT; SWIPE THE EDGE BACK TO BRING IT IN.
+   *
+   * The collapsed dock sits over the page the user is reading. It earns that
+   * space when it is carrying something — but "carrying something" and "wanted
+   * right now" are not the same, and until this there was no way to say so
+   * short of finishing the conversation.
+   *
+   * WHAT REPLACES IT IS NOT NOTHING. Hiding leaves a narrow handle against the
+   * right edge, because a control that vanishes completely is a control the
+   * user has to remember exists — and this app is built for people for whom
+   * "remember the invisible gesture" is exactly the wrong ask. The handle is a
+   * full touch target, so it can be tapped as well as dragged: swiping back a
+   * hidden bar is the elegant gesture, and tapping is the one that works when
+   * your hands are unsteady.
+   *
+   * IT IS NOT PERSISTED, deliberately. Hiding says "not while I read this", not
+   * "never again" — the next reply from Navi is new information and brings the
+   * bar back. Anything stronger belongs in Compte as a real preference, not in
+   * a swipe that a user could make by accident.
+   */
+  const { width: screenWidth } = useWindowDimensions();
+  const [dockHidden, setDockHidden] = useState(false);
+  const slideX = useRef(new Animated.Value(0)).current;
+
+  const settleDock = useCallback(
+    (hidden) => {
+      setDockHidden(hidden);
+      Animated.spring(slideX, {
+        // Past the right edge including the bar's own 14pt margin, so no sliver
+        // of it is left painted over the page.
+        toValue: hidden ? screenWidth : 0,
+        useNativeDriver: true,
+        bounciness: 0,
+        speed: 14,
+      }).start();
+    },
+    [screenWidth, slideX]
+  );
+
+  // A new thing to say overrides a dismissal: the user hid the bar over what it
+  // was showing THEN, and Navi answering is not that thing.
+  useEffect(() => {
+    if (busy || needsAnswer || agentActive) settleDock(false);
+  }, [busy, needsAnswer, agentActive, settleDock]);
+
+  const dockPan = useMemo(
+    () =>
+      PanResponder.create({
+        // Claim only clearly horizontal drags. The bar's own children are
+        // buttons and the sheet above it scrolls vertically; stealing a tap or
+        // a scroll to run an animation would make both feel broken.
+        onMoveShouldSetPanResponder: (_evt, g) =>
+          Math.abs(g.dx) > 12 && Math.abs(g.dx) > Math.abs(g.dy) * 1.6,
+        onPanResponderMove: (_evt, g) => {
+          // Rightward only when shown, leftward only when hidden — dragging the
+          // bar off its own resting position in the wrong direction just fights
+          // the user's finger for no gain.
+          const base = dockHidden ? screenWidth : 0;
+          const next = base + g.dx;
+          slideX.setValue(Math.max(0, Math.min(screenWidth, next)));
+        },
+        onPanResponderRelease: (_evt, g) => {
+          // A quarter of the screen, or a flick. The velocity test is what makes
+          // a fast short swipe work — insisting on the distance alone means a
+          // confident gesture gets rejected for being brief.
+          const far = Math.abs(g.dx) > screenWidth * 0.25;
+          const flick = Math.abs(g.vx) > 0.5;
+          if (!far && !flick) return settleDock(dockHidden);
+          if (dockHidden) return settleDock(g.dx > 0);
+          return settleDock(g.dx > 0);
+        },
+        onPanResponderTerminate: () => settleDock(dockHidden),
+      }),
+    [dockHidden, screenWidth, slideX, settleDock]
+  );
+
   const progress = useRef(new Animated.Value(0)).current;
   const ratio =
     agentState?.stepBudget > 0
@@ -379,17 +464,29 @@ export default function NaviChatDock({
           <Ionicons name="clipboard-outline" size={18} color={colors.textPrimary} />
         </TouchableOpacity>
       ) : null}
+      {/* Send becomes stop while a reply is being written — the same control
+          and the same reasoning as the chat tab's disc. This is the SAME
+          conversation shown in two places, so a reply the user can take back on
+          one surface and not the other would be the worse kind of inconsistency:
+          the one you only discover at the moment you need it.
+
+          `answeringAgent` is the exception. When the agent is parked on a
+          question, `busy` is set but the user is expected to TYPE — stopping is
+          not what that button is for there. */}
       <TouchableOpacity
-        style={[s.sendBtn, !canSend && s.sendBtnOff, s.compactSend]}
-        onPress={() => send(input)}
-        disabled={!canSend}
+        style={[s.sendBtn, !(canSend || (busy && !answeringAgent)) && s.sendBtnOff, s.compactSend]}
+        onPress={() => (busy && !answeringAgent ? cancelChatMessage() : send(input))}
+        disabled={busy && !answeringAgent ? false : !canSend}
         accessibilityRole="button"
-        accessibilityLabel="Envoyer"
+        accessibilityLabel={busy && !answeringAgent ? t('chat.stop') : t('chat.send')}
+        accessibilityHint={busy && !answeringAgent ? t('chat.stop.hint') : undefined}
       >
         <Ionicons
-          name="arrow-up"
-          size={18}
-          color={canSend ? colors.textOnPrimary : colors.textMuted}
+          name={busy && !answeringAgent ? 'stop' : 'arrow-up'}
+          size={busy && !answeringAgent ? 15 : 18}
+          color={
+            canSend || (busy && !answeringAgent) ? colors.textOnPrimary : colors.textMuted
+          }
         />
       </TouchableOpacity>
     </View>
@@ -402,10 +499,20 @@ export default function NaviChatDock({
       ? keyboardHeight
       : tabBarClearance + Math.max(0, chromeLift);
 
-  const renderVoiceChrome = (floating) => (
-    <View
-      style={floating ? [s.voiceBar, { bottom: floatingBottom }] : s.voiceChrome}
-    >
+  const renderVoiceChrome = (floating) =>
+    floating ? (
+      <Animated.View
+        style={[s.voiceBar, { bottom: floatingBottom, transform: [{ translateX: slideX }] }]}
+        {...dockPan.panHandlers}
+      >
+        {renderVoiceChromeBody(true)}
+      </Animated.View>
+    ) : (
+      <View style={s.voiceChrome}>{renderVoiceChromeBody(false)}</View>
+    );
+
+  const renderVoiceChromeBody = (floating) => (
+    <>
       {!floating ? <View style={s.dragHandle} accessibilityElementsHidden /> : null}
       <TouchableOpacity
         style={s.voiceStatusRow}
@@ -566,7 +673,7 @@ export default function NaviChatDock({
           {micNotice}
         </Text>
       ) : null}
-    </View>
+    </>
   );
 
   if (!sheetExpanded) {
@@ -580,7 +687,29 @@ export default function NaviChatDock({
     const hasSomethingToShow = agentActive || busy || needsAnswer || !!lastNavi;
     if (!hasSomethingToShow) return null;
 
-    return renderVoiceChrome(true);
+    return (
+      <>
+        {renderVoiceChrome(true)}
+        {/* The way back. A bar that slid off the right edge with nothing left
+            behind would be a control the user has to remember exists, and the
+            gesture to recover it would be undiscoverable — the opposite of what
+            this app is for. The handle is a full touch target so it answers a
+            tap as readily as a swipe: dragging it back is the nice gesture,
+            tapping is the one that works with unsteady hands. */}
+        {dockHidden ? (
+          <TouchableOpacity
+            style={[s.dockPeek, { bottom: floatingBottom }]}
+            onPress={() => settleDock(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Afficher la conversation avec Navi"
+            accessibilityHint="Ou glissez vers la gauche"
+            {...dockPan.panHandlers}
+          >
+            <Ionicons name="chevron-back" size={18} color={colors.textOnPrimary} />
+          </TouchableOpacity>
+        ) : null}
+      </>
+    );
   }
 
   return (
@@ -590,7 +719,9 @@ export default function NaviChatDock({
         {
           bottom: keyboardHeight,
           // Keep the composer in the remaining viewport above the keyboard.
-          maxHeight: keyboardHeight > 0 ? '38%' : '45%',
+          // Smaller than before on purpose: at 45% the expanded transcript
+          // covered close to half the page the user was trying to read.
+          maxHeight: keyboardHeight > 0 ? '28%' : '34%',
         },
       ]}
     >
@@ -631,6 +762,31 @@ export default function NaviChatDock({
           ))
         )}
       </ScrollView>
+
+      {/* THE Q&A ENTRY POINT. The page-content pipeline
+          (routers/chat.py::_page_context_prompt_block) has been able to
+          answer "qu'est-ce qu'il y a sur cette page ?" since the previous
+          pass, but nothing invited the question — the only hint was an
+          empty-transcript message that stopped showing the moment any
+          search produced a result, which is to say almost immediately.
+          Gated on the same three things that make a question answerable
+          right now: a real page to ask about, and the agent neither waiting
+          on the user nor mid-action. Not gated on an empty transcript — that
+          was exactly the condition that made this invisible in practice. */}
+      {pageOpen && !needsAnswer && !busy && !agentIsLive(agentState) ? (
+        <View style={s.qnaChips}>
+          <NaviChip
+            label="Qu'y a-t-il sur cette page ?"
+            onPress={() => setInput("Qu'y a-t-il sur cette page ?")}
+            accessibilityHint="Place cette question dans le message"
+          />
+          <NaviChip
+            label="Résume cette page"
+            onPress={() => setInput('Résume cette page')}
+            accessibilityHint="Place cette question dans le message"
+          />
+        </View>
+      ) : null}
 
       <View
         style={[
@@ -687,6 +843,20 @@ function makeStyles(t) {
     // Floats over a live web page, so it uses the design's strong glass and a
     // long purple shadow: it has to read as Navi rather than as part of the
     // site underneath it.
+    // The sliver left when the bar is swiped away. Deliberately a real touch
+    // target (`tap`) rather than the thin strip the visual would suggest — it is
+    // the only way back, so it cannot be the hardest thing on screen to hit.
+    dockPeek: {
+      position: 'absolute',
+      right: 0,
+      width: Math.max(30, tap * 0.62),
+      height: tap,
+      backgroundColor: c.primary,
+      borderTopLeftRadius: 16,
+      borderBottomLeftRadius: 16,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
     voiceBar: {
       position: 'absolute',
       left: 14,
@@ -835,6 +1005,14 @@ function makeStyles(t) {
       color: c.textMuted,
       paddingVertical: 16,
       textAlign: 'center',
+    },
+
+    qnaChips: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 8,
+      paddingHorizontal: 16,
+      paddingBottom: 10,
     },
 
     composer: {

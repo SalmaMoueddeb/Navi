@@ -2,6 +2,7 @@ import MiniGamesOnboarding from '@/components/mini-games/MiniGamesOnboarding';
 import NaviAdaptationPrompt from '@/components/NaviAdaptationPrompt';
 import NaviAuthScreen from '@/components/NaviAuthScreen';
 import NaviFloatingMic from '@/components/NaviFloatingMic';
+import NaviStartupErrorBoundary from '@/components/NaviStartupErrorBoundary';
 import NaviTouchCapture from '@/components/NaviTouchCapture';
 import NaviUserStateBackground from '@/components/NaviUserStateBackground';
 import naviVoice from '@/components/NaviVoice';
@@ -13,7 +14,7 @@ import { createMiniGamesSessionStore } from '@/services/MiniGamesSessionStore';
 import { submitUserTurn } from '@/services/NaviBrowserConversation';
 import { capabilitiesFromMiniGames } from '@/services/NaviCapabilitySync';
 import { getNaviContextManager } from '@/services/NaviContextManager';
-import { interpretCommand } from '@/services/naviIntentClassifier';
+import { interpretCommand, isCompoundBrowseUtterance } from '@/services/naviIntentClassifier';
 import { subscribeMiniGamesReplay } from '@/services/naviMiniGamesReplay';
 import naviNarrator from '@/services/NaviNarrator';
 import { claimAnonymousSync, startNaviSync } from '@/services/naviSyncClient';
@@ -25,6 +26,7 @@ import {
 import { correctUtterance } from '@/services/voice/correctUtterance';
 import { isExpoGo } from '@/services/voice/voiceDiagnostics';
 import { loadVoicePreferences } from '@/services/voice/voicePreferences';
+import { setVoiceLanguage } from '@/services/voice/voiceLocale';
 import {
   Manrope_400Regular,
   Manrope_500Medium,
@@ -125,6 +127,23 @@ function RootNavigator() {
   const authRef = useRef(null);
   const { applyLocalAdaptation, tokens } = useNaviTheme();
   const { colors, font } = tokens;
+
+  /**
+   * THE VOICE FOLLOWS THE INTERFACE.
+   *
+   * `tokens.language` is React state; the speech engines are module singletons
+   * that cannot read it. This is the one place the two meet — the root layout
+   * is mounted for the whole life of the app and re-renders when the preference
+   * changes, so pushing the value here means every engine is looking at the
+   * right language before the next utterance.
+   *
+   * Without it, choosing English gave an English screen read aloud by a French
+   * voice, and a recogniser that could not understand the reply — which reads
+   * as a broken microphone rather than as a setting in the wrong place.
+   */
+  useEffect(() => {
+    setVoiceLanguage(tokens.language);
+  }, [tokens.language]);
   const [dismissedVoiceNotice, setDismissedVoiceNotice] = useState(false);
 
   useEffect(() => {
@@ -392,7 +411,14 @@ function RootNavigator() {
           return;
         }
 
-        if (action?.type === 'navigate' && action.url) {
+        // Pure « va sur fnac.com » may shortcut. Compound « va sur … et chercher »
+        // must keep the full utterance — rewriting to « Va sur https://… » was
+        // dropping search/filter and early-exiting with « est ouvert ».
+        if (
+          action?.type === 'navigate' &&
+          action.url &&
+          !isCompoundBrowseUtterance(trimmed)
+        ) {
           const site = action.site || action.url;
           getNaviContextManager().switchSite(site, action.url);
           await naviVoice.speak(`J'ouvre ${site}`);
@@ -402,6 +428,19 @@ function RootNavigator() {
           });
           if (result?.started === 'handoff') router.push('/(tabs)/');
           return;
+        }
+
+        if (isCompoundBrowseUtterance(trimmed)) {
+          const siteMatch = trimmed.match(/\b([a-z0-9-]+\.(com|fr|net|org|io))\b/i);
+          const brand = /\bfnac\b/i.test(trimmed)
+            ? 'fnac.com'
+            : /\bboulanger\b/i.test(trimmed)
+              ? 'boulanger.com'
+              : null;
+          const domain = siteMatch?.[1]?.toLowerCase() || brand;
+          if (domain) {
+            getNaviContextManager().switchSite(domain, `https://${domain}`);
+          }
         }
 
         const result = await submitUserTurn(trimmed, {
@@ -566,8 +605,10 @@ export default function RootLayout() {
   if (fontError) console.warn('[fonts] falling back to system faces:', fontError?.message || fontError);
 
   return (
-    <NaviAdaptationProvider>
-      <RootNavigator />
-    </NaviAdaptationProvider>
+    <NaviStartupErrorBoundary>
+      <NaviAdaptationProvider>
+        <RootNavigator />
+      </NaviAdaptationProvider>
+    </NaviStartupErrorBoundary>
   );
 }

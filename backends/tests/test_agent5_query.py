@@ -64,6 +64,16 @@ def feasible(**overrides):
         ("je cherche un sac à dos sur decathlon", "sac à dos"),
         ("Chercher sur mise à jour des impôts", "mise à jour des impôts"),
         ("search for a laptop on amazon", "laptop"),
+        # THE YOUTUBE LOG. "mettre la chanson la vie en rose" had no
+        # recognised lead-in and typed the whole sentence — verb included —
+        # into the search box. verb+noun lead-ins strip exactly the command;
+        # "la" then falls to the existing edge-word strip, same as "un"/"des"
+        # do everywhere else in this function.
+        ("mettre la chanson la vie en rose", "vie en rose"),
+        ("mets la musique thriller", "thriller"),
+        ("joue la chanson bohemian rhapsody", "bohemian rhapsody"),
+        ("lance la vidéo despacito", "despacito"),
+        ("écoute imagine de john lennon", "imagine de john lennon"),
     ],
 )
 def test_the_term_is_taken_from_the_message(message, expected):
@@ -92,6 +102,32 @@ def test_a_misspelling_is_preserved_exactly():
     site's search will handle the typo as well as it handles anyone's.
     """
     assert _extract_query("Chercher des medcin dans le site") == "medcin"
+
+
+def test_the_command_verb_does_not_survive_into_a_media_query():
+    """
+    THE YOUTUBE REGRESSION. Real session: "mettre la chanson la vie en rose"
+    was typed whole into YouTube's search box — the command "mettre la
+    chanson" included — because no lead-in recognised it. The song still got
+    found (a lucky remix match), but the literal query should never have
+    carried the instruction alongside the title.
+    """
+    q = _extract_query("mettre la chanson la vie en rose")
+    assert q == "vie en rose"
+    assert "mettre" not in (q or "").lower()
+    assert "chanson" not in (q or "").lower()
+
+
+def test_a_bare_command_verb_with_no_noun_is_not_treated_as_a_lead_in():
+    """
+    Only verb+noun combinations ("mettre la chanson") are lead-ins — "mettre"
+    alone is too common a verb to safely assume everything after it is a
+    title. Pre-existing fallback, unchanged by this addition: with no lead-in
+    recognised at all, and nothing here reading as navigation or a greeting,
+    the message itself is still the best available answer — the same
+    behaviour any other unrecognised sentence already gets.
+    """
+    assert _extract_query("mettre un favori sur ce produit") == "mettre un favori sur ce produit"
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,8 @@ const { suggestRecovery, RETRY_WAIT_MS } = require('./calculations/recoveryStrat
 
 const ESCALATION = [
   'retry_with_wait',
+  'clear_coverer',
+  'scroll_to_target',
   'use_vision',
   'stale_ref',
   'dismiss_overlay',
@@ -76,7 +78,7 @@ class RecoveryManager {
 
     let strategy = base.strategy;
     if (state.strategiesTried.has(strategy) && state.attempts >= 2) {
-      const next = this._nextEscalation(strategy, result, context, state);
+      const next = this._nextEscalation(strategy, result, context, state, action);
       if (next) {
         state.strategiesTried.add(next.strategy);
         state.lastStrategy = next.strategy;
@@ -89,8 +91,23 @@ class RecoveryManager {
     return { ...base, escalated: false };
   }
 
-  _nextEscalation(current, result, context, state) {
+  _nextEscalation(current, result, context, state, action = null) {
     if (result?.error === 'covered') {
+      if (!state.strategiesTried.has('clear_coverer') && result?.coveredByRef) {
+        return {
+          strategy: 'clear_coverer',
+          ref: String(result.coveredByRef),
+          reason: 'escalated_covered_accordion',
+        };
+      }
+      const targetRef = action?.ref != null ? String(action.ref) : null;
+      if (!state.strategiesTried.has('scroll_to_target') && targetRef) {
+        return {
+          strategy: 'scroll_to_target',
+          ref: targetRef,
+          reason: 'escalated_covered_scroll',
+        };
+      }
       if (!state.strategiesTried.has('dismiss_overlay')) {
         return { strategy: 'dismiss_overlay', reason: 'escalated_covered' };
       }

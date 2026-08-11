@@ -332,6 +332,33 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     var maxCol = a.layout && a.layout.columns === 2 ? '48rem' : '38rem';
     var space = !!(a.layout && a.layout.increasedSpacing);
     var forbidden = /^(html|body|main|article|section|div|span|h[1-6]|p|a|img|ul|ol|li|table|thead|tbody|tr|td|th|form|input|textarea|select|button|label|video|audio|canvas|\\*|:root)$/i;
+    // Drupal / DSFR page shells — hiding these blanks BOFiP etc. (beige screen).
+    // Double-escape \\b / \\. — this regex lives inside a template literal; a
+    // single \\b becomes a backspace character and never matches selectors.
+    var structuralShell = /dialog-off-canvas-main-canvas|off-canvas-main|layout-container|main-container|js-quickedit-main-content|block-system-main|region-content|\\.fr-container\\b|fr-grid-row|#main-content\\b|#main\\b|page-wrapper|site-wrapper|#wrapper\\b/i;
+
+    function isStructuralShell(sel) {
+      return structuralShell.test(String(sel || ''));
+    }
+
+    // Hide must not remove the reading column we just painted — that is how
+    // "Adaptation en cours" looked fine and the finished page went beige.
+    function hideTouchesReadingRoot(sel) {
+      try {
+        var nodes = document.querySelectorAll(sel);
+        for (var hi = 0; hi < nodes.length; hi++) {
+          var el = nodes[hi];
+          if (!el) continue;
+          if (el.getAttribute && el.getAttribute('data-navi-reading-root') === '1') return true;
+          if (el.closest && el.closest('[data-navi-reading-root="1"]')) return true;
+          if (el.querySelector && el.querySelector('[data-navi-reading-root="1"]')) return true;
+          try {
+            if (el.matches && el.matches('main, [role="main"], article')) return true;
+          } catch (eMatch) {}
+        }
+      } catch (eTouch) {}
+      return false;
+    }
 
     function rememberPrev(el, prop) {
       if (!el || !el.getAttribute) return;
@@ -548,9 +575,9 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
 
         for (var i = 0; i < blocks.length; i++) {
           setImportant(blocks[i], 'opacity', dim);
-          // NO TRANSITION WHEN MOTION IS OFF. The ribbon over this page says
-          // "sans animation", and focus was quietly adding a fade of its own —
-          // on the one surface built for a reader who asked for stillness.
+          // NO TRANSITION WHEN MOTION IS OFF. The reader asked for stillness,
+          // and focus was quietly adding a fade of its own — on the one surface
+          // built for someone who said they did not want movement.
           if (!a.reduceMotion) {
             setImportant(blocks[i], 'transition', 'opacity .15s');
           }
@@ -609,28 +636,6 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       } catch (e) {}
     }
 
-    function ensureRibbon() {
-      try {
-        var ribbon = document.getElementById('navi-adapt-ribbon');
-        if (!ribbon) {
-          ribbon = document.createElement('div');
-          ribbon.id = 'navi-adapt-ribbon';
-          (document.documentElement || document.body).appendChild(ribbon);
-        }
-        ribbon.textContent = high
-          ? 'Navi — grand texte, contraste, sans animation'
-          : 'Navi — grand texte, couleurs, sans animation';
-        ribbon.setAttribute(
-          'style',
-          'position:fixed!important;top:0!important;left:0!important;right:0!important;' +
-            'z-index:2147483647!important;background:' + a.colours.accent + '!important;' +
-          'color:' + a.colours.onAccent + '!important;' +
-            'padding:10px 14px!important;text-align:center!important;font-size:15px!important;' +
-            'font-family:sans-serif!important;line-height:1.3!important;pointer-events:none!important;'
-        );
-        ribbon.setAttribute('data-navi-adapted', '1');
-      } catch (ribbonErr) {}
-    }
 
     function collectHideSels() {
       var sels = [];
@@ -645,7 +650,8 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       var out = [];
       for (i = 0; i < sels.length; i++) {
         var sel = String(sels[i] || '').trim();
-        if (!sel || seen[sel] || forbidden.test(sel)) continue;
+        if (!sel || seen[sel] || forbidden.test(sel) || isStructuralShell(sel)) continue;
+        if (hideTouchesReadingRoot(sel)) continue;
         if (sel.length > 120 || /[{}<>;]/.test(sel) || sel.indexOf('@') !== -1) continue;
         seen[sel] = 1;
         out.push(sel);
@@ -677,7 +683,6 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
             }
           } catch (eSel) {}
         }
-        if (!document.getElementById('navi-adapt-ribbon')) ensureRibbon();
         // NOT linearise() AND NOT installFocus() HERE.
         //
         // This handler exists for one thing: an SPA re-injecting a consent
@@ -718,7 +723,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         for (var j = 0; j < added.length; j++) {
           var node = added[j];
           if (!node || node.nodeType !== 1) continue;
-          if (node.id === 'navi-adapt-ribbon' || node.id === a.styleId) continue;
+          if (node.id === a.styleId) continue;
           if (node.getAttribute && node.getAttribute('data-navi-adapted') === '1') continue;
           return true;
         }
@@ -754,19 +759,16 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       var root = document.documentElement;
       var body = document.body;
       // Scale ONLY on html. Keep body chrome untouched except a calm page
-      // background and ribbon clearance — letter-spacing / line-height on body
-      // still blew up fixed-height navs and cards.
+      // background — letter-spacing / line-height on body still blew up
+      // fixed-height navs and cards.
       setImportant(root, 'font-size', Math.round(a.fontScale * 100) + '%');
       setImportant(root, 'background', bg);
       if (body) {
         setImportant(body, 'background', bg);
         setImportant(body, 'background-color', bg);
         if (a.useDyslexiaFont) setImportant(body, 'font-family', a.readingFontStack || a.dyslexiaFont);
-        setImportant(body, 'padding-top', '2.75rem');
         if (high) setImportant(body, 'filter', 'none');
       }
-
-      ensureRibbon();
 
       var shells = document.querySelectorAll('html, body, #__next, #root, #app');
       for (var si = 0; si < shells.length; si++) {
@@ -1164,9 +1166,32 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
     // out of the sum by itself.
     var AREA_SEL = 'p, li, h1, h2, h3, h4, h5, h6, blockquote, td, dd, figcaption';
 
-    function readingArea() {
+    function nodeMatchesAnySel(node, sels) {
+      if (!node || !sels || !sels.length) return false;
+      for (var si = 0; si < sels.length; si++) {
+        try {
+          if (node.matches && node.matches(sels[si])) return true;
+          if (node.closest && node.closest(sels[si])) return true;
+        } catch (eM) {}
+      }
+      return false;
+    }
+
+    function readingArea(excludeSels) {
       try {
         var roots = pickReadingRoots();
+        // NO READING ROOT IS NOT "NOTHING TO LOSE".
+        //
+        // This returned 0 when a page had no main/article, keptRatio came out
+        // null, and the guard below skipped the check entirely — on the fnac.com
+        // homepage, which has neither. So the one page shape most likely to be a
+        // shell of nested divs was the one shape the net could not measure, and
+        // it went white with nothing to bring it back.
+        //
+        // The body is a worse baseline than an article — it counts navigation
+        // and footers as "content" — but a rough measure that fires beats an
+        // exact one that never does.
+        if (!roots.length && document.body) roots = [document.body];
         var total = 0;
         for (var i = 0; i < roots.length; i++) {
           var blocks = roots[i].querySelectorAll(AREA_SEL);
@@ -1181,6 +1206,9 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
               var pos = window.getComputedStyle(nodes[b]).position;
               if (pos === 'fixed' || pos === 'sticky') continue;
             } catch (ePos) {}
+            // Intentional hides (carousels, edito, promo) must not inflate the
+            // baseline — otherwise keptRatio crashes and auto-undo restores them.
+            if (excludeSels && nodeMatchesAnySel(nodes[b], excludeSels)) continue;
             var rects = nodes[b].getClientRects();
             for (var r = 0; r < rects.length; r++) {
               var w = rects[r].width || 0;
@@ -1193,35 +1221,75 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
       } catch (e) { return 0; }
     }
 
-    var areaBefore = readingArea();
+    // Chrome the model may hide on dense retail — never roll these back to
+    // "protect" reading area; they are furniture, not the article.
+    function isChromeHide(sel) {
+      return /carousel|sticky|promo|edito|footer|trends|compare|history|scroller|slide|vCarousel|navigation-history/i.test(
+        String(sel || '')
+      );
+    }
 
     var safeHides = collectHideSels();
+    // Baseline ignores what we are about to hide, so intentional declutter
+    // does not look like a blank page (Fnac homepage keptRatio ~0.46 bug).
+    var areaBefore = readingArea(safeHides);
     var modelApplied = [];
+    // EVERY HIDE IS UNDOABLE WHEN THE PAGE GOES BLANK.
+    //
+    // This list used to hold only the model's selectors, on the reasoning that
+    // rolling back the deterministic pass "would undo the feature to protect
+    // it". During an agent session that reasoning empties the safety net
+    // completely: buildClutterOnlyScript passes the built-in list as BOTH
+    // hides and knownClutter, so the filter below excluded all of it and
+    // modelApplied was always empty. The fnac.com run hid 4 elements, went
+    // white, and nothing could put them back.
+    //
+    // The model's picks are still tried FIRST — they are the least trustworthy
+    // — and the undo still stops the moment the page reappears, so a page that
+    // was only decluttered keeps its declutter.
+    var everyHide = [];
     for (var hi = 0; hi < safeHides.length; hi++) {
       hideSel(safeHides[hi]);
-      // Remember which of these came from the model: those are the only ones an
-      // auto-undo may touch. knownClutter is the deterministic pass — the whole
-      // reason Adapter works offline — and rolling it back to protect the page
-      // would undo the feature to protect it.
+      if (isChromeHide(safeHides[hi])) continue;
       if ((a.hides || []).indexOf(safeHides[hi]) !== -1 &&
           (a.knownClutter || []).indexOf(safeHides[hi]) === -1) {
         modelApplied.push(safeHides[hi]);
+      } else {
+        everyHide.push(safeHides[hi]);
       }
     }
+    // Model picks first, built-ins after: order is the priority of what to
+    // sacrifice when the page has to be brought back.
+    var undoCandidates = modelApplied.concat(everyHide);
 
     var areaAfter = readingArea();
     var keptRatio = areaBefore > 0 ? areaAfter / areaBefore : null;
     var autoUndone = [];
 
-    // No baseline, no verdict: a page with no reading root has nothing to lose,
-    // and calling that "content lost" would undo good adaptations everywhere.
-    // Dense e-commerce sites (Fnac, Mytek) routinely hide 50%+ of text (carousels, footers).
-    if (keptRatio !== null && keptRatio < 0.45 && modelApplied.length) {
+    // Dense e-commerce sites (Fnac, Mytek) routinely hide 50%+ of text
+    // (carousels, footers), so the bar is deliberately low.
+    //
+    // keptRatio === null used to SKIP the net entirely. On BOFiP the model hid
+    // .layout-container / .fr-container; excluding those from the baseline made
+    // areaBefore ≈ 0 → null → beige screen with autoUndone:0. Treat null as
+    // "page emptied" only when the *model* hid real nodes — not when the DOM
+    // is unmeasurable and we merely queued selectors (harness / no matches),
+    // and not for knownClutter-only declutter on shell pages with no roots.
+    var mustUndoBlank =
+      undoCandidates.length > 0 &&
+      hidden > 0 &&
+      (
+        (keptRatio !== null && keptRatio < 0.45) ||
+        (keptRatio === null && modelApplied.length > 0)
+      );
+
+    if (mustUndoBlank) {
       // ONE AT A TIME, STOPPING WHEN THE PAGE RECOVERS. Undoing all of them
       // would throw away the model's good choices along with the bad one, which
       // is how a safety net turns into "the feature does nothing".
-      for (var u = 0; u < modelApplied.length; u++) {
-        var sel = modelApplied[u];
+      // When keptRatio was null, require a measurable reading area before stop.
+      for (var u = 0; u < undoCandidates.length; u++) {
+        var sel = undoCandidates[u];
         try {
           var nodes = document.querySelectorAll(sel);
           for (var n = 0; n < nodes.length; n++) {
@@ -1229,14 +1297,16 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           }
           autoUndone.push(sel);
         } catch (e) {}
-        if (readingArea() / areaBefore >= 0.45) break;
+        var recovered = readingArea();
+        if (areaBefore > 0 && recovered / areaBefore >= 0.45) break;
+        if (areaBefore <= 0 && recovered > 80) break;
       }
-      keptRatio = readingArea() / areaBefore;
+      keptRatio = areaBefore > 0 ? readingArea() / areaBefore : (readingArea() > 0 ? 1 : null);
       window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
         channel: 'navi-adaptation',
         autoUndo: true,
         undone: autoUndone,
-        keptRatio: Math.round(keptRatio * 100) / 100
+        keptRatio: keptRatio === null ? null : Math.round(keptRatio * 100) / 100
       }));
     }
 
@@ -1254,7 +1324,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
         cssChunks.push(
           'body, #__next, #root, #app { background: ' + bg + ' !important; ' +
           (a.useDyslexiaFont ? 'font-family: ' + a.dyslexiaFont + ' !important; ' : '') +
-          'padding-top: 2.75rem !important; }'
+          '}'
         );
         // THE WHOLE PAGE, NOT ONLY body AND THE READING COLUMN.
         //
@@ -1313,9 +1383,12 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           'padding: ' + (space ? '1.1rem 1.25rem' : '0.85rem 1rem') + ' !important; ' +
           'background: ' + bg + ' !important; color: ' + fg + ' !important; overflow: visible !important; }'
         );
-        var textBits = [
+        var blockBits = [
           'p', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote',
-          'span', 'small', 'td', 'th', 'dd', 'dt', 'label', 'figcaption', 'address', 'time'
+          'td', 'th', 'dd', 'dt', 'figcaption', 'address'
+        ];
+        var inlineBits = [
+          'span', 'small', 'label', 'time'
         ];
         var mutedBits = [
           '[class*="muted"]', '[class*="secondary"]', '[class*="grey"]', '[class*="gray"]',
@@ -1326,20 +1399,40 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
           '[role="main"]',
           'article:not(main article):not([role="main"] article):not(article article)'
         ];
-        var inColParts = [];
+        var inColBlockParts = [];
+        var inColInlineParts = [];
+        var inColLinkParts = [];
+        
         for (var ri = 0; ri < rootBits.length; ri++) {
-          for (var tb = 0; tb < textBits.length; tb++) {
-            inColParts.push(rootBits[ri] + ' ' + textBits[tb]);
+          var root = rootBits[ri];
+          inColLinkParts.push(root + ' a');
+          inColLinkParts.push(root + ' a:visited');
+          
+          for (var bb = 0; bb < blockBits.length; bb++) {
+            inColBlockParts.push(root + ' ' + blockBits[bb]);
+          }
+          for (var ib = 0; ib < inlineBits.length; ib++) {
+            inColInlineParts.push(root + ' ' + inlineBits[ib]);
           }
           for (var mb = 0; mb < mutedBits.length; mb++) {
-            inColParts.push(rootBits[ri] + ' ' + mutedBits[mb]);
+            inColBlockParts.push(root + ' ' + mutedBits[mb]);
           }
         }
-        var inCol = inColParts.join(', ');
+        
+        var inColBlock = inColBlockParts.join(', ');
+        var inColInline = inColInlineParts.join(', ');
+        
+        // Block elements get their height constraints removed to prevent scrolling boxes inside articles
         cssChunks.push(
-          inCol + ' { line-height: ' + a.lineHeight + ' !important; color: ' + fg +
+          inColBlock + ' { line-height: ' + a.lineHeight + ' !important; color: ' + fg +
           ' !important; overflow: visible !important; max-height: none !important; height: auto !important; }'
         );
+        
+        // Inline elements get color/line-height but keep their own heights/overflows (for badges, buttons, etc)
+        cssChunks.push(
+          inColInline + ' { line-height: ' + a.lineHeight + ' !important; color: ' + fg + ' !important; }'
+        );
+        
         if (space) {
           cssChunks.push(
             'main p, main li, main h1, main h2, main h3, main h4, main h5, main h6, ' +
@@ -1347,8 +1440,10 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
             '[role="main"] h4, [role="main"] h5, [role="main"] h6 { margin-bottom: 0.75em !important; }'
           );
         }
+        
+        // Links are scoped to reading roots so we don't break dark footers outside the main content
         cssChunks.push(
-          'a, a:visited { color: ' + link + ' !important; text-decoration: underline !important; }'
+          inColLinkParts.join(', ') + ' { color: ' + link + ' !important; text-decoration: underline !important; }'
         );
       }
       if (a.reduceMotion) {
@@ -1466,7 +1561,7 @@ export function buildAdaptationScript(adaptation, tokens = {}, presentation = {}
 }
 
 /**
- * Undo — restore remembered inline styles, remove style/ribbon/observer.
+ * Undo — restore remembered inline styles, remove the style tag and observer.
  */
 export function clearAdaptationJs() {
   return `
@@ -1535,9 +1630,6 @@ export function clearAdaptationJs() {
       roots[rr].removeAttribute('data-navi-reading-root');
     }
   } catch (eRoots) {}
-
-  var ribbon = document.getElementById('navi-adapt-ribbon');
-  if (ribbon && ribbon.parentNode) ribbon.parentNode.removeChild(ribbon);
 
   var marked = document.querySelectorAll('[data-navi-adapted], [data-navi-prev]');
   for (var i = 0; i < marked.length; i++) {
@@ -1670,7 +1762,7 @@ export function buildClutterOnlyScript() {
       minTouchTarget: 44,
       readingMode: false,
       highContrast: false,
-      reduceMotion: true,
+      reduceMotion: false, // Do not kill SPA entry animations; it leaves pages (like Fnac) permanently blank
     },
     { linearize: false, fontFamily: 'system', focusMode: 'none', simplify: 'off' }
   );

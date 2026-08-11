@@ -37,6 +37,25 @@ const MEANINGFUL_SCROLL_PX = 100;
 /** Fewer than this many elements appearing or leaving is noise on a live page. */
 const SIGNIFICANT_ELEMENT_DELTA = 5;
 
+// "Afficher les 796 résultats" -> "Afficher les 5 résultats" changes neither
+// the URL nor the element count nor any filled field — the three signals
+// `detectChanges` had. A facet click (brand checkbox, price radio) on a page
+// that filters in place is exactly this shape, and it is a real, measurable
+// effect: this number is not decorative, it is the count of results.
+const RESULT_COUNT_RE = /(\d[\d\s.,]*)\s*(r[ée]sultats?|results?|produits?|items?)/i;
+
+/** The first result-count-shaped number in a snapshot's element labels, or null. */
+function extractResultCount(snapshot) {
+  for (const element of snapshot?.elements || []) {
+    const match = RESULT_COUNT_RE.exec(element?.label || '');
+    if (match) {
+      const n = Number(match[1].replace(/[\s.,]/g, ''));
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+
 function countFilledFields(snapshot) {
   const forms = snapshot?.semantic?.forms;
   if (Array.isArray(forms)) {
@@ -58,11 +77,21 @@ function countFilledFields(snapshot) {
  */
 function detectChanges(before, after) {
   if (!before || !after) {
-    return { url: false, title: false, scrolled: 0, elementDelta: 0, filledDelta: 0 };
+    return {
+      url: false,
+      title: false,
+      scrolled: 0,
+      elementDelta: 0,
+      filledDelta: 0,
+      resultCountChanged: false,
+    };
   }
 
   const beforeCount = (before.elements || []).length;
   const afterCount = (after.elements || []).length;
+
+  const beforeResultCount = extractResultCount(before);
+  const afterResultCount = extractResultCount(after);
 
   return {
     url: (before.url || '') !== (after.url || ''),
@@ -70,6 +99,14 @@ function detectChanges(before, after) {
     scrolled: Math.abs((after.scrollY || 0) - (before.scrollY || 0)),
     elementDelta: Math.abs(afterCount - beforeCount),
     filledDelta: countFilledFields(after) - countFilledFields(before),
+    // A facet selection (brand checkbox, sort radio) that filters the page in
+    // place changes none of the signals above — only this counter does.
+    // `null` on either side (no page carries a result count, e.g. it is not
+    // a listing page) never counts as a change: two unknowns are not a diff.
+    resultCountChanged:
+      beforeResultCount !== null &&
+      afterResultCount !== null &&
+      beforeResultCount !== afterResultCount,
     // Surfaced rather than scored: a validation message is the single most
     // useful thing on a page that refused an action, and it belongs in front of
     // the planner rather than in an arithmetic.
@@ -190,12 +227,40 @@ function evaluateActionResult(action, result, beforeSnapshot, afterSnapshot) {
       };
     }
     // Clicks/submits on SPAs (YouTube search): URL unchanged but results rendered.
+    // A facet click that only moves the result counter (changes.resultCountChanged)
+    // belongs in this same "something really happened" set.
     if (
       (type === 'click' || type === 'submit') &&
       (changes.elementDelta > SIGNIFICANT_ELEMENT_DELTA ||
         changes.url ||
-        changes.title)
+        changes.title ||
+        changes.resultCountChanged)
     ) {
+      // WHEN THE EXECUTOR SAYS THE CLICK DID NOTHING, IT DID NOTHING.
+      //
+      // This branch was written before the ActionOutcome contract and reads only
+      // the snapshot diff, so a URL change won outright — `impact: major`,
+      // `recovery: null`. On fnac.com that scored two wrong clicks as goal
+      // progress:
+      //
+      //     effect: "no_effect", changed: false, impact: "major"
+      //
+      // once for « Trouver mon magasin » clicked instead of the search box, once
+      // for a product card clicked instead of the sort control. Four of six
+      // budget steps went on the detour, the sub-goals were marked done, and
+      // Navi announced it had finished — from the store locator.
+      //
+      // Something moved the page; it was not this click. `significant` keeps the
+      // next plan working against the page that is actually there, while
+      // `chargeKind` bills it to the recovery reserve rather than the goal, and
+      // the recovery reason tells the agent its click missed.
+      if (result?.effect === 'no_effect') {
+        return {
+          impact: 'significant',
+          changes,
+          recovery: { needsStrategy: true, reason: 'silent_action' },
+        };
+      }
       return {
         impact: changes.url ? 'major' : 'significant',
         changes,
@@ -213,7 +278,12 @@ function evaluateActionResult(action, result, beforeSnapshot, afterSnapshot) {
   // effect: navigation | dom_change | value_change | visual_change | no_effect
   const executorEffect = result?.effect || null;
 
-  if (executorEffect === 'no_effect' && !changes.url && !changes.title) {
+  if (
+    executorEffect === 'no_effect' &&
+    !changes.url &&
+    !changes.title &&
+    !changes.resultCountChanged
+  ) {
     // The executor says nothing happened AND the snapshot confirms it.
     // This is the "click → ok but NO EFFECT" bug path, now explicitly caught.
     return {
@@ -223,10 +293,32 @@ function evaluateActionResult(action, result, beforeSnapshot, afterSnapshot) {
     };
   }
 
+  // THE EXECUTOR'S VERDICT OUTRANKS THE SNAPSHOT DIFF.
+  //
+  // `no_effect` means the in-page executor watched the click land and saw it do
+  // nothing. When the URL then changes anyway, something moved the page — the
+  // site's own router, a pending redirect, a stray handler — but not this
+  // action, and crediting it is how two wrong clicks became a declared success
+  // on fnac.com:
+  //
+  //     effect: "no_effect", changed: false, impact: "major"
+  //
+  // Once, on « Trouver mon magasin » clicked instead of the search box. Again on
+  // a product card clicked instead of the sort control. Both billed as goal
+  // progress, four of six budget steps spent, sub-goals marked done, and Navi
+  // announcing it had finished from the store locator.
+  //
+  // `significant` rather than `none`: the page really is different and the next
+  // plan must be made against it. But it is not this action's achievement, and
+  // `chargeKind` bills it to the recovery reserve instead of the goal budget.
+  const silentButMoved = executorEffect === 'no_effect';
+
   let impact = 'none';
-  if (changes.url) impact = 'major';
+  if (changes.url && silentButMoved) impact = 'significant';
+  else if (changes.url) impact = 'major';
   else if (executorEffect === 'navigation') impact = 'major';
-  else if (changes.elementDelta > SIGNIFICANT_ELEMENT_DELTA) impact = 'significant';
+  else if (changes.elementDelta > SIGNIFICANT_ELEMENT_DELTA || changes.resultCountChanged)
+    impact = 'significant';
   else if (executorEffect === 'dom_change' || executorEffect === 'value_change') impact = 'minor';
   else if (changes.filledDelta > 0) impact = 'minor';
   else if (changes.scrolled > MEANINGFUL_SCROLL_PX) impact = 'minor';
@@ -248,6 +340,7 @@ module.exports = {
   evaluateActionQuality,
   evaluateActionResult,
   detectChanges,
+  extractResultCount,
   LOW_QUALITY,
   MEDIUM_QUALITY,
   SIGNIFICANT_ELEMENT_DELTA,

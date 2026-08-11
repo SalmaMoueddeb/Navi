@@ -190,6 +190,41 @@ check('THE ONE THAT MATTERS: body and bare tags are dropped in-page', () => {
   assert.ok(rule.includes('nav') && rule.includes('aside'), 'the useful ones survive');
 });
 
+check('Drupal/DSFR page shells never become permanent CSS hides', () => {
+  const { css } = runInFakeDom(
+    buildAdaptationScript(
+      {
+        elementsToHideSelectors: [
+          '.dialog-off-canvas-main-canvas',
+          '.layout-container',
+          '.main-container',
+          'div.fr-container',
+          '#main-content',
+          'nav.cookie',
+        ],
+      },
+      {}
+    )
+  );
+  const rule = hideRule(css);
+  for (const bad of [
+    'dialog-off-canvas-main-canvas',
+    'layout-container',
+    'main-container',
+    'fr-container',
+    '#main-content',
+  ]) {
+    assert.ok(!rule.includes(bad), `shell reached the page: ${bad}`);
+  }
+  assert.ok(rule.includes('nav.cookie'), 'non-shell model hide still applies');
+});
+
+check('injected script refuses hides that touch the reading root', () => {
+  const script = buildAdaptationScript({}, {});
+  assert.ok(script.includes('hideTouchesReadingRoot'), 'reading-root hide guard');
+  assert.ok(script.includes('main-container'), 'BOFiP main-container in shell list');
+});
+
 check('a selector carrying its own rules is refused', () => {
   const { css } = runInFakeDom(
     buildAdaptationScript(
@@ -224,7 +259,10 @@ check('neutral profile still gets a visible reading floor', () => {
   assert.ok(css.includes('#1A1A1A'), 'dark text');
   assert.ok(css.includes('letter-spacing'), 'letter spacing on reading column');
   assert.ok(css.includes('max-width: 38rem'), 'reading column');
-  assert.ok(css.includes('a, a:visited'), 'global link restyle for visibility');
+  assert.ok(
+    /a,\s*[^\{]*a:visited|a:visited/.test(css) && css.includes('text-decoration: underline'),
+    'link restyle for visibility (scoped to reading roots)'
+  );
   assert.ok(!css.includes('p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th, label {'), 'no global text restyle');
   // Body must not carry line-height / letter-spacing (that overflows chrome).
   assert.ok(!/body[^\{]*\{[^}]*line-height/i.test(css), 'no body line-height');
@@ -333,6 +371,31 @@ check('clearAdaptationJs removes media hold listeners', () => {
   const undo = clearAdaptationJs();
   assert.ok(undo.includes('removeEventListener(\'play\', player.__naviHold)'));
   assert.ok(undo.includes('delete player.__naviHold'));
+});
+
+check('THE BANDEAU IS GONE, and it took its clearance with it', () => {
+  // The « Navi — grand texte, couleurs, sans animation » ribbon used to be
+  // pinned to the top of every adapted page, with a close button and 2.75rem of
+  // padding pushing the article down to make room for it. Three checks here
+  // described that ribbon in detail; they are replaced by one that holds the
+  // removal, because the failure mode worth guarding is not the ribbon coming
+  // back — it is the CLEARANCE coming back without it, which reads as a band of
+  // empty page above the article that nothing on screen explains.
+  const script = buildAdaptationScript({}, { fontScale: 1 });
+  assert.ok(!script.includes('navi-adapt-ribbon'), 'no ribbon node');
+  assert.ok(!script.includes('data-navi-ribbon-close'), 'no close button');
+  assert.ok(!script.includes('grand texte, couleurs'), 'no ribbon label');
+  assert.ok(!/padding-top['"]?\s*[,:]\s*['"]2\.75rem/.test(script), 'no inline clearance');
+  assert.ok(!script.includes('data-navi-ribbon-off'), 'no clearance marker');
+
+  // The background rule the clearance used to sit beside must still stand.
+  assert.ok(
+    script.includes("'body, #__next, #root, #app { background: ' + bg + ' !important; '"),
+    'background rule survives'
+  );
+
+  const undo = clearAdaptationJs();
+  assert.ok(!undo.includes('navi-adapt-ribbon'), 'undo has nothing to remove');
 });
 
 check('faint pass handles leaf wrappers and fnac footer', () => {
@@ -627,7 +690,86 @@ check('THE SILENT HOLE: reading area is summed over text blocks', () => {
       script.includes("pos === 'sticky'"),
     'fixed/sticky blocks are excluded from keptRatio baseline'
   );
+  assert.ok(script.includes('isChromeHide'), 'chrome hides skip auto-undo');
+  assert.ok(script.includes('readingArea(safeHides)'), 'baseline excludes intentional hides');
 });
 
+
+// --- the two locks that let fnac.com go white -------------------------------
+//
+// The emptiness net reads `keptRatio < 0.45 && <candidates>.length`, and during
+// an agent session BOTH halves were dead:
+//
+//   1. the candidate list held only the model's selectors, and
+//      `buildClutterOnlyScript` passes the built-in list as both `hides` and
+//      `knownClutter` — so the filter excluded all of it and the list was empty;
+//   2. `readingArea` measured inside main/article, and the Fnac homepage has
+//      neither, so `keptRatio` was null and the check was skipped outright.
+//
+// The log said it in one line: `page_ack {"hidden":4,"keptRatio":null}`, then
+// four empty snapshots and a user pressing Stop. These assert the source, which
+// is all a check can do without a DOM — the runtime behaviour needs a device.
+
+check('the undo pool is no longer restricted to the model’s picks', () => {
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../components/webview/naviAdaptationScripts.js'),
+    'utf8'
+  );
+  // The guard must key on the full pool, not on modelApplied — and must fire
+  // when keptRatio is null (BOFiP beige) as well as when it is low.
+  assert.ok(
+    /mustUndoBlank/.test(source) &&
+      /keptRatio\s*===\s*null/.test(source) &&
+      /modelApplied\.length\s*>\s*0/.test(source) &&
+      /hidden\s*>\s*0/.test(source),
+    'emptiness guard must treat keptRatio null as blank only when model hid nodes'
+  );
+  assert.ok(
+    /var undoCandidates = modelApplied\.concat\(everyHide\)/.test(source),
+    'built-in hides must be undoable too, after the model’s'
+  );
+  assert.ok(
+    /isStructuralShell|structuralShell/.test(source),
+    'Drupal/DSFR page shells must be refused at inject time'
+  );
+});
+
+check('the model’s picks are still sacrificed FIRST', () => {
+  // Order is the priority of what to give up: the least trustworthy hides go
+  // before the deterministic ones, so a page that only needed one rollback
+  // keeps its declutter.
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../components/webview/naviAdaptationScripts.js'),
+    'utf8'
+  );
+  const concat = source.indexOf('modelApplied.concat(everyHide)');
+  assert.ok(concat > -1);
+  assert.ok(
+    source.indexOf('everyHide.concat(modelApplied)') === -1,
+    'built-ins must not be rolled back before the model’s guesses'
+  );
+});
+
+check('a page with no main/article can still be measured', () => {
+  const source = fs.readFileSync(
+    path.join(__dirname, '../../components/webview/naviAdaptationScripts.js'),
+    'utf8'
+  );
+  assert.ok(
+    /if \(!roots\.length && document\.body\) roots = \[document\.body\];/.test(source),
+    'readingArea gives up on exactly the page shape most likely to go blank'
+  );
+});
+
+check('the injected script still parses with both changes in it', () => {
+  // The guard that caught this three times: a backtick in a comment inside the
+  // template literal truncates the whole program.
+  const script = buildAdaptationScript(
+    { elementsToHideSelectors: ['.promo'], layout: {} },
+    { reduceMotion: true },
+    {}
+  );
+  assert.doesNotThrow(() => new (require('vm').Script)(`(function(){${script}})`));
+});
 
 console.log(`\n${checks} checks passed.`);

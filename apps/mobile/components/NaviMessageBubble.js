@@ -35,6 +35,7 @@ import { markdownToPlainText } from '@/services/calculations/markdown';
 import { isGroupedError } from '@/services/calculations/errorGrouping';
 import naviVoice from './NaviVoice';
 import NaviMarkdownText from './NaviMarkdownText';
+import { useTranslate } from '@/hooks/useTranslate';
 import NaviGroupedErrorBubble from './NaviGroupedErrorBubble';
 import NaviResultSummary from './NaviResultSummary';
 import SearchResultsCard from './SearchResultsCard';
@@ -71,6 +72,7 @@ export default function NaviMessageBubble({
 
   const isNavi = message.role === 'navi';
   // An empty Navi bubble is one that is still being written into.
+  const t = useTranslate();
   const awaitingFirstToken = isNavi && !message.text;
 
   // A run of failures collapses into one bubble instead of a wall of them.
@@ -218,6 +220,17 @@ export default function NaviMessageBubble({
             accessibilityLabel={markdownToPlainText(message.text)}
           />
         )}
+
+        {/* An answer the user stopped part-way. Without this the transcript
+            shows a sentence that simply stops, which reads as Navi failing
+            mid-thought rather than as the user's own decision — and on a later
+            scroll back there is nothing to say which of the two it was. */}
+        {message.interrupted ? (
+          <View style={s.interruptedRow}>
+            <Ionicons name="stop-circle-outline" size={13} color={colors.textMuted} />
+            <Text style={s.interruptedText}>{t('chat.interrupted')}</Text>
+          </View>
+        ) : null}
 
         {showSpeakButton && (
           <TouchableOpacity
@@ -443,6 +456,18 @@ function makeStyles(t) {
       borderColor: sf.glassSoftBorder,
     },
     speakBtnText: { fontFamily: f.bold, fontSize: font(12), color: c.accent },
+    interruptedRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 5,
+      marginTop: 6,
+    },
+    interruptedText: {
+      fontFamily: f.regular,
+      fontSize: font(11.5),
+      color: c.textMuted,
+      fontStyle: 'italic',
+    },
 
     confirmRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 12 },
     confirmBtn: {

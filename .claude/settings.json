@@ -20,7 +20,8 @@
       "Bash(node services/__manual__/round2.check.js)",
       "Bash(git worktree *)",
       "Bash(git add *)",
-      "Bash(git mv *)"
+      "Bash(git mv *)",
+      "PowerShell(try { $r = Invoke-WebRequest -Uri \"http://172.20.10.5:8000/health\" -TimeoutSec 8 -UseBasicParsing; \"STATUS: $\\($r.StatusCode\\)\"; $r.Content } catch { \"ERR /health: $\\($_.Exception.Message\\)\" }; try { $r2 = Invoke-WebRequest -Uri \"http://172.20.10.5:8000/openapi.json\" -TimeoutSec 10 -UseBasicParsing; \"OPENAPI STATUS: $\\($r2.StatusCode\\)\"; \\($r2.Content | ConvertFrom-Json\\).paths.PSObject.Properties.Name -join \"`n\" } catch { \"ERR /openapi: $\\($_.Exception.Message\\)\" })"
     ]
   },
   "enabledPlugins": {

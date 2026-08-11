@@ -73,4 +73,62 @@ check('rank is stable under the limit', () => {
   assert.ok(MAX_ELEMENTS_TO_SEND >= 60);
 });
 
+check('Afficher les N résultats survives among 100 chrome links', () => {
+  const elements = [];
+  for (let i = 0; i < 100; i += 1) {
+    elements.push({
+      ref: String(i),
+      tag: 'a',
+      href: `/footer/${i}`,
+      label: `Lien footer ${i}`,
+      inViewport: true,
+    });
+  }
+  elements.push({
+    ref: 'apply',
+    tag: 'bl-button',
+    label: 'Afficher les 838 résultats',
+    className: 'facets-popin__btn-search',
+    inViewport: true,
+  });
+  const capped = capElementsForPlan(elements, 80);
+  const refs = capped.map((e) => String(e.ref));
+  assert.ok(refs.includes('apply'), 'apply filter button must survive cap');
+  assert.ok(
+    elementPlanScore(elements[100]) > elementPlanScore(elements[0]),
+    'apply scores above plain footer links'
+  );
+});
+
+check('Marque summary and brand checkbox survive the plan cap', () => {
+  const elements = [];
+  for (let i = 0; i < 100; i += 1) {
+    elements.push({
+      ref: String(i),
+      tag: 'a',
+      href: `https://shop.example/p/${i}`,
+      label: `Produit ${i}`,
+      inViewport: true,
+    });
+  }
+  elements.push({
+    ref: 'marque',
+    tag: 'summary',
+    label: 'Marque',
+    inViewport: true,
+  });
+  elements.push({
+    ref: 'bako',
+    tag: 'div',
+    role: 'checkbox',
+    label: 'Bako',
+    ariaChecked: 'false',
+    inViewport: true,
+  });
+  const capped = capElementsForPlan(elements, 80);
+  const refs = capped.map((e) => String(e.ref));
+  assert.ok(refs.includes('marque'), 'Marque opener must survive cap');
+  assert.ok(refs.includes('bako'), 'brand checkbox must survive cap');
+});
+
 console.log(`\n${checks} checks passed`);

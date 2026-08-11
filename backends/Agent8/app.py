@@ -26,10 +26,10 @@ FIRECRAWL_API_KEY = os.environ.get("FIRECRAWL_API_KEY")
 # --- Config -------------------------------------------------------------
 @dataclass(frozen=True)
 class Config:
-    gemini_model: str = "gemini-3.5-flash-lite"  # Ou "gemini-1.5-pro" selon vos besoins
+    gemini_model: str = "gemini-1.5-flash"  # Valid Gemini model
     max_agent_steps: int = 6
     default_search_limit: int = 5
-    headless: bool = False
+    headless: bool = os.getenv("BROWSER_HEADLESS", "false").lower() == "true"  # Environment-controlled
     start_url: str = "https://www.google.com"
     user_data_dir: str = os.path.join(os.getcwd(), "browser_profile")
 
@@ -213,16 +213,23 @@ if prompt := st.chat_input("Que voulez-vous faire ?"):
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        search_command = parse_search_command(prompt)
-        
-        if search_command:
-            query, limit = search_command
-            with st.spinner(f"🔎 Recherche Firecrawl pour '{query}'..."):
-                response = run_async(search_agent.search(query, limit))
-        else:
-            with st.spinner("⏳ Action en cours sur le navigateur..."):
-                result = run_async(browser_agent.execute(prompt))
-                response = f"✅ **Résultat :**\n{result}" if result else "❌ Action terminée sans résultat."
+        try:
+            search_command = parse_search_command(prompt)
+            
+            if search_command:
+                query, limit = search_command
+                with st.spinner(f"🔎 Recherche Firecrawl pour '{query}'..."):
+                    response = run_async(search_agent.search(query, limit))
+            else:
+                with st.spinner("⏳ Action en cours sur le navigateur..."):
+                    result = run_async(browser_agent.execute(prompt))
+                    response = f"✅ **Résultat :**\n{result}" if result else "❌ Action terminée sans résultat."
+        except Exception as e:
+            log.error(f"❌ Erreur lors de l'exécution : {e}", exc_info=True)
+            response = (
+                f"❌ Une erreur s'est produite. Veuillez réessayer.\n\n"
+                f"**Détails :** {str(e)[:200]}"
+            )
 
         st.markdown(response)
         st.session_state.messages.append({"role": "assistant", "content": response})

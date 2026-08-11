@@ -22,22 +22,34 @@ import {
   commandFromWakeTranscript,
   classifyUtterance,
   isStopPhrase,
-  randomExitMessage,
   shouldTriggerWake,
   stripWakePhrase,
 } from '@/services/voice/phrases';
 import { getVoicePreferences, saveVoicePreferences } from '@/services/voice/voicePreferences';
+import { getVoiceLocale, getVoiceLanguage } from '@/services/voice/voiceLocale';
+import { translate } from '@/constants/naviStrings';
+
+/**
+ * A spoken string, in the voice's current language.
+ *
+ * WHY NOT `useTranslate`. That is a hook and this is a module singleton with no
+ * component around it. Reading the language from the same store the TTS locale
+ * comes from is not a workaround — it is what keeps the words and the accent in
+ * step by construction. There is no state in which Navi reads a French sentence
+ * in an English voice, which is the failure this fixes: « Que voulez-vous
+ * faire ? » pronounced by an American synthesiser is not a translation problem
+ * the user can shrug off, it is unintelligible.
+ */
+const say = (key) => translate(getVoiceLanguage(), key);
 import {
   CONSENT_ACCEPTED,
   CONSENT_DECLINED,
-  CONSENT_PROMPT,
-  CONSENT_RETRY_PROMPT,
-  CONSENT_DECLINED_MESSAGE,
   needsConsentPrompt,
   isAffirmativeConsent,
   isNegativeConsent,
   normalizeConsent,
 } from '@/services/voice/voiceConsent';
+import * as speechQueue from '@/services/calculations/speechQueue';
 import { emitVoice } from '@/services/voice/voiceEvents';
 import rnVoiceEngine from '@/services/voice/rnVoiceEngine';
 import whisperEngine from '@/services/voice/whisperEngine';
@@ -49,8 +61,72 @@ try {
   console.warn('Native Speech Recognition module not available in Expo Go.');
 }
 
+// Speech recognition (wake word / dictation) puts the native iOS audio session
+// into `.playAndRecord`, which iOS then routes to the earpiece by default. That
+// session lingers after listening stops, so TTS played right after inherits the
+// earpiece route unless we force the session back to plain `.playback` first.
+let Audio = null;
+let InterruptionModeIOS = null;
+let InterruptionModeAndroid = null;
+try {
+  ({ Audio, InterruptionModeIOS, InterruptionModeAndroid } = require('expo-av'));
+} catch {
+  Audio = null;
+}
+
+// Haptics, required the same guarded way as expo-av: a missing native module
+// must degrade to no cue, never take the voice loop down with it.
+let Haptics = null;
+try {
+  Haptics = require('expo-haptics');
+} catch {
+  Haptics = null;
+}
+
+/**
+ * The wordless "I did not get that".
+ *
+ * WHY NOT A SENTENCE. Every quiet stretch used to be answered with a full
+ * spoken line. Once, that is useful. Repeated, it is an assistant talking over
+ * a user who is probably already struggling to be understood — and each
+ * utterance costs a second of TTS during which the mic is closed, so the
+ * apology actively makes the next attempt harder.
+ *
+ * WHY A HAPTIC AND NOT A TONE. A tone needs an audio asset and there is none in
+ * this project; adding one is a design decision with a file attached, not
+ * something to invent here. The error haptic is available today, is not speech,
+ * and — the part that matters for this app — reaches a user who cannot hear the
+ * tone at all. If a sound is wanted later, play it alongside this rather than
+ * instead of it.
+ */
+async function errorCue() {
+  if (!Haptics?.notificationAsync) return;
+  try {
+    await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+  } catch {
+    // A device with no haptic engine simply gets silence, which is the
+    // behaviour being asked for anyway.
+  }
+}
+
+async function routeTtsToSpeaker() {
+  if (!Audio) return;
+  try {
+    await Audio.setAudioModeAsync({
+      allowsRecordingIOS: false,
+      playsInSilentModeIOS: true,
+      staysActiveInBackground: false,
+      interruptionModeIOS: InterruptionModeIOS?.DoNotMix,
+      shouldDuckAndroid: true,
+      interruptionModeAndroid: InterruptionModeAndroid?.DoNotMix,
+      playThroughEarpieceAndroid: false,
+    });
+  } catch (err) {
+    console.warn('[voice] failed to route TTS to speaker:', err?.message || err);
+  }
+}
+
 const VOICE_CONFIG = {
-  language: 'fr-FR',
   pitch: 1.1,
   rate: 0.95,
 };
@@ -59,12 +135,26 @@ function liveVoiceConfig() {
   const prefs = getVoicePreferences();
   return {
     ...VOICE_CONFIG,
+    // READ PER UTTERANCE, NOT CAPTURED ONCE. This used to be a constant
+    // `language: 'fr-FR'` on the object above, which meant the voice kept
+    // whichever language the app started in — switching to English gave an
+    // English screen read aloud by a French voice. Reading it here means the
+    // very next sentence is in the new language.
+    language: getVoiceLocale(),
     pitch: typeof prefs.speechPitch === 'number' ? prefs.speechPitch : VOICE_CONFIG.pitch,
     rate: typeof prefs.speechRate === 'number' ? prefs.speechRate : VOICE_CONFIG.rate,
   };
 }
 
-const LANG = 'fr-FR';
+/**
+ * The recogniser's locale, as a function rather than a constant.
+ *
+ * Listening has to move with speaking. A recogniser left on `fr-FR` while the
+ * user reads an English interface cannot understand what they say back — the
+ * worst of the two failures, because it looks like the microphone is broken
+ * rather than like a setting is wrong.
+ */
+const LANG = () => getVoiceLocale();
 const DICTATION_TIMEOUT_MS = 18000;
 /** Trailing silence that ends a user utterance (global voice policy). */
 const SILENCE_MS = 6000;
@@ -91,6 +181,18 @@ function logVoice(event, detail = '') {
 class NaviVoiceService {
   constructor() {
     this.isSpeaking = false;
+    // A TRAILING GUARD, PAST WHEN isSpeaking ITSELF SAYS TRUE ENDED. Room
+    // echo and the microphone's own buffer tail outlive `onDone` by a beat —
+    // the wake-word engine picked up "Navy a besoin de vous…", Navi's own
+    // sentence, moments after `isSpeaking` had already flipped back to
+    // false. `hasFloor` below holds the gate a little longer than the
+    // narrower promise `isSpeaking` alone ever made.
+    this._speechCooldownUntil = 0;
+    // WHAT NAVI STILL OWES THE USER. `isSpeaking` covers one utterance;
+    // this covers the whole floor, including the gap between two of them —
+    // which is when the microphone used to open onto Navi's own voice.
+    this._speech = speechQueue.createSpeechQueue();
+    this._draining = null;
     this.isEnabled = true;
     this.onSpeakStart = null;
     this.onSpeakEnd = null;
@@ -128,11 +230,18 @@ class NaviVoiceService {
     this._activationBusy = false;
     this._wakeMissLog = { text: '', at: 0 };
 
-    rnVoiceEngine.setSpeakingGate(() => this.isSpeaking);
-    whisperEngine.setSpeakingGate(() => this.isSpeaking);
+    // THE FLOOR, NOT THE UTTERANCE. Reading `isSpeaking` alone let the wake
+    // engine hear Navi between two queued sentences — the log shows
+    // `wake miss transcript=je tape`, which is Navi's own step narration.
+    rnVoiceEngine.setSpeakingGate(() => this.isSpeaking || this.hasFloor);
+    whisperEngine.setSpeakingGate(() => this.isSpeaking || this.hasFloor);
 
+    // Defer model download/init — doing it in the constructor races first paint
+    // and has hard-closed some Android dev builds on cold start.
     if (whisperEngine.available) {
-      whisperEngine.ensureReady().catch(() => {});
+      setTimeout(() => {
+        whisperEngine.ensureReady().catch(() => {});
+      }, 1500);
     }
   }
 
@@ -216,14 +325,92 @@ class NaviVoiceService {
   }
 
   // ── Parler (TTS Core) ────────────────────
+
+  /**
+   * Say this, after whatever Navi is already saying.
+   *
+   * THE LINE THAT USED TO BE HERE WAS `await this.stop()`, and it is why the
+   * assistant never finished a sentence. Three speakers exist — the chat reply,
+   * the agent's narration, the end-of-run summary — and each one killed the
+   * last. It also opened the microphone into Navi's own voice, because the gap
+   * between two cut-off utterances is a moment when `isSpeaking` is false.
+   *
+   * Now nothing Navi says interrupts anything else Navi says. Cutting in is an
+   * explicit act (`interrupt()`), and only the user performs it.
+   */
   async speak(text, options = {}) {
     const prefs = getVoicePreferences();
     if (prefs.voiceEnabled === false) return;
     if (!this.isEnabled || !text) return;
-    await this.stop();
+    // Do not stop() here — that would cancel queued utterances. Routing belongs
+    // on the utterance that actually plays (_speakNow).
 
+    const added = speechQueue.enqueue(this._speech, text, { source: speechQueue.SOURCE_NAVI });
+    this._speech = added.queue;
+    if (!added.accepted) return;
+    if (added.dropped.length) {
+      logVoice('speak', `queue_overflow dropped=${added.dropped.length}`);
+    }
+
+    // One drain at a time. A second caller adds to the queue and returns; the
+    // drain already running will reach it.
+    if (this._draining) return this._draining;
+    this._draining = this._drainSpeech().finally(() => {
+      this._draining = null;
+    });
+    return this._draining;
+  }
+
+  /** Say everything queued, in order, one at a time. */
+  async _drainSpeech() {
+    for (let guard = 0; guard < speechQueue.MAX_PENDING * 4; guard += 1) {
+      const started = speechQueue.begin(this._speech);
+      this._speech = started.queue;
+      if (!started.item) return;
+      try {
+        await this._speakNow(started.item.text);
+      } catch (err) {
+        logVoice('speak', `failed ${err?.message || err}`);
+      } finally {
+        this._speech = speechQueue.finish(this._speech);
+      }
+    }
+  }
+
+  /**
+   * The user cut in. Everything queued goes — see `speechQueue.interrupt`.
+   */
+  async interrupt() {
+    const cut = speechQueue.interrupt(this._speech);
+    this._speech = cut.queue;
+    if (cut.cancelled.length) {
+      logVoice('speak', `interrupted cancelled=${cut.cancelled.length}`);
+    }
+    await this.stop();
+  }
+
+  /**
+   * Does Navi still owe the user a sentence? Includes what is only queued —
+   * and the `POST_TTS_GRACE_MS` beat right after the last one ends.
+   *
+   * THE GAP THIS CLOSES. That grace period already existed, but only as an
+   * explicit `await sleep(POST_TTS_GRACE_MS)` dropped into specific call
+   * sequences (`_listenOneTurn`, the conversation loop) — never reaching the
+   * WAKE-WORD engine's own gate (`setSpeakingGate`, below), which polls
+   * `hasFloor` continuously and independently of those sequences. The wake
+   * engine picked up "Navy a besoin de vous…" — Navi's own sentence — the
+   * instant `isSpeaking` flipped back to false, because nothing in ITS gate
+   * knew a grace period was supposed to apply too.
+   */
+  get hasFloor() {
+    if (Date.now() < this._speechCooldownUntil) return true;
+    return speechQueue.hasFloor(this._speech);
+  }
+
+  async _speakNow(text, options = {}) {
     this.isSpeaking = true;
     this._voiceSpeakStart();
+    await routeTtsToSpeaker();
 
     return new Promise((resolve) => {
       let settled = false;
@@ -232,6 +419,7 @@ class NaviVoiceService {
         settled = true;
         if (safety) clearTimeout(safety);
         this.isSpeaking = false;
+        this._speechCooldownUntil = Date.now() + POST_TTS_GRACE_MS;
         this._voiceSpeakEnd();
         resolve();
       };
@@ -266,23 +454,22 @@ class NaviVoiceService {
     }
   }
 
+  /**
+   * Wait until Navi has nothing left to say — not merely until this sentence ends.
+   *
+   * THE DISTINCTION IS THE WHOLE FIX FOR THE MICROPHONE. `isSpeaking` is false
+   * in the gap between two queued utterances, and the conversation loop calls
+   * this immediately before opening the mic. On the fnac.com session it opened
+   * in exactly that gap and transcribed « voici ce que j'ai trouvé sur Fnac » —
+   * Navi's own chat reply — as a user turn, which started a second agent run.
+   *
+   * Bounded: a TTS engine that never reports completion must not strand the
+   * conversation with a microphone that never opens again.
+   */
   async _waitUntilNotSpeaking() {
-    if (!this.isSpeaking) return;
-    await new Promise((resolve) => {
-      const prev = this.onSpeakEnd;
-      this.onSpeakEnd = () => {
-        prev?.();
-        this.onSpeakEnd = prev;
-        resolve();
-      };
-      // Safety: never hang forever if onSpeakEnd was already fired.
-      setTimeout(resolve, 60000);
-    });
-    // Drain if still flagged.
-    let spins = 0;
-    while (this.isSpeaking && spins < 100) {
+    const deadline = Date.now() + 60000;
+    while ((this.isSpeaking || this.hasFloor) && Date.now() < deadline) {
       await sleep(50);
-      spins += 1;
     }
   }
 
@@ -333,11 +520,15 @@ class NaviVoiceService {
         // Native STT first for consent — Voxtral batch can hang silently with no
         // logs and holds wake suppressed the whole time.
         let heard = await this.speakThenListen({
-          say: CONSENT_PROMPT,
+          // `say(...)` rather than the CONSENT_PROMPT constant: the constant is
+          // the French source and stays exported for voiceConsent.check.js,
+          // which asserts its wording. What reaches the synthesiser has to be
+          // in the voice's language.
+          say: say('voice.consent.prompt'),
           preferVoxtral: false,
           retries: 1,
           quietEmptyRetries: 1,
-          emptyPrompt: CONSENT_RETRY_PROMPT,
+          emptyPrompt: say('voice.consent.retry'),
           silenceMs: SILENCE_MS,
         });
         logVoice(
@@ -351,11 +542,11 @@ class NaviVoiceService {
 
         if (!accepted && heard.ok && !isNegativeConsent(heard.text)) {
           heard = await this.speakThenListen({
-            say: CONSENT_RETRY_PROMPT,
+            say: say('voice.consent.retry'),
             preferVoxtral: false,
             retries: 0,
             quietEmptyRetries: 1,
-            emptyPrompt: 'Dites oui ou non.',
+            emptyPrompt: say('voice.yesOrNo'),
             silenceMs: SILENCE_MS,
           });
           if (!heard.ok && heard.reason === 'cancelled') return 'cancelled';
@@ -365,7 +556,7 @@ class NaviVoiceService {
 
         if (!accepted) {
           await saveVoicePreferences({ voiceConsent: CONSENT_DECLINED });
-          await this.speak(CONSENT_DECLINED_MESSAGE);
+          await this.speak(say('voice.consent.declined'));
           logVoice('activation', 'declined');
           return 'declined';
         }
@@ -420,7 +611,7 @@ class NaviVoiceService {
   }
 
   authSuccess() {
-    return this.speak("Parfait ! Bienvenue dans l'aventure Navi !");
+    return this.speak(say('voice.welcome'));
   }
 
   chatResponse(text) {
@@ -663,7 +854,7 @@ class NaviVoiceService {
         );
 
         ExpoSpeechRecognitionModule.start({
-          lang: LANG,
+          lang: LANG(),
           interimResults: true,
           continuous: true,
           contextualStrings: WAKE_CONTEXTUAL_STRINGS,
@@ -726,7 +917,7 @@ class NaviVoiceService {
 
   // ── Dictation ────────────────────────────
 
-  async isOnDeviceAvailable(lang = LANG) {
+  async isOnDeviceAvailable(lang = LANG()) {
     if (!ExpoSpeechRecognitionModule) return false;
     try {
       const supported = await ExpoSpeechRecognitionModule.getSupportedLocales({});
@@ -898,7 +1089,7 @@ class NaviVoiceService {
       }, hardCap);
 
       ExpoSpeechRecognitionModule.start({
-        lang: LANG,
+        lang: LANG(),
         interimResults: true,
         continuous: false,
         contextualStrings: WAKE_CONTEXTUAL_STRINGS,
@@ -934,8 +1125,13 @@ class NaviVoiceService {
    * That is a fair trade on a "dictate your email" step and a bad one in the
    * conversation loop, which is why only the caller decides.
    *
-   * @returns {Promise<'delivered'|'cancelled'|'skipped'|'unavailable'>} `skipped`
-   *   means it ran and heard nothing; `unavailable` means it never ran at all.
+   * @returns {Promise<'delivered'|'cancelled'|'skipped'|'unavailable'|'error'>}
+   *   `skipped` means it ran and heard nothing; `unavailable` means it never
+   *   ran at all; `error` means the recording itself was fine but the upload
+   *   or transcription failed (see `this._lastVoxtralError` for the reason:
+   *   `not_configured` | `timeout` | `network` | `http_<status>`) — this is
+   *   distinct from `skipped` so callers stop treating a dead backend the
+   *   same as a silent room.
    */
   async _tryVoxtralDictation({
     finish,
@@ -947,6 +1143,7 @@ class NaviVoiceService {
   } = {}) {
     let control = null;
     let text = '';
+    this._lastVoxtralError = null;
     try {
       const {
         createVoiceControl,
@@ -963,7 +1160,7 @@ class NaviVoiceService {
       // only thing telling them the mic is open. Same edge as the other engines.
       this._voiceListenStart();
 
-      text = await voxtralDictate({
+      const result = await voxtralDictate({
         control,
         purpose: voxtralPurpose || 'utterance',
         bias: voxtralBias,
@@ -971,6 +1168,8 @@ class NaviVoiceService {
         silenceMs: Number(silenceMs) || VOXTRAL_SILENCE_MS,
         noSpeechMs: Number(noSpeechTimeoutMs) || NO_SPEECH_TIMEOUT_MS,
       });
+      text = result.text;
+      this._lastVoxtralError = result.error;
     } catch (err) {
       console.warn('[voice] voxtral dictation failed:', err?.message || err);
       text = '';
@@ -990,6 +1189,7 @@ class NaviVoiceService {
     this._voiceListenEnd();
 
     if (control.cancelled) return 'cancelled';
+    if (this._lastVoxtralError) return 'error';
     if (!text) return 'skipped';
     finish(text, 'voxtral');
     return 'delivered';
@@ -1095,6 +1295,15 @@ class NaviVoiceService {
       const outcome = await this._tryVoxtralDictation({ finish, ...voxtralOpts });
       if (outcome === 'delivered') return true;
       if (outcome === 'cancelled' || outcome === 'skipped') return false;
+      // A backend/network failure is not "nothing was said" — report it as
+      // such instead of falling through to the misleading `unavailable`
+      // ("install the dev build") message below.
+      if (outcome === 'error') {
+        const code = this._lastVoxtralError === 'not_configured' ? 'not_configured' : 'backend_unreachable';
+        this._lastListenFailure = code;
+        onError?.(code);
+        return false;
+      }
     }
 
     logVoice('dictation start', 'engine=none permission=denied_or_unavailable');
@@ -1234,7 +1443,7 @@ class NaviVoiceService {
     voxtralBias,
     onPartial = null,
     onStart = null,
-    emptyPrompt = "Je n'ai rien entendu. Réessayez.",
+    emptyPrompt = say('voice.empty'),
     quietEmptyRetries = 1,
     silenceMs,
     noSpeechTimeoutMs,
@@ -1360,7 +1569,7 @@ class NaviVoiceService {
       if (seed) {
         await onUtterance(seed);
       } else if (announce) {
-        await this.speak('Oui ?');
+        await this.speak(say('voice.yes'));
       } else {
         this._conversation.deferHostPrompt = true;
       }
@@ -1424,7 +1633,7 @@ class NaviVoiceService {
       if (conv.deferHostPrompt && !openingPromptDone) {
         openingPromptDone = true;
         conv.deferHostPrompt = false;
-        await this.speak('Oui ? Que voulez-vous faire ?');
+        await this.speak(say('voice.yesWhat'));
         await sleep(POST_TTS_GRACE_MS);
       }
 
@@ -1466,7 +1675,29 @@ class NaviVoiceService {
         }
         emptyStreak += 1;
         if (emptyStreak >= CONVO_IDLE_EXITS) {
-          await this.speak("Je repasse en veille. Dis « Hey Navi » quand tu as besoin.");
+          // TOLD ONCE, THEN NEVER AGAIN.
+          //
+          // This used to say « Je repasse en veille. Dis "Hey Navi" quand tu as
+          // besoin. » every single time the conversation went quiet. The
+          // sentence is worth hearing the first time and is noise every time
+          // after: it repeats an instruction the user has already followed at
+          // least once to have got this far, and it lands at the exact moment
+          // they have just failed to be understood — the worst moment to be
+          // talked at.
+          //
+          // « Navi » rather than « Hey Navi » because the wake matcher accepts
+          // the bare word (see WAKE_PHRASES), and it is one less syllable to
+          // produce for someone whose speech is the effortful part.
+          //
+          // After the first time there is a haptic and nothing else. The user
+          // knows what happened — they were not heard — and being told so again
+          // in a full sentence adds nothing they did not already know.
+          if (!getVoicePreferences().wakeHintSpoken) {
+            await this.speak(say('voice.sleep'));
+            saveVoicePreferences({ wakeHintSpoken: true });
+          } else {
+            await errorCue();
+          }
           await this.exitConversation({ resumeWake: true });
           break;
         }
@@ -1484,7 +1715,11 @@ class NaviVoiceService {
       const { kind, command } = classifyUtterance(text);
 
       if (kind === 'end_session') {
-        await this.speak(randomExitMessage());
+        // The French variants live on in phrases.js as the source (and are
+        // asserted there); what gets spoken is the same line in the voice's
+        // language. Picking the index here rather than inside `phrases` keeps
+        // that module free of any knowledge of the translation layer.
+        await this.speak(say(`voice.exit.${Math.floor(Math.random() * 4)}`));
         await this.exitConversation({ resumeWake: true });
         break;
       }
@@ -1492,7 +1727,7 @@ class NaviVoiceService {
       // Bare « c'est tout » with nothing to send — user is done talking; leave
       // conversation so the mic does not keep spinning forever.
       if (kind === 'end_turn' && !command) {
-        await this.speak("D'accord.");
+        await this.speak(say('voice.ok'));
         await this.exitConversation({ resumeWake: true });
         break;
       }

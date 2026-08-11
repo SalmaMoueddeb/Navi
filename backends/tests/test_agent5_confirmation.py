@@ -191,6 +191,97 @@ def test_a_guessed_site_still_asks_when_the_task_engages(monkeypatch):
     assert agent.pending_confirmation is not None
 
 
+# --- Bare navigation with no site must ask, never search on the command
+# sentence itself ("va sur le site") --------------------------------------
+
+
+def test_a_bare_navigation_command_asks_instead_of_guessing(monkeypatch):
+    """
+    THE BUG. `direct_navigation` with no site named leaves `task_description`
+    empty, so the query for `search_recommendations` fell back to
+    `user_text` — and when the user said nothing but the command itself, the
+    query WAS the command sentence, "va sur le site". `search_recommendations`
+    is asserted never called: there is nothing here worth spending a
+    search-API call on, let alone silently acting on its first result.
+    """
+    calls = []
+    import agent5 as agent5_module
+
+    monkeypatch.setattr(agent5_module, "search_api_configured", lambda: True)
+    monkeypatch.setattr(
+        agent5_module,
+        "search_recommendations",
+        lambda basis, kind="site": calls.append(basis) or [{"domain": "random-site.com"}],
+    )
+    agent = Agent5(use_llm=False)
+
+    result = agent._ensure_site_and_confirmation(
+        feasible(target_site=None, task_description=None, intent_type="direct_navigation"),
+        "va sur le site",
+    )
+    assert result["status"] == "needs_clarification"
+    assert result["target_site"] is None
+    assert calls == [], "search_recommendations must not be called for a topic-less command"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "va sur le site",
+        "vas sur le site",
+        "ouvre le site",
+        "va sur un site",
+        "aller sur le site",
+        "emmene moi sur le site",
+    ],
+)
+def test_other_bare_navigation_phrasings_also_ask(monkeypatch, text):
+    import agent5 as agent5_module
+
+    monkeypatch.setattr(agent5_module, "search_api_configured", lambda: True)
+    monkeypatch.setattr(
+        agent5_module, "search_recommendations", lambda basis, kind="site": [{"domain": "x.com"}]
+    )
+    agent = Agent5(use_llm=False)
+
+    result = agent._ensure_site_and_confirmation(
+        feasible(target_site=None, task_description=None, intent_type="direct_navigation"), text
+    )
+    assert result["status"] == "needs_clarification", text
+
+
+def test_a_real_need_with_no_task_description_still_gets_a_guess(monkeypatch):
+    """
+    WHAT MUST KEEP WORKING. `direct_navigation` with no task_description but
+    a sentence that carries real content beyond the bare command must not be
+    blocked — only the topic-less case is. (A non-navigation intent with no
+    task_description is a different, pre-existing path: `task_risk` grades
+    an unclassified task_description as HIGH risk regardless of this guard,
+    so it already asks — nothing this guard should touch or needs to change.)
+    """
+    agent = _guessing_agent(monkeypatch)
+
+    result = agent._ensure_site_and_confirmation(
+        feasible(target_site=None, task_description=None, intent_type="direct_navigation"),
+        "va sur le site pour acheter un sac",
+    )
+    assert result["status"] == "feasible"
+    assert result["target_site"] == "boutique-a.com"
+
+
+def test_has_search_topic_unit_cases(agent):
+    cases = [
+        ("va sur le site", False),
+        ("ouvre le site", False),
+        ("va sur le site stp", False),
+        ("je cherche un sac a dos", True),
+        ("trouve moi un site pour acheter des baskets", True),
+        ("aspirateur robot", True),
+    ]
+    for text, expected in cases:
+        assert agent._has_search_topic(text) is expected, text
+
+
 def test_confirming_finalizes_and_clears_the_pending_state(monkeypatch):
     """
     The confirmation MECHANISM, which is unchanged — only what triggers it moved.

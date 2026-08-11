@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated,
   Dimensions,
+  InteractionManager,
   PanResponder,
   StyleSheet,
   Text,
@@ -345,42 +346,49 @@ export default function NaviFloatingMic({
   }, [deliverOnce, flash]);
 
   // Wake word — pre-auth accepts bare "connecter"/"inscription" without Hey Navi.
+  // Deferred until after the first frame: starting STT during the initial mount
+  // race has been seen to hard-close some Android dev builds.
   useEffect(() => {
     let cancelled = false;
     const acceptDirectAuth = !enableConversation;
-    (async () => {
-      const ok = await naviVoice.startWakeWordListener(
-        (command) => {
-          const seed = String(command || '').trim();
-          // Fire-and-forget async: the native wake callback must not block.
-          void (async () => {
-            try {
-              if (enableConversationRef.current) {
+
+    const interaction = InteractionManager.runAfterInteractions(() => {
+      if (cancelled) return;
+      (async () => {
+        const ok = await naviVoice.startWakeWordListener(
+          (command) => {
+            const seed = String(command || '').trim();
+            // Fire-and-forget async: the native wake callback must not block.
+            void (async () => {
+              try {
+                if (enableConversationRef.current) {
+                  await activateThen(seed, (acceptedSeed) =>
+                    openConversation({ seedUtterance: acceptedSeed })
+                  );
+                  return;
+                }
                 await activateThen(seed, (acceptedSeed) =>
-                  openConversation({ seedUtterance: acceptedSeed })
+                  deliverOnce(acceptedSeed, { allowEmpty: true })
                 );
-                return;
+              } catch (err) {
+                console.warn('[voice] wake handler failed:', err?.message || err);
               }
-              await activateThen(seed, (acceptedSeed) =>
-                deliverOnce(acceptedSeed, { allowEmpty: true })
-              );
-            } catch (err) {
-              console.warn('[voice] wake handler failed:', err?.message || err);
-            }
-          })();
-        },
-        {
-          acceptDirectAuth,
-          onUnavailable: () => flash('Wake indisponible — appuie sur le micro'),
+            })();
+          },
+          {
+            acceptDirectAuth,
+            onUnavailable: () => flash('Wake indisponible — appuie sur le micro'),
+          }
+        );
+        if (!ok && !cancelled) {
+          flash('Wake indisponible — appuie sur le micro');
         }
-      );
-      if (!ok && !cancelled) {
-        flash('Wake indisponible — appuie sur le micro');
-      }
-    })();
+      })();
+    });
 
     return () => {
       cancelled = true;
+      interaction?.cancel?.();
       naviVoice.exitConversation({ resumeWake: false });
       naviVoice.stopWakeWordListener();
       naviVoice.cancelDictation();

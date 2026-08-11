@@ -17,7 +17,12 @@
  */
 
 const assert = require('assert');
-const { bindFields, boundRefForValue, isFillable } = require('../calculations/fieldBinding');
+const {
+  bindFields,
+  boundRefForValue,
+  isFillable,
+  isSiteChrome,
+} = require('../calculations/fieldBinding');
 const { checkAction, admitTask } = require('../calculations/agentGuards');
 
 let checks = 0;
@@ -79,6 +84,26 @@ check('a word inside a longer label still matches', () => {
   assert.strictEqual(bound[0]?.ref, '7');
 });
 
+check('an icon-only search box is matched by its placeholder alone', () => {
+  // No <label>, no aria-label, no name — the fnac.com shape that caused the
+  // « Trouver mon magasin » mis-click: nothing but a placeholder said what
+  // this field was for.
+  const { bound } = bindFields({
+    elements: [{ ref: '2', tag: 'input', type: 'search', label: '', name: '', placeholder: 'Rechercher un produit' }],
+    parameters: { query: 'pc gamer' },
+  });
+  assert.strictEqual(bound[0]?.ref, '2');
+});
+
+check('a field with no label, name or placeholder still scores 0', () => {
+  const { bound, unbound } = bindFields({
+    elements: [{ ref: '2', tag: 'input', type: 'search' }],
+    parameters: { query: 'pc gamer' },
+  });
+  assert.deepStrictEqual(bound, []);
+  assert.deepStrictEqual(unbound.map((u) => u.key), ['query']);
+});
+
 check('one field is never bound to two values', () => {
   const { bound } = bindFields({
     elements: [{ ref: '1', tag: 'input', label: 'Ville' }],
@@ -104,6 +129,48 @@ check('required fields nobody answered become the questions to ask', () => {
     parameters: { depart: 'Paris', arrivee: 'Lyon' },
   });
   assert.deepStrictEqual(missing, [{ ref: '5', label: 'Date' }]);
+});
+
+check('a required footer newsletter box is never the question worth asking', () => {
+  // THE BOULANGER FALSE POSITIVE. A brand filter had just succeeded (URL
+  // carried the new facet); the agent asked the user to fill in
+  // "footer__newsletter-input" instead of recognising the task was done.
+  const elements = [
+    { ref: '3', tag: 'input', label: 'Rechercher' },
+    {
+      ref: '9',
+      tag: 'input',
+      type: 'email',
+      name: 'footer__newsletter-input',
+      required: true,
+    },
+  ];
+  const { missing } = bindFields({
+    elements,
+    parameters: { query: 'aspirateur' },
+  });
+  assert.deepStrictEqual(missing, []);
+});
+
+check('isSiteChrome recognises newsletter, subscribe and cookie fields', () => {
+  for (const element of [
+    { name: 'footer__newsletter-input' },
+    { label: 'Inscrivez-vous à notre infolettre' },
+    { placeholder: 'Subscribe to our newsletter' },
+    { name: 'cookie-consent-email' },
+  ]) {
+    assert.strictEqual(isSiteChrome(element), true, JSON.stringify(element));
+  }
+  assert.strictEqual(isSiteChrome({ label: 'Ville de départ' }), false);
+});
+
+check('a genuinely required task field is still asked about, even beside a newsletter box', () => {
+  const elements = [
+    { ref: '3', tag: 'input', label: 'Date', required: true },
+    { ref: '9', tag: 'input', name: 'footer__newsletter-input', required: true },
+  ];
+  const { missing } = bindFields({ elements, parameters: {} });
+  assert.deepStrictEqual(missing, [{ ref: '3', label: 'Date' }]);
 });
 
 check('a required field that is already filled is not a question', () => {

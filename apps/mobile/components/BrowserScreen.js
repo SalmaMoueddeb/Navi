@@ -13,6 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  BackHandler,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
@@ -31,8 +32,16 @@ import {
   ACTION_RESULT_CHANNEL,
   NAVI_AGENT_SCRIPT,
   SNAPSHOT_CHANNEL,
+  DEBUG_EVENT_CHANNEL,
+  DEBUG_TARGET_CHANNEL,
+  SORT_DOM_DEBUG_CHANNEL,
+  APPLY_BUTTON_DEBUG_CHANNEL,
   requestSnapshotJs,
 } from '@/components/webview/naviAgentScripts';
+import {
+  PULL_REFRESH_CHANNEL,
+  buildPullToRefreshScript,
+} from '@/components/webview/pullToRefreshScript';
 import {
   BROWSER_INJECTED_SCRIPT,
   CLUTTER_MAP_CHANNEL,
@@ -42,7 +51,6 @@ import {
   FEATURE_MAP_CHANNEL,
   FEATURE_MAP_SCRIPT,
 } from '@/components/webview/naviInjectedScripts';
-import { FONT_LABELS } from '@/constants/accessibleFonts';
 import { BRAND_COLORS } from '@/constants/brandColors';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
 import { analyzePage } from '@/services/NaviPageAnalysis';
@@ -96,15 +104,19 @@ import NaviErrorRecovery from './NaviErrorRecovery';
 import GlassCard from './ui/GlassCard';
 import NaviOrb from './ui/NaviOrb';
 import NaviScreenBackground from './ui/NaviScreenBackground';
-import { NAVI_TAB_BAR_SPACE, naviTabBarHeight } from './ui/NaviTabBar';
+import { NAVI_TAB_BAR_SPACE } from './ui/NaviTabBar';
 import naviVoice from './NaviVoice';
+import { useTranslate } from '@/hooks/useTranslate';
+import { greetingKeyNow } from '@/services/calculations/greeting';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   hostOf,
   loadSiteUsage,
   recordVisit,
   subscribeSiteUsage,
-  topSites,
+  recentSites,
+  removeSite,
+  renameSite,
 } from '@/services/naviSiteUsage';
 
 // ── Constants ──────────────────────────────
@@ -166,6 +178,7 @@ function parseInput(input) {
 
 export default function BrowserScreen() {
   const { tokens, setContentFontFamily, capabilitiesTick } = useNaviTheme();
+  const t = useTranslate();
   const s = useMemo(() => makeStyles(tokens), [tokens]);
   const { colors, minTouchTarget } = tokens;
   const windowSize = useWindowDimensions();
@@ -201,17 +214,52 @@ export default function BrowserScreen() {
     };
   }, []);
 
-  const welcomeLine = firstName ? `${firstName}, c’est Navi !` : 'C’est Navi !';
+  /**
+   * « Bonsoir Brahim, c'est Navi ! »
+   *
+   * BUILT FROM ONE TEMPLATE, NOT THREE PIECES. The greeting word, the name and
+   * the rest of the sentence cannot be concatenated: French puts the comma
+   * after the name, and the next language will not agree with either. The whole
+   * sentence lives in the dictionary with `{hello}` and `{name}` in it, so a
+   * translator moves the slots instead of being handed fragments.
+   *
+   * The hour is read on every render rather than once. This screen re-renders
+   * often enough that someone reading at 17:58 sees « Bonjour » and « Bonsoir »
+   * a couple of minutes later, which is the behaviour a clock-based greeting
+   * should have — and no timer has to be kept alive to get it.
+   */
+  const hello = t(greetingKeyNow());
+  const greetingLine1 = firstName
+    ? t('nav.greeting.named', { hello, name: firstName })
+    : t('nav.greeting.anon', { hello });
   // Exact footprint of NaviTabBar — no extra gap (that made a black band).
   const tabBarClearance = tabBarClearancePx(minTouchTarget, insets.bottom);
 
-  /**
-   * How far the browser's back/forward/home/refresh row is lifted so it lands
-   * just above the tab bar — the bar's own float distance, plus its height,
-   * plus a small breathing gap. Derived from the same two numbers the bar lays
-   * itself out with, so the two cannot drift apart.
-   */
-  const browserControlsLift = Math.max(insets.bottom, 14) + naviTabBarHeight(tokens) + 8;
+  // The pull-to-refresh gesture, painted in the active theme. Rebuilt only when
+  // the palette changes — it is a string the WebView re-injects on navigation,
+  // so regenerating it every render would churn the page script for nothing.
+  const pullToRefreshScript = useMemo(
+    () =>
+      buildPullToRefreshScript({
+        idle: colors.primary,
+        ready: colors.success,
+        surface: colors.surface,
+      }),
+    [colors.primary, colors.success, colors.surface]
+  );
+
+  // THE NAV ROW'S GEOMETRY WAS HERE, and it went with the nav row.
+  //
+  // The incoming change solved a real problem: the dock guessed the browser
+  // control bar's height with one formula while the bar positioned itself with
+  // another, so the two drifted into a gap on some devices and an overlap on
+  // others. It tied them to one number — `dockChromeLift`.
+  //
+  // That number is computed from `browserControlsLift`, which no longer exists:
+  // this branch removed the control bar entirely in favour of the phone's back
+  // button and pull-to-refresh. Kept as merged it was a reference to an
+  // undefined variable. There is nothing above the tab bar to clear now, so the
+  // dock sits on the tab bar and needs no lift at all.
 
   const webViewRef = useRef(null);
   // WHAT THE SCREENSHOT IS TAKEN OF, and why it is not `webViewRef`.
@@ -235,27 +283,49 @@ export default function BrowserScreen() {
   const [isLoading, setIsLoading] = useState(false);
   const [loadProgress, setLoadProgress] = useState(0);
   const [canGoBack, setCanGoBack] = useState(false);
-  const [canGoForward, setCanGoForward] = useState(false);
   const [hasError, setHasError] = useState(false);
   const [errorInfo, setErrorInfo] = useState(null);
   const [showSuggestions, setShowSuggestions] = useState(false);
 
   // The home grid's contents. Loaded once from disk, then kept live by the
-  // usage store so opening a site re-ranks the grid you come back to.
+  // usage store so visiting a site updates the grid you come back to.
+  //
+  // ORDERED BY RECENCY, and the screen asks for that rather than taking what the
+  // subscription hands it. The store still ranks by count for anyone who wants
+  // that; this grid shows what you were on last, which is what "vos sites
+  // récents" means. The cost is written up in naviSiteUsage.js: a recency grid
+  // reshuffles after every visit, so a tile can move while a thumb is already
+  // travelling toward it. Worth knowing if the tiles start feeling slippery.
   const [usedSites, setUsedSites] = useState([]);
   useEffect(() => {
     let alive = true;
     loadSiteUsage(AsyncStorage).then(() => {
-      if (alive) setUsedSites(topSites(8));
+      if (alive) setUsedSites(recentSites(8));
     });
-    const unsubscribe = subscribeSiteUsage((sites) => {
-      if (alive) setUsedSites(sites);
+    const unsubscribe = subscribeSiteUsage(() => {
+      if (alive) setUsedSites(recentSites(8));
     });
     return () => {
       alive = false;
       unsubscribe();
     };
   }, []);
+  /**
+   * EDITING THE SITE GRID — delete a tile, or give it a name that means
+   * something to the person looking at it.
+   *
+   * BEHIND A MODE RATHER THAN ON EVERY TILE. A delete cross sitting permanently
+   * on each tile is a target next to the target, on a grid whose whole purpose
+   * is to be tapped quickly — and this app is used by people whose taps land
+   * approximately. Nothing destructive is reachable until "Modifier" is pressed.
+   *
+   * `renaming` holds the host being renamed and the draft text, so the sheet is
+   * a pure function of state and closing it cannot leave a half-typed name
+   * applied to the wrong site.
+   */
+  const [editingSites, setEditingSites] = useState(false);
+  const [renaming, setRenaming] = useState(null);
+
   const [filteredSuggestions, setFilteredSuggestions] = useState(SEARCH_SUGGESTIONS);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   // Whether THIS page currently has an adaptation on it — so the one button can
@@ -275,9 +345,7 @@ export default function BrowserScreen() {
   // "You usually adapt this site." A hint on the button, never an action.
   const [adaptationSuggested, setAdaptationSuggested] = useState(false);
   /** Explicit Oui/Non/Plus tard banner after the page finishes loading. */
-  const [adaptPromptVisible, setAdaptPromptVisible] = useState(false);
   /** URL for which the user chose « Plus tard » this visit (not persisted). */
-  const adaptPromptDismissedUrl = useRef(null);
 
   const [pageSummary, setPageSummary] = useState(null);
   // Reader Mode: the article lifted out of the page. Null = not open.
@@ -405,8 +473,12 @@ export default function BrowserScreen() {
       const known = POPULAR_SITES.find((p) => hostOf(p.url) === site.host);
       return {
         key: site.host,
+        host: site.host,
         url: site.url,
-        name: known?.name || site.host,
+        // The user's own name wins over the known-brand name, which wins over
+        // the bare host. Someone who renamed a site did so because neither of
+        // the other two told them what it was.
+        name: site.label || known?.name || site.host,
         icon: known?.icon || 'globe-outline',
         color: known?.color || colors.primary,
       };
@@ -417,23 +489,59 @@ export default function BrowserScreen() {
     if (canGoBack) webViewRef.current?.goBack();
   };
 
-  const handleGoForward = () => {
-    if (canGoForward) webViewRef.current?.goForward();
-  };
-
   const handleReload = () => {
     setHasError(false);
     setErrorInfo(null);
     webViewRef.current?.reload();
   };
 
-  const handleStop = () => {
-    webViewRef.current?.stopLoading();
-    setIsLoading(false);
-    setLoadProgress(0);
-  };
+  /**
+   * THE PHONE'S OWN BACK BUTTON, AND IT NEVER LEAVES THE APP FROM HERE.
+   *
+   * The browser used to carry its own back chevron in a bar along the bottom.
+   * Every Android user already has a back control — a button or an edge swipe,
+   * whichever they set up — and it sat there doing the wrong thing: closing the
+   * app instead of going back one page. Two back affordances on one screen, and
+   * the bigger, more familiar one was the one that lost your place.
+   *
+   * It now walks the same path a person would describe:
+   *
+   *   1. There is somewhere to go back to in the page — go there.
+   *   2. There is not, but a page is open — return to the search home. That is
+   *      "back" in the only sense left: back out of this site.
+   *   3. Already at the search home — stay. Nothing above this to go back to.
+   *
+   * EVERY BRANCH RETURNS `true`, which means "handled" and stops Android's
+   * default. That is the whole point of the change: the back button belongs to
+   * the browser while the browser is open, so a long reading session cannot end
+   * by pressing back once too often. The home gesture still leaves, as it
+   * always does and as Android guarantees — the user is never trapped.
+   *
+   * iOS has no hardware back and `BackHandler` is a no-op there; the edge-swipe
+   * gesture belongs to the WebView and needs nothing from us.
+   *
+   * The listener re-registers when `canGoBack` or `currentUrl` changes, because
+   * it reads both. A fixed closure here is precisely what makes a back button
+   * "work sometimes" — it would answer with the state as it was when the page
+   * first opened.
+   */
+  useEffect(() => {
+    if (Platform.OS !== 'android') return undefined;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (canGoBack) {
+        webViewRef.current?.goBack();
+        return true;
+      }
+      if (currentUrl) {
+        handleHome();
+        return true;
+      }
+      return true;
+    });
+    return () => subscription.remove();
+  }, [canGoBack, currentUrl, handleHome]);
 
-  const handleHome = () => {
+  const handleHome = useCallback(() => {
     lastAdaptationScriptRef.current = null;
     adaptationOnRef.current = false;
     setAdaptationOn(false);
@@ -444,7 +552,7 @@ export default function BrowserScreen() {
     setInputValue('');
     setHasError(false);
     setErrorInfo(null);
-  };
+  }, []);
 
   // ── WebView event handlers ─────────────────
 
@@ -466,28 +574,26 @@ export default function BrowserScreen() {
     setLoadProgress(0.9);
   }, []);
 
-  const maybeShowAdaptPrompt = useCallback(async () => {
+  /**
+   * Does the user usually adapt this site?
+   *
+   * This used to decide whether to raise the "Adapter cette page ?" bar. The bar
+   * is gone, and the question it answered is still worth asking — it is what
+   * puts "Vous adaptez habituellement ce site" on the Adapter button. So the
+   * lookup stays and only the interruption goes.
+   */
+  const refreshAdaptationSuggestion = useCallback(async () => {
     if (adaptationOnRef.current || agentBusy) {
-      setAdaptPromptVisible(false);
+      setAdaptationSuggested(false);
       return;
     }
     const url = currentUrlRef.current;
     if (!url) {
-      setAdaptPromptVisible(false);
-      return;
-    }
-    if (adaptPromptDismissedUrl.current === url) {
-      setAdaptPromptVisible(false);
+      setAdaptationSuggested(false);
       return;
     }
     const choice = await adaptationPreferenceFor(url);
-    if (choice === 'off') {
-      setAdaptPromptVisible(false);
-      return;
-    }
     setAdaptationSuggested(choice === 'on');
-    setAdaptPromptVisible(true);
-    adaptLog('prompt_show', { suggested: choice === 'on', url });
   }, [agentBusy]);
 
   const onLoadEnd = useCallback(() => {
@@ -502,13 +608,12 @@ export default function BrowserScreen() {
       adaptLog('reapply_after_load');
       webViewRef.current?.injectJavaScript(lastAdaptationScriptRef.current);
     } else {
-      maybeShowAdaptPrompt();
+      refreshAdaptationSuggestion();
     }
-  }, [maybeShowAdaptPrompt]);
+  }, [refreshAdaptationSuggestion]);
 
   const onNavigationStateChange = useCallback((navState) => {
     setCanGoBack(navState.canGoBack);
-    setCanGoForward(navState.canGoForward);
     // Display / prefs only — do NOT set sourceUrl here (would remount WebView).
     setCurrentUrl(navState.url);
     // Returning to a page already visited in this window is the churn signal:
@@ -586,9 +691,28 @@ export default function BrowserScreen() {
     try {
       const payload = JSON.parse(trimmed);
 
+      // Pull-to-refresh, checked FIRST and deliberately so. This is a direct
+      // physical request from the user's finger; it outranks whatever the agent
+      // is in the middle of, in the same way a person reaching for the wheel
+      // outranks the cruise control.
+      if (payload.channel === PULL_REFRESH_CHANNEL) {
+        handleReload();
+        return;
+      }
+
       // The agent loop owns its own snapshot/action channels when a session is
       // live. Hand those off before the one-shot explain-page waiter sees them.
       if (agentRef.current?.handleMessage(payload)) return;
+
+      if (
+        payload.channel === DEBUG_EVENT_CHANNEL ||
+        payload.channel === DEBUG_TARGET_CHANNEL ||
+        payload.channel === SORT_DOM_DEBUG_CHANNEL ||
+        payload.channel === APPLY_BUTTON_DEBUG_CHANNEL
+      ) {
+        console.log(`[${payload.channel}]`, payload.data);
+        return;
+      }
 
       // A snapshot is only ever produced in response to a request this screen
       // made, so it is routed to whoever is waiting rather than broadcast.
@@ -949,7 +1073,12 @@ export default function BrowserScreen() {
         fontScale: scale,
       },
       {
-        overlapPairs: adaptOverlapPairs,
+        // Prefer mid-pipeline ack over stale state so model_merged gets dense
+        // caps without a post-adapt reinject (which cleared + auto-undid).
+        overlapPairs:
+          typeof pendingOverlapPairsRef.current === 'number'
+            ? pendingOverlapPairsRef.current
+            : adaptOverlapPairs,
         textSize: tokens.textSize,
         fontScale: tokens.fontScale,
       }
@@ -964,6 +1093,9 @@ export default function BrowserScreen() {
   }, [tokens.fontFamily, capabilitiesTick]);
 
   const reinjectAdaptation = useCallback(() => {
+    // Mid-pipeline (instant_reading → model_merged): clear+reinject fights the
+    // injects and logs as undo_restored storms. User A+/A−/Police only.
+    if (isAdaptingRef.current) return;
     const payload = lastAdaptPayloadRef.current;
     if (!payload || !adaptationOnRef.current || !webViewRef.current) return;
     const presentation = {
@@ -988,10 +1120,14 @@ export default function BrowserScreen() {
     });
   }, [readingPresentation, adaptFontFamily, adaptOverlapPairs]);
 
+  // Overlap from page_ack must NOT reinject — that re-cleared after model_merged
+  // and re-triggered adapt_auto_undo in a loop. Dense-site caps use the overlap
+  // already stored when building the next user-driven reinject / Adapter pass.
   useEffect(() => {
     if (!adaptationOn) return;
+    if (isAdaptingRef.current) return;
     reinjectAdaptation();
-  }, [adaptFontScaleOffset, adaptFontFamily, adaptOverlapPairs, adaptationOn, reinjectAdaptation]);
+  }, [adaptFontScaleOffset, adaptFontFamily, adaptationOn, reinjectAdaptation]);
 
   const speakAdaptText = useCallback((text) => {
     const spoken = String(text || '').trim();
@@ -1115,7 +1251,6 @@ export default function BrowserScreen() {
       return;
     }
 
-    setAdaptPromptVisible(false);
 
     // Already adapted → this press means undo.
     if (adaptationOn) {
@@ -1168,6 +1303,21 @@ export default function BrowserScreen() {
       fontFamily: tokens.fontFamily,
       highContrast: !!tokens.highContrast,
     };
+    // Mirror buildAdaptationScript: Adapter reading floor / large text → Atkinson
+    // even when Compte Police says system (button label may still say Système).
+    let injectFontFamily = presentation.fontFamily || 'system';
+    if (
+      injectFontFamily === 'system' &&
+      (String(adaptTokens.textSize || '').toLowerCase() === 'large' ||
+        String(adaptTokens.textSize || '').toLowerCase() === 'xlarge' ||
+        Number(presentation.fontScale) >= 1.15)
+    ) {
+      injectFontFamily = 'atkinson';
+    }
+    const presentationForInject = {
+      ...presentation,
+      fontFamily: injectFontFamily,
+    };
     adaptLog('presentation', {
       fontScale: presentation.fontScale,
       effectiveFontScale: resolveReadingSettings(adaptTokens, presentation).fontScale,
@@ -1181,6 +1331,7 @@ export default function BrowserScreen() {
       // real French sites is the only place they can actually be judged — a
       // check can prove the rule fired, not that the page reads better for it.
       fontFamily: presentation.fontFamily,
+      injectFontFamily,
       focusMode: presentation.focusMode,
       linearize: presentation.linearize,
       theme: presentation.theme,
@@ -1188,7 +1339,16 @@ export default function BrowserScreen() {
 
     const injectAdaptation = (adaptation, label) => {
       const hides = adaptation?.elementsToHideSelectors || [];
-      const script = buildAdaptationScript(adaptation, adaptTokens, presentation);
+      // Rebuild presentation each inject so pending overlapPairs from page_ack
+      // feed dense-site caps on model_merged without a clear+reinject.
+      const livePresentation = {
+        ...readingPresentation(injectFontFamily),
+        speak: false,
+        speakOnFocus: false,
+        reduceMotion: true,
+        fontFamily: injectFontFamily,
+      };
+      const script = buildAdaptationScript(adaptation, adaptTokens, livePresentation);
       lastAdaptationScriptRef.current = script;
       lastAdaptPayloadRef.current = { adaptation, adaptTokens };
       if (!webViewRef.current) {
@@ -1206,7 +1366,7 @@ export default function BrowserScreen() {
       // which is exactly the flicker a reader with low reading_comfort should
       // not have to absorb. Idempotent, so the second injectAdaptation of this
       // flow costs nothing.
-      webViewRef.current.injectJavaScript(fontFaceJs(presentation.fontFamily));
+      webViewRef.current.injectJavaScript(fontFaceJs(injectFontFamily));
       webViewRef.current.injectJavaScript(script);
       webViewRef.current.injectJavaScript(NAVI_AGENT_SCRIPT);
       setAdaptationOn(true);
@@ -1379,24 +1539,6 @@ export default function BrowserScreen() {
     };
   }, [adaptReadText, agentBusy, handleAdaptPage, presentOutline, promptVoiceReadIfNeeded]);
 
-  const handleAdaptPromptYes = useCallback(() => {
-    adaptLog('prompt_yes');
-    handleAdaptPage('prompt_yes');
-  }, [handleAdaptPage]);
-
-  const handleAdaptPromptNo = useCallback(() => {
-    adaptLog('prompt_no');
-    setAdaptPromptVisible(false);
-    rememberAdaptationChoice(currentUrlRef.current, 'off');
-    setAdaptationSuggested(false);
-  }, []);
-
-  const handleAdaptPromptLater = useCallback(() => {
-    adaptLog('prompt_later');
-    adaptPromptDismissedUrl.current = currentUrlRef.current;
-    setAdaptPromptVisible(false);
-  }, []);
-
   // An adaptation belongs to the page it was built for. Navigating away drops
   // it — the style node went with the old document anyway, and leaving the flag
   // set would offer "Rétablir" on a page that was never adapted.
@@ -1410,7 +1552,6 @@ export default function BrowserScreen() {
     setAdaptationOn(false);
     setSuggestReader(false);
     setAdaptReadText('');
-    setAdaptPromptVisible(false);
     setAdaptOverlapPairs(0);
     setAdaptFontScaleOffset(0);
     lastAdaptationScriptRef.current = null;
@@ -1434,7 +1575,6 @@ export default function BrowserScreen() {
   }, [insets.bottom, tabBarClearance, minTouchTarget]);
 
   useEffect(() => {
-    if (agentBusy || adaptationOn) setAdaptPromptVisible(false);
   }, [agentBusy, adaptationOn]);
 
   // WHY THIS IS LOGGED. "the Adapter button cannot be clicked" and "the Adapter
@@ -1662,7 +1802,23 @@ export default function BrowserScreen() {
         >
           <View style={s.mascotContainer}>
             <NaviOrb size={120} mode={voiceStatus} />
-            <Text style={s.welcomeTitle}>{welcomeLine}</Text>
+            {/* TWO ELEMENTS, NOT ONE STRING WITH A NEWLINE IN IT. Where the
+                greeting breaks is a fact about the sentence, and it differs by
+                language and by the user's text size — this app scales type up to
+                1.35×, at which a single centred line runs off the edge. Two
+                Texts wrap independently and stay centred at every size.
+
+                Announced as one label so a screen reader reads a greeting
+                rather than two unrelated fragments. */}
+            <View
+              style={s.greetingBlock}
+              accessible
+              accessibilityRole="header"
+              accessibilityLabel={`${greetingLine1}, ${t('nav.greeting.line2')}`}
+            >
+              <Text style={s.welcomeTitle}>{greetingLine1}</Text>
+              <Text style={s.welcomeTitle}>{t('nav.greeting.line2')}</Text>
+            </View>
           </View>
 
           {/* Search bar */}
@@ -1674,7 +1830,7 @@ export default function BrowserScreen() {
                 value={inputValue}
                 onChangeText={setInputValue}
                 onSubmitEditing={() => handleSearch(inputValue)}
-                placeholder="Rechercher ou saisir une URL"
+                placeholder={t('nav.search.placeholder')}
                 placeholderTextColor={colors.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -1723,18 +1879,50 @@ export default function BrowserScreen() {
               nothing. Until they have been anywhere, the old list stands in:
               an empty screen would be worse than a generic one. */}
           <View style={s.popularContainer}>
-            <Text style={s.sectionTitle}>
-              {usedSites.length ? 'Vos sites' : 'Pour commencer'}
-            </Text>
+            <View style={s.sitesHeader}>
+              <Text style={s.sectionTitle}>
+                {usedSites.length ? t('nav.sites.recent') : t('nav.sites.start')}
+              </Text>
+              {/* Only offered once there is something of the user's own to edit.
+                  The stand-in grid shown before their first visit is not theirs
+                  to rename, and a "Modifier" that edits nothing is a dead end. */}
+              {usedSites.length ? (
+                <TouchableOpacity
+                  onPress={() => {
+                    setEditingSites((on) => !on);
+                    setRenaming(null);
+                  }}
+                  style={s.sitesEditBtn}
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    editingSites ? 'Terminer la modification des sites' : 'Modifier vos sites'
+                  }
+                >
+                  <Text style={s.sitesEditLabel}>
+                    {editingSites ? t('nav.sites.done') : t('nav.sites.edit')}
+                  </Text>
+                </TouchableOpacity>
+              ) : null}
+            </View>
+
             <View style={s.popularGrid}>
               {homeTiles.map((site) => (
                 <TouchableOpacity
                   key={site.key}
                   style={s.popularSite}
-                  onPress={() => handlePopularSite(site.url)}
+                  onPress={() =>
+                    editingSites && site.host
+                      ? setRenaming({ host: site.host, name: site.name })
+                      : handlePopularSite(site.url)
+                  }
                   activeOpacity={0.7}
                   accessibilityRole="button"
-                  accessibilityLabel={site.name}
+                  accessibilityLabel={
+                    editingSites && site.host ? `Renommer ${site.name}` : site.name
+                  }
+                  accessibilityHint={
+                    editingSites && site.host ? 'Ouvre le champ de nom' : undefined
+                  }
                 >
                   {/* The tile is glass; the brand colour stays on the mark
                       itself, which is the one thing that must not be restyled —
@@ -1745,11 +1933,92 @@ export default function BrowserScreen() {
                   <Text style={s.popularName} numberOfLines={1}>
                     {site.name}
                   </Text>
+
+                  {editingSites && site.host ? (
+                    <TouchableOpacity
+                      onPress={() => {
+                        removeSite(site.host, AsyncStorage);
+                        if (renaming?.host === site.host) setRenaming(null);
+                      }}
+                      style={s.tileRemove}
+                      // The cross is small; the touch target around it is not.
+                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Supprimer ${site.name}`}
+                    >
+                      <Ionicons name="close" size={14} color={colors.textOnPrimary} />
+                    </TouchableOpacity>
+                  ) : null}
                 </TouchableOpacity>
               ))}
             </View>
+
+            {editingSites ? (
+              <Text style={s.sitesEditHint}>{t('nav.sites.hint')}</Text>
+            ) : null}
           </View>
         </ScrollView>
+
+        {/* RENAME SHEET.
+            An overlay rather than `Alert.prompt`, which exists on iOS only —
+            on Android that call is simply absent, so the feature would have
+            been invisible on the platform this app is actually being built and
+            tested on. */}
+        {renaming ? (
+          <View style={s.renameBackdrop}>
+            <TouchableOpacity
+              style={StyleSheet.absoluteFill}
+              onPress={() => setRenaming(null)}
+              accessibilityRole="button"
+              accessibilityLabel="Fermer sans renommer"
+            />
+            <GlassCard depth="strong" radius={26} overContent contentStyle={s.renamePad}>
+              <Text style={s.renameTitle}>{t('nav.rename.title')}</Text>
+              <Text style={s.renameHost} numberOfLines={1}>
+                {renaming.host}
+              </Text>
+              <TextInput
+                style={s.renameInput}
+                value={renaming.name}
+                onChangeText={(name) => setRenaming((r) => (r ? { ...r, name } : r))}
+                placeholder={renaming.host}
+                placeholderTextColor={colors.textMuted}
+                autoFocus
+                maxLength={40}
+                returnKeyType="done"
+                onSubmitEditing={() => {
+                  renameSite(renaming.host, renaming.name, AsyncStorage);
+                  setRenaming(null);
+                }}
+                accessibilityLabel="Nom du site"
+                // Emptying the field restores the default name rather than
+                // leaving a nameless tile — see renameSite.
+                accessibilityHint={t('nav.rename.hint')}
+              />
+              <View style={s.renameActions}>
+                <TouchableOpacity
+                  style={s.renameBtn}
+                  onPress={() => setRenaming(null)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Annuler"
+                >
+                  <Text style={s.renameBtnText}>{t('common.cancel')}</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[s.renameBtn, s.renameBtnPrimary]}
+                  onPress={() => {
+                    renameSite(renaming.host, renaming.name, AsyncStorage);
+                    setRenaming(null);
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel="Enregistrer le nom"
+                >
+                  <Text style={s.renameBtnPrimaryText}>{t('nav.rename.save')}</Text>
+                </TouchableOpacity>
+              </View>
+            </GlassCard>
+          </View>
+        ) : null}
       </KeyboardAvoidingView>
     );
   }
@@ -1904,58 +2173,10 @@ export default function BrowserScreen() {
             </View>
           ) : null}
         </GlassCard>
-
-        {/* THE READING CONTROLS GET THEIR OWN ROW.
-            Sharing the address bar, they ran off the right edge: "Système" was
-            cut in half on a 412dp phone, and it is the control that tells the
-            reader which font they are on. A row of its own also lets the labels
-            stay words rather than shrink to icons — which would be a strange
-            trade on the one surface built for people who find small things hard
-            to read. */}
-        {adaptationOn ? (
-          <View style={s.adaptControls} accessibilityRole="toolbar">
-            <TouchableOpacity
-              onPress={() => setAdaptFontScaleOffset((v) => Math.max(-3, v - 1))}
-              style={s.adaptControlBtn}
-              accessibilityRole="button"
-              accessibilityLabel="Réduire le texte"
-            >
-              <Text style={s.adaptControlText}>A−</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => setAdaptFontScaleOffset((v) => Math.min(10, v + 1))}
-              style={s.adaptControlBtn}
-              accessibilityRole="button"
-              accessibilityLabel="Agrandir le texte"
-            >
-              <Text style={s.adaptControlText}>A+</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={() => {
-                const order = ['system', 'dyslexia', 'atkinson'];
-                const idx = order.indexOf(adaptFontFamily);
-                const next = order[(idx + 1) % order.length];
-                setAdaptFontFamily(next);
-                setContentFontFamily(next);
-              }}
-              style={s.adaptControlBtnWide}
-              accessibilityRole="button"
-              accessibilityLabel={`Police : ${FONT_LABELS[adaptFontFamily] || 'Système'}. Changer.`}
-            >
-              <Ionicons name="text" size={14} color={colors.textPrimary} />
-              <Text style={s.adaptControlText} numberOfLines={1}>
-                {FONT_LABELS[adaptFontFamily] || 'Police'}
-              </Text>
-            </TouchableOpacity>
-          </View>
-        ) : null}
       </View>
 
       {adaptToast ? (
-        <View
-          style={[s.adaptToast, adaptationOn ? s.adaptToastBelowControls : null]}
-          pointerEvents="none"
-        >
+        <View style={s.adaptToast} pointerEvents="none">
           <Text style={s.adaptToastText} numberOfLines={1}>
             {adaptToast}
           </Text>
@@ -1971,41 +2192,12 @@ export default function BrowserScreen() {
         />
       ) : null}
 
-      {adaptPromptVisible && !adaptationOn && !agentBusy ? (
-        <View style={s.adaptPrompt} accessibilityRole="summary">
-          <Text style={s.adaptPromptText}>
-            {adaptationSuggested
-              ? 'Vous adaptez souvent ce site — Adapter maintenant ?'
-              : 'Adapter cette page pour mieux lire ?'}
-          </Text>
-          <View style={s.adaptPromptActions}>
-            <TouchableOpacity
-              style={s.adaptPromptBtnPrimary}
-              onPress={handleAdaptPromptYes}
-              accessibilityRole="button"
-              accessibilityLabel="Oui, adapter la page"
-            >
-              <Text style={s.adaptPromptBtnPrimaryText}>Oui</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={s.adaptPromptBtn}
-              onPress={handleAdaptPromptNo}
-              accessibilityRole="button"
-              accessibilityLabel="Non, ne pas adapter"
-            >
-              <Text style={s.adaptPromptBtnText}>Non</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={s.adaptPromptBtn}
-              onPress={handleAdaptPromptLater}
-              accessibilityRole="button"
-              accessibilityLabel="Plus tard"
-            >
-              <Text style={s.adaptPromptBtnText}>Plus tard</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-      ) : null}
+      {/* THE "ADAPTER CETTE PAGE POUR MIEUX LIRE ?" BAR WAS HERE, with its
+          Oui / Non / Plus tard buttons. Adaptation is now entirely on demand:
+          the Adapter button in the address bar is the only way in, and it still
+          says "Vous adaptez habituellement ce site" when you have adapted this
+          one before — the useful half of what the prompt was doing, without
+          asking a question on every page load. */}
 
       {/* WebView — kept mounted on HTTP errors so cookies / challenge UI survive.
           Wrapped in a plain View because that is what `captureRef` can
@@ -2035,7 +2227,8 @@ export default function BrowserScreen() {
         // The agent script must be injected before content loads so window.__navi
         // is available immediately, preventing timeouts on slow pages.
         injectedJavaScriptBeforeContentLoaded={NAVI_AGENT_SCRIPT}
-        injectedJavaScript={BROWSER_INJECTED_SCRIPT}
+        injectedJavaScript={`${BROWSER_INJECTED_SCRIPT}
+${pullToRefreshScript}`}
         startInLoadingState
         allowsBackForwardNavigationGestures={Platform.OS === 'ios'}
         // Pinch-zoom. iOS (WKWebView) takes its cue from the page viewport, which
@@ -2062,76 +2255,26 @@ export default function BrowserScreen() {
           controls floating in the middle of nothing. `naviTabBarHeight` and the
           live inset are what the bar itself lays out with, so this tracks it
           exactly at every touch-target size. */}
-      <View
-        style={[s.navBarWrap, { marginBottom: browserControlsLift }]}
-        pointerEvents="box-none"
-      >
-        <GlassCard depth="base" radius={26} overContent contentStyle={s.navBar}>
-          <TouchableOpacity
-            onPress={handleGoBack}
-            disabled={!canGoBack}
-            style={s.navBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Page précédente"
-            accessibilityState={{ disabled: !canGoBack }}
-          >
-            <Ionicons
-              name="chevron-back"
-              size={23}
-              color={canGoBack ? colors.accent : colors.textMuted}
-            />
-          </TouchableOpacity>
+      {/* THE BOTTOM NAVIGATION BAR USED TO BE HERE — back, forward, home,
+          reload — and the phone already had three of them.
 
-          <TouchableOpacity
-            onPress={handleGoForward}
-            disabled={!canGoForward}
-            style={s.navBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Page suivante"
-            accessibilityState={{ disabled: !canGoForward }}
-          >
-            <Ionicons
-              name="chevron-forward"
-              size={23}
-              color={canGoForward ? colors.accent : colors.textMuted}
-            />
-          </TouchableOpacity>
+          Back is the hardware button (see the BackHandler above), reload is a
+          pull down from the top of the page, and home is the search icon in
+          the address bar, which was always the more findable of the two. A
+          floating bar for controls the device provides is a strip of screen
+          rented out to redundancy, on a browser whose whole job is to give the
+          page as much room as it can.
 
-          <TouchableOpacity
-            onPress={handleHome}
-            style={s.navBtn}
-            accessibilityRole="button"
-            accessibilityLabel="Accueil"
-          >
-            <Ionicons name="home-outline" size={21} color={colors.accent} />
-          </TouchableOpacity>
+          WHAT WENT WITH IT, so it is not discovered as a mystery later:
 
-          {isLoading ? (
-            <TouchableOpacity
-              onPress={handleStop}
-              style={s.navBtn}
-              accessibilityRole="button"
-              accessibilityLabel="Arrêter le chargement"
-            >
-              <Ionicons name="close" size={23} color={colors.error} />
-            </TouchableOpacity>
-          ) : (
-            <TouchableOpacity
-              onPress={handleReload}
-              style={s.navBtn}
-              accessibilityRole="button"
-              accessibilityLabel="Recharger"
-            >
-              <Ionicons name="refresh" size={21} color={colors.accent} />
-            </TouchableOpacity>
-          )}
+            FORWARD has no phone equivalent — Android offers no forward gesture.
+            It is genuinely gone. It was the least-used of the four, and going
+            forward is only ever possible after going back, which is now a
+            fluent gesture rather than a small target.
 
-          {/* FOUR CONTROLS, and only the four a browser needs: back, forward,
-              home, reload. "Expliquer cette page" used to sit here as a fifth —
-              it is a Navi action, not a navigation one, and asking for it is
-              what the mic and the chat dock are for. */}
-        </GlassCard>
-      </View>
+            STOP, the X shown mid-load, is gone too. A pull-to-refresh on a
+            still-loading page restarts it, which is what stop-then-reload was
+            nearly always for. */}
 
       {pageSummary && (
         <GlassCard
@@ -2166,10 +2309,15 @@ export default function BrowserScreen() {
       )}
 
       {/* Sole conversation surface: transcript, composer, and agent status. */}
+      {/* No `chromeLift`. It existed to hold the dock clear of the browser's
+          bottom control bar, and that bar is gone — the phone's back button and
+          pull-to-refresh replaced it. Left at `minTouchTarget + 16` the dock
+          floated a row's height above the tab bar, clearing nothing and costing
+          the page that strip of screen. */}
       <NaviChatDock
         onOpenTask={startAgentForTask}
         agentState={agentState}
-        chromeLift={minTouchTarget + 16}
+        pageOpen={!!currentUrl}
         onAgentStop={() => agentRef.current?.stop()}
         onAgentPause={() => agentRef.current?.pause()}
         onAgentResume={() => agentRef.current?.resume()}
@@ -2231,12 +2379,17 @@ function makeStyles(t) {
       alignItems: 'center',
       marginBottom: 28,
     },
+    greetingBlock: {
+      alignItems: 'center',
+      alignSelf: 'stretch',
+      marginTop: 12,
+    },
     welcomeTitle: {
       ...naviType.displayLg,
       fontSize: font(27),
       lineHeight: font(31),
       color: c.textPrimary,
-      marginTop: 12,
+      textAlign: 'center',
     },
 
     // Search bar
@@ -2322,6 +2475,105 @@ function makeStyles(t) {
       textAlign: 'center',
     },
 
+    // ── Editing the site grid ──
+    sitesHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+    },
+    sitesEditBtn: {
+      minHeight: tap,
+      justifyContent: 'center',
+      paddingHorizontal: 8,
+      marginBottom: 14,
+    },
+    sitesEditLabel: {
+      fontFamily: f.bold,
+      fontSize: font(13),
+      color: c.accent,
+    },
+    sitesEditHint: {
+      fontFamily: f.regular,
+      fontSize: font(11.5),
+      lineHeight: font(16),
+      color: c.textMuted,
+      marginTop: 14,
+      marginLeft: 4,
+    },
+    // Overlapping the icon's top-right corner. `error` rather than a neutral
+    // grey: this is the one control on the grid that destroys something.
+    tileRemove: {
+      position: 'absolute',
+      top: -6,
+      right: 2,
+      width: 22,
+      height: 22,
+      borderRadius: 11,
+      backgroundColor: c.error,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+
+    // ── Rename sheet ──
+    renameBackdrop: {
+      ...StyleSheet.absoluteFillObject,
+      backgroundColor: c.overlay,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingHorizontal: 24,
+    },
+    renamePad: {
+      padding: 20,
+      gap: 10,
+      minWidth: '86%',
+    },
+    renameTitle: {
+      ...naviType.eyebrow,
+      color: c.accent,
+    },
+    renameHost: {
+      fontFamily: f.regular,
+      fontSize: font(12),
+      color: c.textMuted,
+    },
+    renameInput: {
+      minHeight: tap,
+      borderRadius: NaviRadii.md,
+      borderWidth: StyleSheet.hairlineWidth * 2,
+      borderColor: sf.glassBorder,
+      backgroundColor: sf.glass,
+      paddingHorizontal: 14,
+      fontFamily: f.semibold,
+      fontSize: font(15),
+      color: c.textPrimary,
+      marginTop: 4,
+    },
+    renameActions: {
+      flexDirection: 'row',
+      justifyContent: 'flex-end',
+      gap: 10,
+      marginTop: 6,
+    },
+    renameBtn: {
+      minHeight: tap,
+      paddingHorizontal: 16,
+      borderRadius: NaviRadii.md,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: sf.glassSoft,
+    },
+    renameBtnPrimary: { backgroundColor: c.primary },
+    renameBtnText: {
+      fontFamily: f.semibold,
+      fontSize: font(14),
+      color: c.textPrimary,
+    },
+    renameBtnPrimaryText: {
+      fontFamily: f.bold,
+      fontSize: font(14),
+      color: c.textOnPrimary,
+    },
+
     // Progress, as the address bar's own bottom edge.
     //
     // It used to be a separate absolutely positioned strip with a hand-tuned
@@ -2386,79 +2638,11 @@ function makeStyles(t) {
       backgroundColor: '#fff',
     },
 
-    // Browser controls — a floating glass bar sitting just above the tab bar,
-    // matching its inset and radius so the two read as one stack.
-    navBarWrap: {
-      paddingHorizontal: 14,
-      paddingBottom: 10,
-      // `marginBottom` is supplied at the call site from the live safe-area
-      // inset, which a stylesheet built from tokens alone cannot see.
-    },
-    navBar: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-around',
-      paddingVertical: 6,
-    },
-    navBtn: {
-      padding: 8,
-      borderRadius: NaviRadii.pill,
-      minWidth: tap,
-      minHeight: tap,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    adaptPrompt: {
-      backgroundColor: c.surface,
-      borderBottomWidth: StyleSheet.hairlineWidth,
-      borderBottomColor: c.cardBorder,
-      paddingHorizontal: 14,
-      paddingVertical: 10,
-      gap: 10,
-    },
-    adaptPromptText: {
-      fontSize: font(14),
-      fontWeight: '600',
-      color: c.textPrimary,
-      lineHeight: font(20),
-    },
-    adaptPromptActions: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-    },
-    adaptPromptBtnPrimary: {
-      minHeight: tap,
-      paddingHorizontal: 16,
-      borderRadius: 10,
-      backgroundColor: c.primary,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    adaptPromptBtnPrimaryText: {
-      fontSize: font(14),
-      fontWeight: '700',
-      color: c.textOnPrimary,
-    },
-    adaptPromptBtn: {
-      minHeight: tap,
-      paddingHorizontal: 12,
-      borderRadius: 10,
-      backgroundColor: c.surfaceAlt,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    adaptPromptBtnText: {
-      fontSize: font(14),
-      fontWeight: '600',
-      color: c.textPrimary,
-    },
     adaptToast: {
       position: 'absolute',
       // CLEAR OF THE BAR, NOT ON TOP OF IT. At 72 this landed across the
-      // address bar and covered "Rétablir" and the size controls — a toast
-      // announcing the page was adapted, hiding the buttons that adapt it.
-      // The caller adds the controls row's height when adaptation is on.
+      // address bar and covered "Rétablir" — a toast announcing the page was
+      // adapted, hiding the button that adapts it.
       top: 96,
       alignSelf: 'center',
       zIndex: 20,
@@ -2468,10 +2652,6 @@ function makeStyles(t) {
       backgroundColor: c.surfaceAlt,
       borderWidth: StyleSheet.hairlineWidth,
       borderColor: c.border,
-    },
-    /** The controls row adds a line; the toast has to clear that too. */
-    adaptToastBelowControls: {
-      top: 148,
     },
     adaptToastText: {
       fontSize: font(13),
@@ -2494,46 +2674,6 @@ function makeStyles(t) {
       fontSize: font(13),
       fontWeight: '700',
       color: c.textOnPrimary,
-    },
-    // Its own row under the address bar. `flex-start` rather than stretching:
-    // three controls spread across a phone width become a target the thumb has
-    // to travel to, and they belong together as one group.
-    adaptControls: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
-      marginTop: 6,
-      paddingHorizontal: 4,
-    },
-    adaptControlBtn: {
-      minWidth: 48,
-      // Full tap height now that the row is not fighting the address bar for
-      // space. `tap` follows the profile's minTouchTarget.
-      minHeight: Math.max(tap - 6, 40),
-      paddingHorizontal: 10,
-      borderRadius: 10,
-      backgroundColor: c.surfaceAlt,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    adaptControlBtnWide: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 6,
-      minHeight: Math.max(tap - 6, 40),
-      paddingHorizontal: 12,
-      borderRadius: 10,
-      backgroundColor: c.surfaceAlt,
-      // Shrinks instead of overflowing when the label is long and the profile
-      // has scaled the font up. `numberOfLines={1}` then truncates inside it,
-      // which beats being clipped by the screen edge.
-      flexShrink: 1,
-    },
-    adaptControlText: {
-      fontSize: font(12),
-      fontWeight: '700',
-      color: c.textPrimary,
     },
     suggestReaderBtn: {
       flexDirection: 'row',

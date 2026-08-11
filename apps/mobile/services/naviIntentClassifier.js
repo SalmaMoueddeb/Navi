@@ -68,6 +68,31 @@ const INTENT_PATTERNS = {
   ],
 };
 
+/** Search / filter / sort — means the utterance is more than “open a site”. */
+const BROWSE_FOLLOW_ON_RE =
+  /\b(cherch|recherch|trouv|search|look\s+for|find|filtr|trier?|selon\s+le\s+prix|prix\s+croissant|moins\s+cher)\b/i;
+
+const NAVIGATE_SIGNAL_RE =
+  /\b(va\s+sur|aller?\s+(a|à|sur)|ouvr|visit|navigue\s+vers)\b/i;
+
+function foldText(text) {
+  return String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+/**
+ * True when the user asked to open a site AND also search/filter/sort.
+ * Those must reach Agent5 intact — not be rewritten to « Va sur https://… ».
+ */
+export function isCompoundBrowseUtterance(text) {
+  const normalized = foldText(text);
+  if (!normalized) return false;
+  return NAVIGATE_SIGNAL_RE.test(normalized) && BROWSE_FOLLOW_ON_RE.test(normalized);
+}
+
 /**
  * Classifier l'intent d'un texte transcrit
  */
@@ -76,11 +101,20 @@ export function classifyIntent(text) {
     return { intent: INTENTS.UNKNOWN, confidence: 0 };
   }
   
-  const normalized = text
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .trim();
+  const normalized = foldText(text);
+
+  // « Va sur Fnac et chercher un PC gamer » is SEARCH-shaped work that happens
+  // to start with navigation. Matching NAVIGATE first used to strip the rest
+  // before Agent5 ever saw the query.
+  if (isCompoundBrowseUtterance(normalized)) {
+    return {
+      intent: INTENTS.SEARCH,
+      confidence: 0.95,
+      originalText: text,
+      normalizedText: normalized,
+      compound: true,
+    };
+  }
   
   // Chercher chaque pattern
   for (const [intent, patterns] of Object.entries(INTENT_PATTERNS)) {
@@ -159,7 +193,18 @@ export function extractEntities(text, intent) {
  * Interpréter une commande complète (intent + entités)
  */
 export function interpretCommand(text) {
-  const { intent, confidence, originalText } = classifyIntent(text);
+  const { intent, confidence, originalText, compound } = classifyIntent(text);
+  // Compound browse: no shortcut action — Agent5 must see the full sentence.
+  if (compound || isCompoundBrowseUtterance(text)) {
+    return {
+      intent: INTENTS.SEARCH,
+      confidence: confidence || 0.95,
+      entities: {},
+      originalText,
+      compound: true,
+      action: null,
+    };
+  }
   const entities = extractEntities(text, intent);
   
   return {

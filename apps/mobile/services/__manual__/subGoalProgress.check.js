@@ -256,6 +256,88 @@ check('a filter that changed nothing does not count', () => {
   assert.strictEqual(subGoals[0].done, false);
 });
 
+// --- resultCountChanged: a facet click that filters in place ---------------
+//
+// THE BOULANGER LOG. BEKO (5) is clicked, the URL does not change (yet — the
+// site updates it asynchronously), the element count barely moves, but
+// "Afficher les 796 résultats" becomes "Afficher les 5 résultats". None of
+// the existing signals in this case see it; `resultCountChanged` — computed
+// device-side by `actionEvaluation.js::detectChanges` and threaded through
+// `NaviBrowserAgent.js::_updateGoalProgress` — is the one that does.
+
+check('a moved result counter completes filter/sort even with the same URL', () => {
+  const goals = [{ order: 1, action: 'filter', what: 'marque Beko', done: false }];
+  const { subGoals } = updateSubGoals(goals, {
+    beforeUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    afterUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    targetSite: 'boulanger.com',
+    beforeElementCount: 120,
+    afterElementCount: 120,
+    resultCountChanged: true,
+  });
+  assert.strictEqual(subGoals[0].done, true);
+});
+
+check('resultCountChanged: false does not complete filter/sort by itself', () => {
+  const goals = [{ order: 1, action: 'sort', what: 'prix croissant', done: false }];
+  const { subGoals } = updateSubGoals(goals, {
+    beforeUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    afterUrl: 'https://www.boulanger.com/resultats?tr=aspirateur',
+    targetSite: 'boulanger.com',
+    beforeElementCount: 120,
+    afterElementCount: 120,
+    resultCountChanged: false,
+  });
+  assert.strictEqual(subGoals[0].done, false);
+});
+
+check('omitting resultCountChanged entirely behaves exactly as before', () => {
+  // Regression guard: older callers (or a context object with no signal at
+  // all) must fall through to the pre-existing checks, not throw and not
+  // silently mark anything done.
+  const goals = [{ order: 1, action: 'filter', what: 'moins de 300€', done: false }];
+  const { subGoals } = updateSubGoals(goals, {
+    beforeUrl: 'https://x.com/s?q=aspirateur',
+    afterUrl: 'https://x.com/s?q=aspirateur',
+    targetSite: 'x.com',
+    beforeElementCount: 40,
+    afterElementCount: 41,
+  });
+  assert.strictEqual(subGoals[0].done, false);
+});
+
+check('landing on results alone does NOT complete filter/sort', () => {
+  const goals = [{ order: 1, action: 'filter', what: 'prix croissant', done: false }];
+  const { subGoals } = updateSubGoals(goals, {
+    beforeUrl: 'https://www.fnac.com/',
+    afterUrl: 'https://www.fnac.com/SearchResult/ResultList.aspx?Search=PC+gamer',
+    targetSite: 'fnac.com',
+    analysis: analysisOf('results'),
+    history: [{ type: 'navigate', ok: true }],
+  });
+  assert.strictEqual(subGoals[0].done, false);
+});
+
+check('a sort click in history completes filter/sort', () => {
+  const goals = [{ order: 1, action: 'sort', what: 'prix croissant', done: false }];
+  const { subGoals } = updateSubGoals(goals, {
+    beforeUrl: 'https://www.fnac.com/SearchResult/ResultList.aspx?Search=PC',
+    afterUrl: 'https://www.fnac.com/SearchResult/ResultList.aspx?Search=PC',
+    targetSite: 'fnac.com',
+    beforeElementCount: 40,
+    afterElementCount: 41,
+    history: [
+      {
+        type: 'click',
+        ok: true,
+        why: 'Trier du moins cher au plus cher',
+        source: 'shopping_heuristic',
+      },
+    ],
+  });
+  assert.strictEqual(subGoals[0].done, true);
+});
+
 check('a click after type on a non-search control does not count as submit', () => {
   assert.strictEqual(
     searchWasSubmitted([
@@ -348,10 +430,15 @@ check('search URLs are recognised across the shapes sites use', () => {
     'https://x.com/search?q=abc',
     'https://x.com/recherche?text=abc',
     'https://boulanger.com/resultats?k=aspirateur',
+    'https://www.fnac.com/SearchResult/ResultList.aspx?Search=PC+gamer',
   ]) {
     assert.strictEqual(looksLikeSearchUrl(url), true, url);
   }
   assert.strictEqual(looksLikeSearchUrl('https://en.wikipedia.org/wiki/History'), false);
+  assert.strictEqual(
+    looksLikeSearchUrl('https://www.fnac.com/localiser-magasin-fnac/w-4'),
+    false
+  );
 });
 
 check('garbage never throws and never invents progress', () => {
@@ -394,6 +481,122 @@ check('THE FOLLOW-UP TRAP: a finished list must not be reused next turn', () => 
   assert.strictEqual(allComplete(finished), true, 'the previous instruction is done');
   assert.strictEqual(allComplete([]), false, 'a cleared list must not read as finished');
   assert.strictEqual(currentSubGoal([]), null, 'and offers no step to plan for');
+});
+
+// --- a search does not end wherever the page happens to go ------------------
+//
+// THE fnac RUN. The agent clicked « Trouver mon magasin » — the labelled
+// neighbour of an icon-only search box — landed on /localiser-magasin-fnac/w-4,
+// typed "PC gamer" into the POSTCODE field there, and clicked. The URL had
+// moved, `searchWasSubmitted` saw type-then-click, and the final rule here was
+// `return !!moved`. So the search was marked done, both sub-goals completed, and
+// Navi said « j'ai terminé ce que vous avez demandé » from the store locator.
+//
+// `moved` is my own addition from an earlier session, put in to fix a Wikipedia
+// false negative where a good search landed on a URL the shape test did not
+// recognise. It was too broad. The narrower fact that separates the two cases:
+// on a real search the TERM is at the destination, and on a wrong turn it is not.
+//
+// The Wikipedia case that motivated the loose rule is asserted below and must
+// stay green.
+
+check('THE REGRESSION: the store locator does not complete a search', () => {
+  const goal = { order: 1, action: 'search', what: 'PC gamer', done: false };
+  assert.strictEqual(
+    isStepComplete(goal, {
+      beforeUrl: 'https://www.fnac.com/',
+      afterUrl: 'https://www.fnac.com/localiser-magasin-fnac/w-4',
+      afterTitle: 'Trouver un magasin Fnac',
+      history: [
+        { type: 'type', ok: true, textLength: 8 },
+        { type: 'click', ok: true, searchSubmit: true },
+      ],
+    }),
+    false,
+    'the page moved, but not to the results'
+  );
+});
+
+check('the real results page does complete it', () => {
+  const goal = { order: 1, action: 'search', what: 'PC gamer', done: false };
+  assert.strictEqual(
+    isStepComplete(goal, {
+      beforeUrl: 'https://www.fnac.com/',
+      afterUrl: 'https://www.fnac.com/SearchResult/ResultList.aspx?Search=PC+gamer',
+      history: [
+        { type: 'type', ok: true, textLength: 8 },
+        { type: 'click', ok: true, searchSubmit: true },
+      ],
+    }),
+    true
+  );
+});
+
+check('the term in the TITLE is enough when the URL hides it', () => {
+  // Plenty of sites POST the search and show a clean URL.
+  const goal = { order: 1, action: 'search', what: 'PC gamer', done: false };
+  assert.strictEqual(
+    isStepComplete(goal, {
+      beforeUrl: 'https://shop.test/',
+      afterUrl: 'https://shop.test/produits',
+      afterTitle: 'Résultats pour PC gamer — Shop',
+      history: [{ type: 'submit', ok: true }],
+    }),
+    true
+  );
+});
+
+check('a page that moved with the term nowhere in sight does not complete', () => {
+  const goal = { order: 1, action: 'search', what: 'aspirateur', done: false };
+  assert.strictEqual(
+    isStepComplete(goal, {
+      beforeUrl: 'https://shop.test/',
+      afterUrl: 'https://shop.test/nos-magasins',
+      afterTitle: 'Nos magasins',
+      history: [{ type: 'submit', ok: true }],
+    }),
+    false
+  );
+});
+
+check('a search-shaped URL still completes without the term anywhere', () => {
+  // The shape test comes first and is unchanged: some sites carry an opaque
+  // search id rather than the words.
+  const goal = { order: 1, action: 'search', what: 'Rome wars', done: false };
+  assert.strictEqual(
+    isStepComplete(goal, {
+      beforeUrl: 'https://en.wikipedia.org/wiki/Main_Page',
+      afterUrl: 'https://en.wikipedia.org/w/index.php?search=Rome+wars',
+      history: [{ type: 'submit', ok: true }],
+    }),
+    true
+  );
+});
+
+check('Agent 6 still outranks every URL heuristic', () => {
+  const goal = { order: 1, action: 'search', what: 'PC gamer', done: false };
+  assert.strictEqual(
+    isStepComplete(goal, {
+      beforeUrl: 'https://www.fnac.com/',
+      afterUrl: 'https://www.fnac.com/quelque-chose',
+      analysis: { goal_progress: { page_state: 'results' } },
+      history: [{ type: 'submit', ok: true }],
+    }),
+    true
+  );
+});
+
+check('a goal with no term falls back to the shape test alone', () => {
+  // `what` is optional — a derived sub-goal may carry nothing useful.
+  const goal = { order: 1, action: 'search', done: false };
+  assert.strictEqual(
+    isStepComplete(goal, {
+      beforeUrl: 'https://shop.test/',
+      afterUrl: 'https://shop.test/search?q=x',
+      history: [{ type: 'submit', ok: true }],
+    }),
+    true
+  );
 });
 
 console.log(`\n${checks} checks passed.`);

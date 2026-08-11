@@ -1,9 +1,23 @@
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 
 import { createClient } from "@supabase/supabase-js"
 
-import { setSession, storage } from "~lib/storage"
+import naviIcon from "url:~assets/icon.png"
+import { fetchProfile } from "~lib/api"
+import { buildSelfAdaptCss } from "~lib/selfAdapt"
+import {
+  clearManualAdaptation,
+  getManualAdaptation,
+  getVoiceConsent,
+  isMicGranted,
+  setManualAdaptation as persistManualAdaptation,
+  setSession,
+  setVoiceConsent,
+  storage
+} from "~lib/storage"
+import { getValidAccessToken } from "~lib/auth"
 
+import "~design-tokens.css"
 import "~style.css"
 
 const supabaseUrl = process.env.PLASMO_PUBLIC_SUPABASE_URL || ""
@@ -18,16 +32,51 @@ function Popup() {
   const [micGranted, setMicGranted] = useState(false)
   const [status, setStatus] = useState("")
   const [busy, setBusy] = useState(false)
+  const [showAdapt, setShowAdapt] = useState(false)
+  const [manualAdaptation, setManualAdaptationState] = useState<Record<string, unknown>>({})
+  const [serverAdaptation, setServerAdaptation] = useState<Record<string, unknown>>({})
 
   useEffect(() => {
     ;(async () => {
-      const token = await storage.get("navi_access_token")
+      const token = await getValidAccessToken()
       const mail = await storage.get("navi_email")
       setSignedIn(!!token)
       setUserLabel(mail || "")
       setWakeOn((await storage.get("navi_wake_on")) === true)
-      setMicGranted((await storage.get("navi_mic_granted")) === true)
+      const consent = await getVoiceConsent()
+      setMicGranted(await isMicGranted() || consent === "granted")
+      setManualAdaptationState(await getManualAdaptation())
+      try {
+        const profile = (await fetchProfile()) as { adaptation?: Record<string, unknown> }
+        if (profile.adaptation) setServerAdaptation(profile.adaptation)
+      } catch {
+        /* not signed in */
+      }
     })()
+  }, [])
+
+  const displayAdaptation = { ...serverAdaptation, ...manualAdaptation }
+
+  // Applies live to any tab whose widget is currently mounted (see
+  // widget.tsx's chrome.storage.onChanged listener on the same key) — the
+  // popup itself never touches the page's DOM, it only persists the choice.
+  const applyAdapt = useCallback(async (patch: Record<string, unknown>) => {
+    const next = await persistManualAdaptation(patch)
+    setManualAdaptationState(next)
+  }, [])
+
+  const toggleAdapt = useCallback(
+    (key: string, currentlyOn: boolean) => {
+      // Flips the EFFECTIVE (server + manual) state — see the matching
+      // comment in widget.tsx's toggleManualAdapt.
+      void applyAdapt({ [key]: !currentlyOn })
+    },
+    [applyAdapt]
+  )
+
+  const resetAdapt = useCallback(async () => {
+    await clearManualAdaptation()
+    setManualAdaptationState({})
   }, [])
 
   async function signIn() {
@@ -51,7 +100,7 @@ function Popup() {
       })
       setSignedIn(true)
       setUserLabel(session.user.email || email)
-      setStatus("Connecté ✓")
+      setStatus("Connecté")
     } catch (e) {
       setStatus(e instanceof Error ? e.message : String(e))
     } finally {
@@ -83,9 +132,12 @@ function Popup() {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
       stream.getTracks().forEach((t) => t.stop())
       setMicGranted(true)
-      await storage.set("navi_mic_granted", true)
+      await setVoiceConsent("granted")
+      await storage.set("navi_wake_on", true)
+      setWakeOn(true)
       chrome.runtime.sendMessage({ action: "NAVI_WAKE_SET", enabled: true })
     } catch {
+      await setVoiceConsent("denied")
       setStatus("Micro refusé — autorisez Navi dans Chrome.")
     }
   }
@@ -95,20 +147,117 @@ function Popup() {
 
   return (
     <div className="popup-frame">
+      <style>{buildSelfAdaptCss(".popup-frame", displayAdaptation)}</style>
       <div className="popup-head">
-        <div className="popup-avatar" />
+        <img className="popup-avatar" src={naviIcon} alt="" />
         <div>
-          <div className="t">Navi</div>
-          <div className="s">Réglages de l'extension</div>
+          <div style={{ fontFamily: "var(--font-display)", fontWeight: 700, fontSize: 15 }}>
+            Navi
+          </div>
+          <div style={{ fontSize: 11, color: "var(--ink-soft)" }}>Réglages · widget flottant</div>
         </div>
       </div>
 
+      {showAdapt ? (
+        <div className="popup-body">
+          <div className="setting-row" style={{ marginBottom: 4 }}>
+            <div style={{ flex: 1, fontWeight: 600, fontSize: 14 }}>Configurer mon profil</div>
+            <button
+              type="button"
+              className="ghost"
+              style={{ width: "auto", margin: 0, padding: "6px 12px" }}
+              onClick={() => setShowAdapt(false)}>
+              Retour
+            </button>
+          </div>
+
+          <div className="adapt-section">
+            <div className="adapt-label">Taille du texte</div>
+            <div className="adapt-row">
+              {(
+                [
+                  ["A-", 0.85],
+                  ["A", undefined],
+                  ["A+", 1.25],
+                  ["A++", 1.5]
+                ] as const
+              ).map(([label, scale]) => (
+                <button
+                  key={label}
+                  type="button"
+                  className={`adapt-btn ${
+                    (scale === undefined && !displayAdaptation.fontScale) ||
+                    displayAdaptation.fontScale === scale
+                      ? "on"
+                      : ""
+                  }`}
+                  onClick={() => void applyAdapt({ fontScale: scale })}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="adapt-section">
+            <div className="adapt-label">Couleurs</div>
+            <div className="adapt-row">
+              {(
+                [
+                  ["Normal", undefined],
+                  ["Noir/blanc", "bw"],
+                  ["Jaune/noir", "yellow"]
+                ] as const
+              ).map(([label, theme]) => (
+                <button
+                  key={label}
+                  type="button"
+                  className={`adapt-btn ${
+                    (theme === undefined && !displayAdaptation.contrastTheme) ||
+                    displayAdaptation.contrastTheme === theme
+                      ? "on"
+                      : ""
+                  }`}
+                  onClick={() => void applyAdapt({ contrastTheme: theme })}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {(
+            [
+              ["dyslexiaFont", "Police lecture facile (dyslexie)"],
+              ["bigTargets", "Boutons et liens plus grands"],
+              ["reduceMotion", "Désactiver animations et transitions"],
+              ["hideImages", "Masquer les images"]
+            ] as const
+          ).map(([key, label]) => (
+            <label key={key} className="adapt-toggle">
+              <input
+                type="checkbox"
+                checked={!!displayAdaptation[key]}
+                onChange={() => toggleAdapt(key, !!displayAdaptation[key])}
+              />
+              {label}
+            </label>
+          ))}
+
+          <div className="adapt-actions">
+            <button type="button" className="ghost" onClick={() => void resetAdapt()}>
+              Réinitialiser
+            </button>
+          </div>
+          <div className="adapt-hint">
+            S’applique à toutes les pages où Navi est ouvert.
+          </div>
+        </div>
+      ) : (
       <div className="popup-body">
         {!signedIn ? (
           <div className="setting-card">
-            <div className="setting-text" style={{ marginBottom: 10 }}>
-              <div className="name">Connexion</div>
-              <div className="desc">Compte Supabase (mêmes identifiants que l’app mobile).</div>
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>Connexion</div>
+            <div style={{ fontSize: 12, color: "var(--ink-soft)", marginBottom: 8 }}>
+              Compte Supabase (mêmes identifiants que l’app mobile).
             </div>
             <input
               className="field"
@@ -124,121 +273,101 @@ function Popup() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
             />
-            <button className="primary" disabled={busy} onClick={signIn}>
+            <button type="button" className="primary-btn" disabled={busy} onClick={signIn}>
               Se connecter
             </button>
           </div>
         ) : (
           <div className="setting-card">
-            <div className="setting-text">
-              <div className="name">{userLabel || "Connecté"}</div>
-              <div className="desc">Session active pour sync & agents.</div>
-            </div>
-            <button className="ghost" onClick={signOut}>
+            <div style={{ fontWeight: 600 }}>{userLabel || "Connecté"}</div>
+            <div style={{ fontSize: 12, color: "var(--ink-soft)" }}>Session active</div>
+            <button type="button" className="ghost" onClick={signOut}>
               Déconnexion
             </button>
           </div>
         )}
 
-        <div className="setting-card">
+        <div className="setting-card wake-card">
           <div className="setting-row">
-            <div className={`setting-icon ${listening ? "on" : ""}`}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <div className="wake-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z" />
                 <path d="M19 10v2a7 7 0 01-14 0v-2M12 19v4M8 23h8" />
               </svg>
             </div>
-            <div className="setting-text">
-              <div className="name">Écoute « Hey Navi »</div>
-              <div className="desc">Activer l’assistant vocal en prononçant son nom.</div>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 14, fontWeight: 700 }}>Écoute « Hey Navi »</div>
+              <div style={{ fontSize: 12, color: "var(--ink-soft)", lineHeight: 1.4, marginTop: 2 }}>
+                Activer l’assistant vocal en prononçant simplement son nom.
+              </div>
             </div>
             <div
               className={`switch ${wakeOn ? "on" : ""}`}
               role="switch"
               aria-checked={wakeOn}
-              onClick={toggleWake}
-            >
-              <div className="knob" />
-            </div>
+              aria-label="Activer l’écoute « Hey Navi »"
+              tabIndex={0}
+              onClick={() => void toggleWake()}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault()
+                  void toggleWake()
+                }
+              }}
+            />
           </div>
-
-          <div className="status-line">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12, fontSize: 12, color: "var(--ink-soft)" }}>
             <span className={`status-dot ${listening ? "live" : ""}`} />
-            <span>
-              {!wakeOn
-                ? "Désactivé"
-                : awaiting
-                  ? "En attente d’autorisation micro"
-                  : 'À l’écoute de « Hey Navi »'}
-            </span>
+            {!wakeOn
+              ? "Désactivé"
+              : awaiting
+                ? "En attente du micro"
+                : "À l’écoute de « Hey Navi »"}
           </div>
-
           {awaiting && (
             <div className="mic-request show">
-              <p>
-                Navi a besoin du micro pour détecter « Hey Navi ». Traitement local tant que le
-                mot n’est pas détecté.
-              </p>
-              <button type="button" onClick={grantMic}>
-                Autoriser le micro
+              <div style={{ fontSize: 12, color: "var(--ink-soft)", flex: 1 }}>
+                Autorisez le micro pour le wake word et la voix.
+              </div>
+              <button type="button" className="primary-btn" style={{ width: "auto", margin: 0 }} onClick={grantMic}>
+                Autoriser
               </button>
             </div>
           )}
-
-          {listening && (
-            <span className="wakeword-pill">
-              Traitement 100% local — aucun audio envoyé tant que le mot n’est pas détecté
-            </span>
+          {wakeOn && !awaiting && (
+            <div className="wake-hint">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" style={{ flexShrink: 0, marginTop: 1 }} aria-hidden="true">
+                <path d="M20 6L9 17l-5-5" />
+              </svg>
+              <span>
+                Traité par la reconnaissance vocale du navigateur, uniquement pendant
+                l’écoute — rien n’est enregistré ni conservé après traitement.
+              </span>
+            </div>
           )}
+          {listening && <span className="wakeword-pill">hey navi · salut navi · ok navi</span>}
         </div>
 
         <button
           type="button"
-          className="primary"
-          style={{ marginTop: 0 }}
+          className="primary-btn"
           onClick={() => chrome.runtime.sendMessage({ action: "NAVI_OPEN_WIDGET" })}>
           Ouvrir le widget
         </button>
 
-        {!!status && <p className="status-msg">{status}</p>}
-      </div>
+        <button
+          type="button"
+          className="ghost"
+          style={{ marginTop: 8 }}
+          onClick={() => setShowAdapt(true)}>
+          Configurer mon profil
+        </button>
 
-      <div className="popup-footer">
-        <span>Navi v0.1 · Plasmo</span>
+        {!!status && (
+          <p style={{ fontSize: 12, color: "var(--c3)", textAlign: "center", margin: 0 }}>{status}</p>
+        )}
       </div>
-
-      <style>{`
-        .popup-frame { width: 320px; }
-        .popup-head { padding: 18px 18px 14px; display: flex; align-items: center; gap: 10px; border-bottom: 1px solid rgba(185,143,232,.18); }
-        .popup-avatar { width: 34px; height: 34px; border-radius: 50%; background: linear-gradient(150deg, var(--c2), var(--c3) 55%, var(--c4)); flex-shrink: 0; }
-        .popup-head .t { font-family: var(--font-display); font-weight: 600; font-size: 15px; }
-        .popup-head .s { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-soft); }
-        .popup-body { padding: 16px 18px 20px; display: flex; flex-direction: column; gap: 14px; }
-        .setting-card { background: var(--glass-strong); border: 1px solid rgba(185,143,232,.2); border-radius: 16px; padding: 14px 16px; }
-        .setting-row { display: flex; align-items: center; gap: 12px; }
-        .setting-icon { width: 34px; height: 34px; border-radius: 11px; display: flex; align-items: center; justify-content: center; background: rgba(185,143,232,.14); color: var(--c3); }
-        .setting-icon.on { background: linear-gradient(135deg, var(--teal), #4fd0b3); color: #fff; }
-        .setting-text { flex: 1; min-width: 0; }
-        .setting-text .name { font-size: 13px; font-weight: 600; }
-        .setting-text .desc { font-size: 11px; color: var(--ink-soft); margin-top: 2px; line-height: 1.4; }
-        .switch { width: 42px; height: 24px; border-radius: 999px; background: #e3d9f2; position: relative; cursor: pointer; border: 1px solid rgba(185,143,232,.3); }
-        .switch.on { background: linear-gradient(135deg, var(--teal-deep), var(--teal)); border-color: transparent; }
-        .switch .knob { position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; transition: transform .25s; }
-        .switch.on .knob { transform: translateX(18px); }
-        .status-line { display: flex; align-items: center; gap: 7px; font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-soft); margin-top: 10px; }
-        .status-dot { width: 6px; height: 6px; border-radius: 50%; background: #c8bfe0; }
-        .status-dot.live { background: var(--teal-deep); box-shadow: 0 0 0 3px rgba(111,227,201,.3); }
-        .mic-request { display: none; align-items: center; gap: 10px; background: linear-gradient(135deg, rgba(243,166,207,.14), rgba(185,143,232,.14)); border: 1px dashed rgba(185,143,232,.4); border-radius: 14px; padding: 12px 14px; margin-top: 10px; }
-        .mic-request.show { display: flex; }
-        .mic-request p { font-size: 11.5px; color: var(--ink-soft); line-height: 1.4; flex: 1; margin: 0; }
-        .mic-request button, .primary { font-weight: 700; font-size: 11.5px; color: #fff; border: none; cursor: pointer; background: linear-gradient(135deg, var(--c2), var(--c3)); padding: 8px 14px; border-radius: 999px; }
-        .primary { width: 100%; margin-top: 10px; padding: 10px; }
-        .ghost { margin-top: 10px; width: 100%; border: 1px solid rgba(185,143,232,.3); background: #fff; border-radius: 10px; padding: 8px; cursor: pointer; color: var(--ink-soft); font-weight: 600; }
-        .field { width: 100%; box-sizing: border-box; margin-top: 8px; padding: 9px 11px; border-radius: 10px; border: 1px solid rgba(185,143,232,.3); font-size: 13px; }
-        .wakeword-pill { display: inline-flex; margin-top: 10px; font-family: var(--font-mono); font-size: 10.5px; color: #6a5aa8; background: rgba(185,143,232,.12); border: 1px solid rgba(185,143,232,.3); padding: 5px 10px; border-radius: 999px; }
-        .popup-footer { padding: 10px 18px 16px; text-align: center; font-family: var(--font-mono); font-size: 10px; color: #b3a7cf; }
-        .status-msg { font-size: 11px; color: var(--c3); margin: 0; text-align: center; }
-      `}</style>
+      )}
     </div>
   )
 }

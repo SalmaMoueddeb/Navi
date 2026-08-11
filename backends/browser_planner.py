@@ -46,6 +46,15 @@ from schemas import MAX_SUB_GOALS, VALID_SUB_GOAL_ACTIONS  # noqa: E402
 ACTIONABLE_INTENTS = {"direct_navigation", "specific_task"}
 MIN_CONFIDENCE = 0.6
 
+# Mirrors Agent5's own `_SUB_GOAL_VERBS` "open_result" pattern and
+# `_EXPLORATORY_MARKERS`' search verbs (duplicated deliberately, same
+# reasoning as ACTIONABLE_INTENTS above) — see `_click_already_satisfied`.
+_OPEN_RESULT_ONLY_RE = re.compile(
+    r"^\s*(?:clique|clic\s|ouvre|ouvrir|ouvrez|selectionne|s[ée]lectionne|choisis)\b",
+    re.IGNORECASE,
+)
+_SEARCH_VERB_RE = re.compile(r"cherch|recherch|trouv|search|find", re.IGNORECASE)
+
 PLANNABLE_ACTIONS = {
     "click",
     "type",
@@ -69,7 +78,7 @@ PLANNABLE_ACTIONS = {
 # Two caps in two repositories, disagreeing, with only the lower one visible in
 # the prompt: the boulanger run asked "où est le champ de recherche ?" about a
 # page whose search field had been discarded on this line.
-MAX_ELEMENTS_IN_PROMPT = 100
+MAX_ELEMENTS_IN_PROMPT = 120
 
 SYSTEM_PROMPT = """Tu es Agent 8, le planificateur de navigation de Navi.
 
@@ -158,9 +167,21 @@ RÈGLES ABSOLUES :
    site_type informational, titre ou corps qui répond à la requête), alors
    N'utilise PAS le champ de recherche du bandeau. Ouvre un résultat pertinent
    s'il reste à le faire, sinon réponds "done".
+   URL DE RÉSULTATS = RECHERCHE FAITE : si l'URL contient déjà le terme
+   (ex. `?Search=pc+gamer`, `SearchResult/ResultList.aspx?Search=…`), la
+   recherche est déjà accomplie — même sans type dans l'historique. Réponds
+   "done" pour l'étape search, ou passe au filtre/tri demandé. Ne retape PAS
+   dans le champ de recherche.
 13. TRI / MOINS CHER. Si l'utilisateur demande les moins chers / prix croissant,
    clique un contrôle de TRI (« Prix croissant », « Moins cher »). N'utilise
    PAS les champs de filtre min/max prix vides — ce n'est pas un tri.
+   INTERDIT : ne clique JAMAIS un élément libellé « Filtrer par… » pour trier —
+   ce n'est pas le menu de tri. Sur Boulanger et sites similaires : ouvre
+   d'abord « Trier par » (dans le panneau Filtres si besoin), puis choisis
+   « Prix croissant ». Si « Famille de produits » ou un <details> recouvre
+   le contrôle, ferme/replie ce panneau ou scrolle vers « Trier par ».
+   Si seul le menu « Trier / Tri » est visible, ouvre-le d'abord, puis
+   choisis le critère.
 14. N'invente jamais un "ref" qui n'est pas dans la liste. Si tu hésites entre
    deux éléments, choisis le plus probable avec confidence ≤ 0.6 plutôt que
    "ask" — l'appareil peut réessayer. Réserve "ask" aux vraies informations
@@ -191,6 +212,110 @@ RÈGLES ABSOLUES :
    la tâche.
 
 Réponds uniquement avec l'objet JSON."""
+
+
+# WHAT THE MODEL ASKS FOR INSTEAD OF WRITING A URL.
+#
+# A search on a dense retail site costs three actions — find the box, type,
+# submit — and the planner's own model call sits between each of them for 13 to
+# 34 seconds, long enough for the site to re-render and every ref to go stale.
+# One `navigate` removes all three failure points.
+#
+# The model emits this literal token and NOTHING ELSE for the url. The string is
+# built here, from `parameters`, because what lands in that query is sent to a
+# real site under the user's session — the same provenance rule that governs
+# what the device is allowed to type. A model composing the URL could put a term
+# nobody said into somebody's search, or point it at another host entirely.
+SEARCH_URL_TOKEN = "<search_url>"
+
+# What a search URL looks like. Used twice: to refuse a model-composed one, and
+# to tell whether the search has already run.
+#
+# The path fragments are anchored on a segment boundary (`/` or end-of-string
+# or `?`) so `/nos-resultats-sportifs` or `/centre-de-recherche-emploi` do not
+# match — those are real pages, not search results, and an unanchored
+# substring match made `_search_already_ran` believe a search had happened
+# when the user had simply landed on an unrelated page whose path contained
+# the same letters.
+SEARCH_URL_RE = re.compile(
+    r"[?&](q|query|search|s|k|text|recherche|keyword|ntt|tr)="
+    r"|/(?:search|recherche|resultats?)(?:/|$|\?)",
+    re.IGNORECASE,
+)
+
+
+def _search_url_template(crawl_hints: Optional[dict]) -> Optional[str]:
+    if not isinstance(crawl_hints, dict):
+        return None
+    template = crawl_hints.get("search_url_template")
+    return template if isinstance(template, str) and template.strip() else None
+
+
+def _build_search_url(
+    admitted: dict[str, Any], crawl_hints: Optional[dict]
+) -> Optional[str]:
+    """
+    The search URL for this task, or None.
+
+    Refuses a template that leaves the task's own host: `navigate` is bounded to
+    the same site, and a hint is not a licence to cross that line.
+    """
+    template = _search_url_template(crawl_hints)
+    if not template:
+        return None
+
+    parameters = admitted.get("parameters") or {}
+    query = parameters.get("query") if isinstance(parameters, dict) else None
+    if not isinstance(query, str) or not query.strip():
+        return None
+
+    try:
+        import search_urls
+    except ImportError:
+        return None
+
+    url = search_urls.build_search_url(template, query)
+    if not url:
+        return None
+
+    target = search_urls.hostname_of(admitted.get("target_site") or "")
+    if target and search_urls.hostname_of(url) != target:
+        print(f"[navi-agent] search_url_off_site template={template[:60]}")
+        return None
+    return url
+
+
+def _search_already_ran(
+    history: Optional[list[dict]], page: Optional[dict[str, Any]]
+) -> bool:
+    """
+    Has this session already searched?
+
+    Two signals, either sufficient: the page we are on is a results page, or the
+    history shows a successful step that would have launched one. Offering the
+    shortcut afterwards would send a reader back to the top from the results
+    they are reading — the same mistake as re-using the header search box, which
+    rule 12 already forbids.
+    """
+    url = str((page or {}).get("url") or "")
+    if url and SEARCH_URL_RE.search(url):
+        return True
+
+    typed = False
+    for raw in history or []:
+        entry = _normalize_history_entry(raw if isinstance(raw, dict) else {})
+        if not entry or not entry.get("ok"):
+            continue
+        kind = entry.get("type")
+        if kind == "navigate":
+            return True
+        if kind == "submit":
+            return True
+        if kind == "type":
+            typed = True
+        elif kind == "click" and typed:
+            return True
+    return False
 
 
 def _clean_goal_text(value: Any, limit: int) -> Optional[str]:
@@ -328,17 +453,103 @@ def admit_task(task: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _describe_elements(elements: list[dict]) -> str:
+def _click_already_satisfied(admitted: dict[str, Any], history: Optional[list[dict]]) -> bool:
+    """
+    True for a plain "click X" request whose one and only action already
+    succeeded and navigated — so the request is done, whatever leftover
+    `parameters` says.
+
+    THE BUG THIS GUARDS AGAINST. « Clique sur la première vidéo » is a click on
+    something already visible, not a search — but Agent 5 still has to name a
+    KNOWN_TASK_TYPES value and often falls back to `search_general` with a
+    `query` salvaged from the sentence (here, "premier video"). Rule 12 in
+    SYSTEM_PROMPT then reads that leftover `query` as still-unfulfilled work:
+    the planner lands on the new page — a video watch page, which has its own
+    search bar too — sees a query parameter and a search field, and launches a
+    search nobody asked for in this turn. One click-and-navigate, with no
+    `sub_goals` to say there was ever a second step, IS the whole request.
+
+    DELIBERATELY NARROW. Fires only when history has EXACTLY one entry (right
+    after the first action), that action was a successful `click` with
+    `effect == "navigation"`, there are no `sub_goals` (a real multi-step
+    request would have them), and `user_goal` both opens with a click/open
+    verb and contains no search verb anywhere — so "cherche des chatons sur
+    youtube" is never mistaken for "clique sur la première vidéo" just because
+    its first successful step also happened to be a click.
+    """
+    if admitted.get("sub_goals"):
+        return False
+    entries = history or []
+    if len(entries) != 1:
+        return False
+    first = _normalize_history_entry(entries[0] if isinstance(entries[0], dict) else {})
+    if not first or first.get("type") != "click" or not first.get("ok"):
+        return False
+    if first.get("effect") != "navigation":
+        return False
+    user_goal = str(admitted.get("user_goal") or "").strip()
+    if not user_goal or _SEARCH_VERB_RE.search(user_goal):
+        return False
+    return bool(_OPEN_RESULT_ONLY_RE.search(user_goal))
+
+
+def _search_field_refs(
+    elements: list[dict], field_bindings: Optional[list[dict]] = None
+) -> set[str]:
+    """
+    Which refs are THE search field, by whichever signal actually has one.
+
+    `field_bindings` is the preferred source — it knows the value is `query` and
+    not merely a text box that happens to look like one. But binding depends on
+    `fieldBinding.js::scoreMatch` finding a label, name or placeholder to score
+    against; an icon-only box that also lacks a placeholder scores 0 everywhere
+    and never enters `field_bindings`. So this also marks any element the
+    snapshot itself calls a search box (`type=search` / `role=searchbox`),
+    independent of binding success — a net under the net.
+    """
+    refs: set[str] = set()
+    for binding in field_bindings or []:
+        key = str(binding.get("key") or "").strip().lower()
+        ref = binding.get("ref")
+        if ref is not None and key in ("query", "search", "q", "recherche"):
+            refs.add(str(ref))
+
+    for element in elements:
+        ref = element.get("ref")
+        if ref is None:
+            continue
+        element_type = str(element.get("type") or "").strip().lower()
+        role = str(element.get("role") or "").strip().lower()
+        if element_type == "search" or role == "searchbox":
+            refs.add(str(ref))
+
+    return refs
+
+
+def _describe_elements(
+    elements: list[dict], field_bindings: Optional[list[dict]] = None
+) -> str:
     """
     The page as a numbered list the model can point at.
 
     Values are never included — only whether a field is filled. The snapshot does
     not carry them, and this is where that would otherwise quietly leak into a
     prompt.
+
+    THE SEARCH FIELD IS MARKED, because on fnac.com it is an icon-only magnifier
+    with no label at all, and the only NAMED thing beside it is
+    « Trouver mon magasin ». The planner's first action was to click that, land
+    on the store locator, and type "PC gamer" into a postcode box. Nothing in
+    this list said which element was the search — the device already knew, from
+    `field_bindings`, and was not passing the knowledge on.
     """
+    search_refs = _search_field_refs(elements, field_bindings)
+
     lines = []
     for element in elements[:MAX_ELEMENTS_IN_PROMPT]:
         bits = [f"ref={element.get('ref')}", element.get("tag") or "?"]
+        if str(element.get("ref")) in search_refs:
+            bits.append("<<CHAMP DE RECHERCHE>>")
         if element.get("type"):
             bits.append(f"type={element['type']}")
         if element.get("role"):
@@ -786,6 +997,28 @@ def _build_prompt(
                 + "\n".join(hint_bits)
             )
 
+    # THE ONE SHORTCUT WORTH TAKING, offered only when it applies.
+    #
+    # Three actions (trouver le champ, taper, valider) become one. Each of those
+    # three used to sit behind a model call long enough for the page to
+    # re-render, which is why the fnac session produced ref_not_found, then
+    # no_effect, then timeout.
+    #
+    # Offered ONLY when a template exists, a term exists, and the search has not
+    # already run — a results page must never be re-searched, the same rule that
+    # governs the search box.
+    if _build_search_url(admitted, crawl_hints) and not _search_already_ran(
+        history, page
+    ):
+        sections.append(
+            "RACCOURCI RECHERCHE (préfère-le au champ de recherche) :\n"
+            f'  {{"type":"navigate","url":"{SEARCH_URL_TOKEN}","why":"..."}}\n'
+            f"  Écris {SEARCH_URL_TOKEN} TEL QUEL — l'appareil y met le terme\n"
+            "  autorisé. N'écris jamais l'URL toi-même.\n"
+            "  Une seule action au lieu de trois : pas de champ à trouver, pas\n"
+            "  de bouton à cliquer. Utilise-le maintenant."
+        )
+
     sections.append(
         f"PAGE ACTUELLE : {page.get('url', '?')}\nTitre : {page.get('title', '?')}"
     )
@@ -908,7 +1141,8 @@ def _build_prompt(
             if state == "results":
                 lines.append(
                     "  → La recherche a DÉJÀ abouti. N'utilise pas le champ de "
-                    "recherche : ouvre un résultat, ou réponds \"done\"."
+                    "recherche : ouvre un résultat, applique le tri/filtre "
+                    "demandé s'il reste, ou réponds \"done\"."
                 )
             sections.append("\n".join(lines))
 
@@ -998,7 +1232,10 @@ def _build_prompt(
                   "l'appareil refusera."
             )
 
-    sections.append(f"ÉLÉMENTS INTERACTIFS :\n{_describe_elements(page.get('elements') or [])}")
+    sections.append(
+        "ÉLÉMENTS INTERACTIFS :\n"
+        + _describe_elements(page.get("elements") or [], field_bindings)
+    )
 
     rendered, _usable, _total = render_history(history)
     sections.append(f"ACTIONS DÉJÀ EFFECTUÉES :\n{rendered}")
@@ -1262,6 +1499,7 @@ def _sanitize_shape(
     admitted: dict[str, Any],
     elements: list[dict],
     field_bindings: Optional[list[dict]] = None,
+    crawl_hints: Optional[dict] = None,
 ) -> dict:
     """
     Make the model's suggestion safe to hand back, or turn it into an `ask`.
@@ -1300,7 +1538,30 @@ def _sanitize_shape(
         return result
 
     if action_type == "navigate":
-        return {"type": "navigate", "url": action.get("url"), "why": action.get("why")}
+        url = action.get("url")
+        wants_search = isinstance(url, str) and (
+            SEARCH_URL_TOKEN in url or SEARCH_URL_RE.search(url)
+        )
+        if wants_search:
+            # A SEARCH URL IS ALWAYS REBUILT, never taken from the model.
+            #
+            # The token path is the intended one, but a model that writes the
+            # string itself reaches here too — and its query is a value nobody
+            # authorised. Left alone it went straight through: a plan asking for
+            # `?Search=iphone+16` on a task whose only allowed term was
+            # « PC gamer » would have searched a real shop, under the user's own
+            # session, for something they never said. `type` has been governed
+            # by this rule since the beginning; a query string is the same act
+            # with a different keyboard.
+            built = _build_search_url(admitted, crawl_hints)
+            if not built:
+                return {
+                    "type": "wait",
+                    "why": "Je n’ai pas encore le terme à chercher.",
+                    "detail": "search_url_unavailable",
+                }
+            url = built
+        return {"type": "navigate", "url": url, "why": action.get("why")}
 
     refs = {str(element.get("ref")) for element in elements}
     ref = str(action.get("ref")) if action.get("ref") is not None else None
@@ -1338,7 +1599,13 @@ def _sanitize_shape(
         task = admitted.get("task_description") or admitted.get("taskDescription")
         params = admitted.get("parameters") if isinstance(admitted.get("parameters"), dict) else {}
         query = params.get("query") if isinstance(params.get("query"), str) else None
-        if task == "search_general" and query and str(query).strip():
+        # Only the ref marked <<CHAMP DE RECHERCHE>> gets `query` forced into it.
+        # `search_general` tasks can legitimately carry other typeable
+        # parameters too (`_merge_stay_parameters` may add one) — substituting
+        # unconditionally on every `type` action would overwrite a second
+        # field's own text with the search term.
+        is_search_ref = ref in _search_field_refs(elements, field_bindings)
+        if task == "search_general" and is_search_ref and query and str(query).strip():
             result["text"] = str(query).strip()
         else:
             result["text"] = text
@@ -1354,6 +1621,7 @@ def _sanitize(
     elements: list[dict],
     field_bindings: Optional[list[dict]] = None,
     history: Optional[list[dict]] = None,
+    crawl_hints: Optional[dict] = None,
 ) -> dict:
     """
     `_sanitize_shape`, with the confidence carried through every branch.
@@ -1375,7 +1643,9 @@ def _sanitize(
     if refused is not None:
         result = refused
     else:
-        result = _sanitize_shape(action, admitted, elements, field_bindings)
+        result = _sanitize_shape(
+            action, admitted, elements, field_bindings, crawl_hints
+        )
 
     confidence = _clamp_confidence(
         action.get("confidence") if isinstance(action, dict) else None
@@ -1473,6 +1743,24 @@ def plan_next_action(
     """
     admitted = admit_task(task)
     elements = page.get("elements") or []
+
+    if _click_already_satisfied(admitted, history):
+        # Deterministic, no LLM call — same shortcut philosophy as the search-URL
+        # rewrite below: a rule that can be asserted on beats prompt wording that
+        # drifts with every model change. See `_click_already_satisfied`.
+        action = {
+            "type": "done",
+            "why": "Le clic demandé a déjà réussi et amené une nouvelle page — "
+            "aucune autre étape n'a été demandée.",
+            "task": admitted,
+            "provider": "deterministic",
+            "confidence": 0.95,
+        }
+        print(
+            "[navi-agent] plan_shortcut",
+            {"site": admitted.get("target_site"), "reason": "click_already_satisfied"},
+        )
+        return action
 
     import llm_gateway
     import vision_planner
@@ -1586,7 +1874,10 @@ def plan_next_action(
             "task": admitted,
         }
 
-    action = _sanitize(parsed, admitted, elements, field_bindings, history=history)
+    action = _sanitize(
+        parsed, admitted, elements, field_bindings, history=history,
+        crawl_hints=crawl_hints,
+    )
     action["task"] = admitted
     action["provider"] = provider
     if force_screenshot:

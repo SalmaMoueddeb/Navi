@@ -57,6 +57,7 @@ const KNOWN_TASK_TYPES = new Set([
   'check_brand_reviews',
 ]);
 
+
 // Only these two mean the user described something specific enough to act on.
 // 'vague_task' and 'unclear' are exactly the cases where Agent 5 is supposed to
 // have asked a question instead, and acting on them is how an agent ends up
@@ -154,7 +155,7 @@ const { normalizeText, normalizeIdentifier } = require('./textNormalize');
 const { boundRefForValue } = require('./fieldBinding');
 const { SUB_GOAL_ACTIONS } = require('./estimateStepBudget');
 const { tidyLabel } = require('./actionNarration');
-const { normalizeSearchQuery } = require('./searchQuery');
+const { normalizeSearchQuery, extractSearchQuery } = require('./searchQuery');
 
 /** A request longer than this is a session, not a request. Mirrors `MAX_SUB_GOALS`. */
 const MAX_SUB_GOALS = 8;
@@ -320,6 +321,7 @@ function admitTask(agent5Output) {
 
   // Any resolvable site with an unknown/missing task type is still "go look
   // around" — refuse only when there is no site to bound the session to.
+  //
   if (!taskDescription || !KNOWN_TASK_TYPES.has(taskDescription)) {
     if (targetSite) {
       taskDescription = 'search_general';
@@ -348,10 +350,19 @@ function admitTask(agent5Output) {
     if (typeof value === 'string' && value.trim()) parameters[key] = value.trim();
   }
 
+
   const userGoal =
     typeof agent5Output.user_goal === 'string' && agent5Output.user_goal.trim()
       ? agent5Output.user_goal.trim().slice(0, 500)
       : null;
+
+  // FILET: Agent 5 sometimes drops `query` on compound « va sur X et cherche Y »
+  // while still leaving the sentence on `user_goal`. Recover before admit so
+  // shopping heuristics and checkAction have an authorised term.
+  if (!parameters.query && userGoal) {
+    const recovered = extractSearchQuery(userGoal);
+    if (recovered) parameters.query = recovered;
+  }
 
   if (taskDescription === 'search_general' && parameters.query) {
     const normalized = normalizeSearchQuery(parameters.query, userGoal || '');
@@ -405,7 +416,34 @@ function admitTask(agent5Output) {
  * Resolving the ref here rather than trusting the plan's own description is the
  * point: the guard classifies the element the action will actually hit.
  */
-function checkAction(action, { elements = [], task = null, bindings = null } = {}) {
+
+/**
+ * « Filtrer par Prix croissant » is facet chrome, not a sort option.
+ * Inspect the TARGET ELEMENT only — never action.why (planners say "filtrer"
+ * for real sort requests; that poisoned Boulanger ref 15 / sid 4iq6pc).
+ */
+function isFakePriceSortTarget(element, action = null) {
+  void action;
+  if (!element) return false;
+
+  const targetText = normalizeText(
+    [element.label, element.ariaLabel, element.name, element.placeholder]
+      .filter(Boolean)
+      .join(' ')
+  );
+  if (!targetText) return false;
+
+  const role = String(element.role || '').toLowerCase();
+  const actualSortRadio =
+    role === 'radio' &&
+    /\bprix\s*(croissant|decroissant)\b/.test(targetText);
+  if (actualSortRadio) return false;
+
+  // Real facet chrome: label contains "Filtrer par …" and prix.
+  return /\bfiltrer?\s+par\b/.test(targetText) && /\bprix\b/.test(targetText);
+}
+
+function checkAction(action, { elements = [], task = null, bindings = null, currentSubGoal = null } = {}) {
   const allow = () => ({ verdict: 'allow' });
   const block = (reason, message) => ({ verdict: 'block', reason, message });
   const stop = (reason, message) => ({ verdict: 'stop', reason, message });
@@ -477,6 +515,22 @@ function checkAction(action, { elements = [], task = null, bindings = null } = {
   // it past the pre-payment stop, because that stop used to be spelled as a list
   // of two verbs rather than as "anything that clicks".
   if (action.type === 'click' || action.type === 'submit' || action.type === 'openAndPick') {
+    // Vision/planner often confuses « Filtrer par Prix croissant » with sort.
+    // Block that when the active sub-goal is sort — not a sort option.
+    const subGoalHay = String(currentSubGoal || action.sub_goal || '');
+    const sorting =
+      /sort/i.test(subGoalHay) ||
+      (Array.isArray(task.subGoals) &&
+        task.subGoals.some(
+          (g) => g && !g.done && String(g.action || g.id || '').includes('sort')
+        ));
+    if (sorting && isFakePriceSortTarget(element, action)) {
+      return block(
+        'filter_label_not_sort_option',
+        'Ce contrôle est un filtre, pas le tri. Navi cherche « Trier par » puis « Prix croissant ».'
+      );
+    }
+
     if (matchesAny(TERMINAL_PATTERNS, label, name)) {
       // Success. The agent got them here; the decision is theirs.
       return stop(
@@ -612,6 +666,7 @@ module.exports = {
   admitTask,
   admitUserValue,
   checkAction,
+  isFakePriceSortTarget,
   normalizeSubGoals,
   inferSubGoalsForTask,
   MAX_SUB_GOALS,

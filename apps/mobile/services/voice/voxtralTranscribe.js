@@ -14,6 +14,7 @@
 
 import { naviConfig } from '@/lib/naviConfig';
 import { supabase } from '@/lib/supabase';
+import { getVoiceLangCode } from '@/services/voice/voiceLocale';
 
 const DEFAULT_BIAS = [
   'Navi',
@@ -219,11 +220,16 @@ export async function recordUtterance({
 
 /**
  * Upload recorded audio to POST /api/v1/voice/transcribe.
- * @returns {Promise<string>} transcript or ''
+ *
+ * @returns {Promise<{text: string, error: string|null}>} `error` is null on
+ *   success (including "recognised nothing"); otherwise one of
+ *   `not_configured` | `timeout` | `network` | `http_<status>`, so a caller
+ *   can tell a dead backend apart from an empty room.
  */
 export async function transcribeUri(uri, { purpose = 'utterance', bias = DEFAULT_BIAS, timeoutMs = 10000 } = {}) {
-  if (!uri) return '';
-  if (purpose === 'password' || purpose === 'secret') return '';
+  if (!uri) return { text: '', error: null };
+  if (purpose === 'password' || purpose === 'secret') return { text: '', error: null };
+  if (!naviConfig.isConfigured) return { text: '', error: 'not_configured' };
 
   const form = new FormData();
   const name = uri.split('/').pop() || 'utterance.m4a';
@@ -242,7 +248,8 @@ export async function transcribeUri(uri, { purpose = 'utterance', bias = DEFAULT
     name: name.includes('.') ? name : `utterance.${ext}`,
     type: mime,
   });
-  form.append('language', 'fr');
+  // ISO code, not the BCP-47 tag — Voxtral takes 'fr' / 'en'.
+  form.append('language', getVoiceLangCode());
   form.append('purpose', purpose);
   form.append('context_bias', JSON.stringify(bias));
 
@@ -268,21 +275,25 @@ export async function transcribeUri(uri, { purpose = 'utterance', bias = DEFAULT
       body: form,
       signal: controller.signal,
     });
-    if (!response.ok) return '';
+    if (!response.ok) return { text: '', error: `http_${response.status}` };
     const json = await response.json().catch(() => null);
-    return String(json?.text || '').trim();
-  } catch {
-    return '';
+    return { text: String(json?.text || '').trim(), error: null };
+  } catch (err) {
+    return { text: '', error: err?.name === 'AbortError' ? 'timeout' : 'network' };
   } finally {
     clearTimeout(timer);
   }
 }
 
 /**
- * Record + transcribe. Returns '' on any failure (caller falls back to OS STT).
+ * Record + transcribe.
  *
- * A cancelled turn returns '' even if the upload had already been sent, so a
- * user who stopped the mic never sees their words arrive a second later.
+ * A cancelled turn returns no text even if the upload had already been sent,
+ * so a user who stopped the mic never sees their words arrive a second later.
+ *
+ * @returns {Promise<{text: string, error: string|null}>} see {@link transcribeUri}
+ *   for the `error` values. A cancelled or never-started recording reports
+ *   `error: null` — cancellation is the caller's own doing, not a failure.
  */
 export async function voxtralDictate({
   purpose = 'utterance',
@@ -293,13 +304,13 @@ export async function voxtralDictate({
   control = null,
   onLevel = null,
 } = {}) {
-  if (purpose === 'password' || purpose === 'secret') return '';
-  if (!isVoxtralRecordingAvailable()) return '';
+  if (purpose === 'password' || purpose === 'secret') return { text: '', error: null };
+  if (!isVoxtralRecordingAvailable()) return { text: '', error: null };
   const uri = await recordUtterance({ maxMs, silenceMs, noSpeechMs, control, onLevel });
-  if (!uri || control?.cancelled) return '';
-  const text = await transcribeUri(uri, {
+  if (!uri || control?.cancelled) return { text: '', error: null };
+  const result = await transcribeUri(uri, {
     purpose,
     bias: bias || DEFAULT_BIAS,
   });
-  return control?.cancelled ? '' : text;
+  return control?.cancelled ? { text: '', error: null } : result;
 }

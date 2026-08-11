@@ -2,6 +2,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { Tabs } from 'expo-router';
 
 import NaviTabBar from '@/components/ui/NaviTabBar';
+import { useTranslate } from '@/hooks/useTranslate';
 
 /**
  * A tab's glyph, declared beside the route it belongs to.
@@ -31,6 +32,7 @@ const tabIcon = (name) =>
  * HEAD so voice activation stays in `NaviFloatingMic` + `activateVoiceInteraction`.
  */
 export default function TabLayout() {
+  const t = useTranslate();
   return (
     <Tabs
       screenOptions={{ headerShown: false }}
@@ -38,19 +40,19 @@ export default function TabLayout() {
     >
       <Tabs.Screen
         name="index"
-        options={{ title: 'Navigate', tabBarIcon: tabIcon('navigate') }}
+        options={{ title: t('tab.navigate'), tabBarIcon: tabIcon('navigate') }}
       />
       <Tabs.Screen
         name="navi"
-        options={{ title: 'Navi', tabBarIcon: tabIcon('chatbubble-ellipses') }}
+        options={{ title: t('tab.navi'), tabBarIcon: tabIcon('chatbubble-ellipses') }}
       />
       <Tabs.Screen
         name="explore"
-        options={{ title: 'Scanner', tabBarIcon: tabIcon('scan') }}
+        options={{ title: t('tab.scanner'), tabBarIcon: tabIcon('scan') }}
       />
       <Tabs.Screen
         name="compte"
-        options={{ title: 'Compte', tabBarIcon: tabIcon('person-circle') }}
+        options={{ title: t('tab.compte'), tabBarIcon: tabIcon('person-circle') }}
       />
     </Tabs>
   );

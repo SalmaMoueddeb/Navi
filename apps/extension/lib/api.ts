@@ -1,7 +1,7 @@
-import { getAccessToken } from "~lib/storage"
+import { getValidAccessToken, refreshAccessToken } from "~lib/auth"
 
 const API_URL = (
-  process.env.PLASMO_PUBLIC_NAVI_API_URL || "http://127.0.0.1:8001"
+  process.env.PLASMO_PUBLIC_NAVI_API_URL || "http://127.0.0.1:8002"
 ).replace(/\/$/, "")
 
 export function apiBase(): string {
@@ -13,10 +13,26 @@ async function authHeaders(json = true): Promise<Record<string, string>> {
     Accept: json ? "application/json" : "text/event-stream",
     "X-Navi-Client": "extension"
   }
-  const token = await getAccessToken()
+  const token = await getValidAccessToken()
   if (!token) throw new Error("Connectez-vous dans le popup Navi.")
   headers.Authorization = `Bearer ${token}`
   if (json) headers["Content-Type"] = "application/json"
+  return headers
+}
+
+async function buildAuthHeaders(
+  auth: boolean,
+  extra: Record<string, string> = {}
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    "X-Navi-Client": "extension",
+    ...extra
+  }
+  if (auth === false) return headers
+  const token = await getValidAccessToken()
+  if (!token) throw new Error("Connectez-vous dans le popup Navi.")
+  headers.Authorization = `Bearer ${token}`
   return headers
 }
 
@@ -29,15 +45,8 @@ export async function naviFetch<T = unknown>(
     auth?: boolean
   } = {}
 ): Promise<T> {
-  const headers: Record<string, string> = {
-    Accept: "application/json",
-    "X-Navi-Client": "extension"
-  }
-  if (options.auth !== false) {
-    const token = await getAccessToken()
-    if (!token) throw new Error("Connectez-vous dans le popup Navi.")
-    headers.Authorization = `Bearer ${token}`
-  }
+  const auth = options.auth !== false
+  let headers = await buildAuthHeaders(auth)
   let body: BodyInit | undefined
   if (options.formData) {
     body = options.formData
@@ -45,13 +54,32 @@ export async function naviFetch<T = unknown>(
     headers["Content-Type"] = "application/json"
     body = JSON.stringify(options.body)
   }
-  const res = await fetch(`${API_URL}${path}`, {
-    method: options.method || "GET",
-    headers,
-    body
-  })
+
+  const doFetch = () =>
+    fetch(`${API_URL}${path}`, {
+      method: options.method || "GET",
+      headers,
+      body
+    })
+
+  let res = await doFetch()
+
+  // One retry after refresh when the stored JWT expired mid-session.
+  if (auth && res.status === 401) {
+    const refreshed = await refreshAccessToken()
+    if (refreshed) {
+      headers = await buildAuthHeaders(true, {
+        ...(headers["Content-Type"] ? { "Content-Type": headers["Content-Type"] } : {})
+      })
+      res = await doFetch()
+    }
+  }
+
   if (!res.ok) {
     const text = await res.text().catch(() => "")
+    if (auth && res.status === 401) {
+      throw new Error("Session expirée — reconnectez-vous dans le popup Navi.")
+    }
     throw new Error(`API ${res.status}: ${text.slice(0, 180)}`)
   }
   const ct = res.headers.get("content-type") || ""
@@ -97,22 +125,38 @@ export async function chatMessage(
     page_context?: unknown
     conversation_history?: Array<{ role: string; content: string }>
     onToken?: (accumulated: string) => void
+    /** Lets the caller cancel an in-flight reply (the "Stop" button). */
+    signal?: AbortSignal
   } = {}
 ): Promise<ChatResult> {
-  const headers = await authHeaders(false)
-  headers["Content-Type"] = "application/json"
-  const res = await fetch(`${API_URL}/api/v1/chat`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      message,
-      interaction_mode: opts.interaction_mode || "text",
-      page_context: opts.page_context,
-      conversation_history: opts.conversation_history || []
-    })
+  const body = JSON.stringify({
+    message,
+    interaction_mode: opts.interaction_mode || "text",
+    page_context: opts.page_context,
+    conversation_history: opts.conversation_history || []
   })
+
+  const postChat = async (headers: Record<string, string>) =>
+    fetch(`${API_URL}/api/v1/chat`, { method: "POST", headers, body, signal: opts.signal })
+
+  let headers = await authHeaders(false)
+  headers["Content-Type"] = "application/json"
+  let res = await postChat(headers)
+
+  if (res.status === 401) {
+    const refreshed = await refreshAccessToken()
+    if (refreshed) {
+      headers = await authHeaders(false)
+      headers["Content-Type"] = "application/json"
+      res = await postChat(headers)
+    }
+  }
+
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => "")
+    if (res.status === 401) {
+      throw new Error("Session expirée — reconnectez-vous dans le popup Navi.")
+    }
     throw new Error(`Chat ${res.status}: ${text.slice(0, 180)}`)
   }
 
@@ -200,12 +244,13 @@ export async function syncCapabilities(
     title?: string
     main_content_text?: string
     headings?: string[]
-  }
+  },
+  source = "extension_autodetect"
 ) {
   return naviFetch("/api/v1/capabilities/sync", {
     method: "POST",
     body: {
-      source: "extension_autodetect",
+      source,
       capabilities,
       ...(page_extract ? { page_extract } : {})
     }
@@ -221,4 +266,124 @@ export async function respondAdaptation(profile_id: string, decision: "accepted"
     method: "POST",
     body: { profile_id, decision }
   })
+}
+
+export type AgentLiveStartResult = {
+  ok: boolean
+  session_id?: string
+  refused?: boolean
+  reason?: string
+  message?: string
+  error?: string
+}
+
+export async function startAgentLive(task_description: string): Promise<AgentLiveStartResult> {
+  return naviFetch<AgentLiveStartResult>("/api/v1/agent-live/start", {
+    method: "POST",
+    body: { task_description }
+  })
+}
+
+/** Persists explicit live-browser consent server-side — the actual gate `start_session` checks. */
+export async function setAgentLiveConsentServer(granted: boolean) {
+  return naviFetch<{ ok: boolean; agentLiveConsent: boolean }>("/api/v1/agent-live/consent", {
+    method: "POST",
+    body: { granted }
+  })
+}
+
+export async function stopAgentLive(session_id: string) {
+  return naviFetch(`/api/v1/agent-live/stop/${session_id}`, { method: "POST" })
+}
+
+export async function agentLiveStatus(session_id: string) {
+  return naviFetch<{ ok: boolean; status?: string; task?: string }>(
+    `/api/v1/agent-live/status/${session_id}`
+  )
+}
+
+/**
+ * How long to wait without receiving ANY event (including the server's
+ * keepalive "ping", sent every 30s while idle — see `agent_live.stream_events`)
+ * before treating the connection as dead. A few missed pings' worth of margin
+ * absorbs network jitter without letting a truly wedged stream hang the
+ * sidepanel forever if the backend crashes or the connection silently drops.
+ */
+const AGENT_LIVE_STREAM_IDLE_TIMEOUT_MS = 75_000
+
+/** SSE stream for a live-browser agent session. */
+export async function streamAgentLive(
+  session_id: string,
+  onEvent: (event: string, data: Record<string, unknown>) => void
+): Promise<void> {
+  const headers = await authHeaders(false)
+  const controller = new AbortController()
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
+  const armIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer)
+    idleTimer = setTimeout(() => controller.abort(), AGENT_LIVE_STREAM_IDLE_TIMEOUT_MS)
+  }
+
+  let res: Response
+  try {
+    armIdleTimer()
+    res = await fetch(`${API_URL}/api/v1/agent-live/stream/${session_id}`, {
+      headers,
+      signal: controller.signal
+    })
+  } catch (e) {
+    if (idleTimer) clearTimeout(idleTimer)
+    if (e instanceof DOMException && e.name === "AbortError") {
+      throw new Error("Connexion au navigateur automatisé perdue (délai dépassé).")
+    }
+    throw e
+  }
+
+  if (!res.ok || !res.body) {
+    if (idleTimer) clearTimeout(idleTimer)
+    const text = await res.text().catch(() => "")
+    throw new Error(`Agent live ${res.status}: ${text.slice(0, 180)}`)
+  }
+
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
+
+  try {
+    while (true) {
+      let chunk: ReadableStreamReadResult<Uint8Array>
+      try {
+        chunk = await reader.read()
+      } catch (e) {
+        if (controller.signal.aborted) {
+          throw new Error("Connexion au navigateur automatisé perdue (délai dépassé).")
+        }
+        throw e
+      }
+      const { done, value } = chunk
+      if (done) break
+      armIdleTimer()
+      buffer += decoder.decode(value, { stream: true })
+      const parts = buffer.split("\n\n")
+      buffer = parts.pop() || ""
+      for (const part of parts) {
+        const lines = part.split("\n")
+        let event = "message"
+        let data = ""
+        for (const line of lines) {
+          if (line.startsWith("event:")) event = line.slice(6).trim()
+          if (line.startsWith("data:")) data += line.slice(5).trim()
+        }
+        if (!data) continue
+        try {
+          onEvent(event, JSON.parse(data) as Record<string, unknown>)
+        } catch {
+          /* ignore */
+        }
+        if (event === "done") return
+      }
+    }
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer)
+  }
 }

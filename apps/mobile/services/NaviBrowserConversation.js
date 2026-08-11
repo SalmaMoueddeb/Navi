@@ -38,12 +38,18 @@
  */
 
 import { admitTask } from '@/services/calculations/agentGuards';
-import { routeUserTurn } from '@/services/calculations/conversationRouting';
+import { looksLikePageQuestion, routeUserTurn } from '@/services/calculations/conversationRouting';
 import { detectSiteSwitchIntent } from '@/services/calculations/siteSwitchIntent';
 import {
   applyProductFilters,
   parseFilterCommand,
 } from '@/services/calculations/productFilters';
+import { detectBrandFilterIntent, detectPriceSortIntent } from '@/services/calculations/shoppingHeuristics';
+import {
+  describeReadResult,
+  parseReadResultsCommand,
+} from '@/services/calculations/readResultsCommand';
+import { agentDebug } from '@/services/calculations/naviAgentDebug';
 import { getNaviContextManager } from '@/services/NaviContextManager';
 import {
   appendMessage,
@@ -80,6 +86,20 @@ export function hasBrowserHost() {
 }
 
 /**
+ * The live agent instance, or null when the Navigator tab is not mounted or
+ * no task is running.
+ *
+ * Exposed for callers outside this module that need to act on the agent
+ * directly rather than route a user turn to it — a session reset stopping
+ * whatever is still running being the first one. Same underlying accessor
+ * `isAgentAwaitingUser`/`routeFor` already use; this just hands the instance
+ * out instead of a derived boolean.
+ */
+export function getSharedBrowserAgent() {
+  return host?.getAgent?.() || null;
+}
+
+/**
  * Is the agent parked on a question right now?
  *
  * Narrower than `routeFor`, and deliberately so: a collapsed dock must rise when
@@ -97,8 +117,12 @@ export function isAgentAwaitingUser() {
  * Exposed so a composer can label itself honestly — "Répondre à Navi" while the
  * agent is waiting on an answer reads very differently from "Écrire à Navi", and
  * the user should not have to guess which one they are doing.
+ *
+ * `text` is optional — a caller labelling the composer BEFORE the user has
+ * typed anything has none to give, and simply gets `isQuestion: false`, the
+ * same verdict this always returned before that signal existed.
  */
-export function routeFor({ hasImage = false } = {}) {
+export function routeFor({ hasImage = false, text = '' } = {}) {
   const agent = host?.getAgent?.();
   return routeUserTurn({
     hasHost: !!host && !!agent,
@@ -106,6 +130,7 @@ export function routeFor({ hasImage = false } = {}) {
     canContinue: !!agent?.canContinue,
     isPageOpen: !!host?.isPageOpen?.(),
     hasImage,
+    isQuestion: looksLikePageQuestion(text),
   });
 }
 
@@ -228,12 +253,32 @@ export async function submitUserTurn(
       return { route: 'explain_voice' };
     }
 
+    // « lis-moi le nom du premier produit » — reads from the structured
+    // results NaviContextManager already kept from the last search. Ahead of
+    // agent/chat routing on purpose: an ordinal + a read trigger word
+    // ("clique sur le premier" has no trigger, so it is NOT caught here) is
+    // specific enough that nothing downstream should get a chance to treat
+    // it as a new task or a filter.
+    const readCmd = trimmed && !image ? parseReadResultsCommand(trimmed) : null;
+    if (readCmd && getNaviContextManager().hasRecentResults()) {
+      setInteractionMode(interactionMode);
+      appendMessage({ role: 'user', text: trimmed });
+      const reply = describeReadResult(readCmd, getNaviContextManager().getLastResults());
+      appendMessage({ role: 'navi', text: reply });
+      if (shouldSpeak) {
+        await naviVoice.chatResponse(reply);
+      }
+      return { route: 'read_result', command: readCmd };
+    }
+
     const agent = host?.getAgent?.() || null;
     const currentSite = agent?.state?.task?.targetSite || agent?._task?.targetSite || null;
     const currentUrl = host?.getCurrentUrl?.() || null;
     const siteSwitch = !image
       ? detectSiteSwitchIntent(trimmed, { currentSite, currentUrl })
       : { switch: false };
+    const brandIntent = !image ? detectBrandFilterIntent(trimmed) : null;
+    const priceSortIntent = !image ? detectPriceSortIntent(trimmed) : null;
 
     // Cross-site: stop the current agent and re-classify via Agent 5 (new target).
     if (siteSwitch.switch && agent) {
@@ -244,7 +289,20 @@ export async function submitUserTurn(
       }
       setInteractionMode(interactionMode);
       // Fall through to chat / Agent 5 below (do not continueWithUserInput).
-    } else if (agent && routeFor({ hasImage: !!image }) === 'agent') {
+    } else if (
+      agent &&
+      (routeFor({ hasImage: !!image, text: trimmed }) === 'agent' ||
+        // Brand / price-sort facet follow-ups must hit the live WebView even when
+        // routing briefly says chat — otherwise local_filter steals
+        // « filtrer selon le prix » / « marque X » and the page never changes.
+        ((brandIntent || priceSortIntent) && agent.canContinue))
+    ) {
+      agentDebug('followup_route_agent', {
+        brandIntent: brandIntent || null,
+        priceSortIntent: priceSortIntent || null,
+        canContinue: !!agent.canContinue,
+        route: routeFor({ hasImage: !!image, text: trimmed }),
+      });
       const outcome = agent.continueWithUserInput(trimmed);
 
       // The agent path never touches `sendChatMessage`, which is where the mode is
@@ -264,6 +322,11 @@ export async function submitUserTurn(
         return { route: 'agent', outcome };
       }
 
+      agentDebug('followup_route_agent_miss', {
+        outcome,
+        brandIntent: brandIntent || null,
+      });
+
       // 'busy' — the agent is mid-step and not waiting for anything. Falling
       // through to the chat is right: the user gets an answer rather than silence,
       // and the agent is not interrupted mid-action.
@@ -271,11 +334,21 @@ export async function submitUserTurn(
 
     const contextManager = getNaviContextManager();
 
-    // Local refine: "filtre selon le prix" / "moins cher" against session results
-    // — do not re-run Agent 5 and navigate home again (unless switching sites).
-    if (!image && !siteSwitch.switch && contextManager.hasRecentResults()) {
+    // Local refine against session cards — only when the live page agent cannot
+    // continue. Price-sort / brand follow-ups on an open shop must use Filtrer.
+    if (
+      !image &&
+      !siteSwitch.switch &&
+      !brandIntent &&
+      !priceSortIntent &&
+      contextManager.hasRecentResults()
+    ) {
       const command = parseFilterCommand(trimmed);
       if (command) {
+        agentDebug('followup_route_local_filter', {
+          label: command.label || null,
+          sort: command.sort || null,
+        });
         setInteractionMode(interactionMode);
         const filtered = applyProductFilters(contextManager.getLastResults(), command);
         contextManager.updateAfterFilter(

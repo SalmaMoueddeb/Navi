@@ -184,7 +184,7 @@ const COURTESY = [
 
 const EXIT_MESSAGES = [
   "D'accord, je repasse en veille. À bientôt !",
-  'Compris, je m\'arrête. Dis « Hey Navi » quand tu as besoin.',
+  'Compris, je m\'arrête. Dis « Navi » quand tu as besoin.',
   'Pas de problème, je te laisse. À plus !',
   'Ok, je me mets en pause. Appelle-moi si besoin.',
 ];

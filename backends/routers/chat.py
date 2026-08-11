@@ -59,6 +59,10 @@ class ChatTurn(BaseModel):
     session_id: Optional[str] = None
     conversation_history: list[dict[str, Any]] = Field(default_factory=list)
     interaction_mode: str = "text"
+    # The interface language, so the ANSWER matches the screen it appears on.
+    # Defaults to French: an older client that does not send it keeps exactly
+    # the behaviour it has today.
+    language: str = "fr"
     response_time_seconds: Optional[float] = None
     session_duration_minutes: Optional[float] = None
     image_base64: Optional[str] = None
@@ -247,6 +251,12 @@ def _persist_agent5(agent, session_key: str) -> None:
 PAGE_CONTEXT_KEYS = (
     "url", "title", "site_type", "page_summary",
     "headings", "form_fields", "controls", "agent_status",
+    # True when `page_summary`/`headings`/`site_type` (Agent 6's last
+    # completed read) actually describe the page at `url` — Agent 6 re-runs
+    # asynchronously on navigation and a fast follow-up can outrun it. False
+    # means those three fields may still describe the PREVIOUS page; `url`
+    # and `result_sample` are always current regardless.
+    "analysis_matches_current_page",
     # A few link labels off the live page — the results the agent just produced.
     # Without this, « et voir liste » had no answer: the rest of this context
     # comes from Agent 6's analysis, which is fetched once BEFORE the search runs
@@ -356,6 +366,58 @@ def _sanitize_page_context(raw: Optional[dict]) -> Optional[dict]:
         clean.pop("controls", None)
         clean["headings"] = clean.get("headings", [])[:5]
     return clean
+
+
+def _page_context_prompt_block(page_context: dict) -> str:
+    """
+    What the chat-reply model is told about the open page.
+
+    THE GAP THIS CLOSES. Agent 5's classification prompt has always received
+    the full `page_context` dump (`agent5.py::_build_context_messages`) — but
+    that model only ever returns a task classification, never the
+    conversational reply. The chat model that actually WRITES the answer to
+    "qu'est-ce qu'il y a sur cette page ?" received nothing about the page
+    beyond one line about the agent's running status. It could not answer a
+    question about page content because it was never told any.
+
+    `page_summary`/`headings`/`site_type` come from Agent 6's last completed
+    read and may still describe the PREVIOUS page (`analysis_matches_current_page`
+    says so, see NaviBrowserAgent.js::getPageContext) — the model is told to
+    prefer `result_sample`/`url`/`title`, always current, when they disagree
+    or when the flag is false.
+    """
+    title = str(page_context.get("title") or "").strip()
+    url = str(page_context.get("url") or "").strip()
+    if not title and not url:
+        return ""
+
+    lines = [f"\n\nPage actuellement ouverte : {title or '(sans titre)'} ({url})."]
+
+    summary = str(page_context.get("page_summary") or "").strip()
+    fresh = str(page_context.get("analysis_matches_current_page") or "") == "True"
+    if summary:
+        if fresh:
+            lines.append(f"Résumé de cette page : {summary}")
+        else:
+            lines.append(
+                f"Résumé d'une page précédente, potentiellement plus à jour "
+                f"(peut ne plus correspondre à la page actuelle) : {summary}. "
+                f"Si la question porte sur le contenu ACTUEL, fie-toi plutôt à "
+                f"l'URL, au titre et aux résultats ci-dessous."
+            )
+
+    headings = page_context.get("headings")
+    if isinstance(headings, list) and headings:
+        lines.append("Titres visibles sur la page : " + " / ".join(str(h) for h in headings[:8]))
+
+    results = page_context.get("result_sample")
+    if isinstance(results, list) and results:
+        lines.append(
+            "Éléments visibles sur la page actuelle (dans l'ordre) : "
+            + " ; ".join(str(r) for r in results[:8])
+        )
+
+    return "\n".join(lines)
 
 
 def _classify_web_intent(
@@ -572,6 +634,10 @@ async def _stream_turn(
     system_prompt = config.CHAT_SYSTEM_PROMPT
     if turn.interaction_mode == "voice":
         system_prompt += config.VOICE_SYSTEM_PROMPT_SUFFIX
+    # AFTER the voice suffix and before the page context, so the language rule is
+    # read late enough to override the base prompt's "toujours en français" and
+    # early enough that the page-context lines cannot bury it.
+    system_prompt += config.language_directive(turn.language)
     system_prompt += session_context_prompt_block(session_context)
 
     page_context = _sanitize_page_context(turn.page_context)
@@ -582,6 +648,7 @@ async def _stream_turn(
                 "\n\nL'agent navigateur Navi est EN COURS sur la page ouverte. "
                 "Ne dis pas que tu ne peux pas naviguer sur internet ni ouvrir des sites."
             )
+        system_prompt += _page_context_prompt_block(page_context)
 
     messages = [{"role": "system", "content": system_prompt}]
     for entry in turn.conversation_history[-20:]:

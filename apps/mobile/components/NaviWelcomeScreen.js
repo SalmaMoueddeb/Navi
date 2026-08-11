@@ -6,6 +6,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
+import { useTranslate } from '@/hooks/useTranslate';
 import { buildNaviType } from '@/constants/naviFonts';
 import GradientButton from './ui/GradientButton';
 import NaviOrb from './ui/NaviOrb';
@@ -24,6 +25,7 @@ import naviVoice from './NaviVoice';
  * contradict the sentence directly underneath it.
  */
 export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
+  const t = useTranslate();
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(50)).current;
   const btnAnim = useRef(new Animated.Value(0)).current;
@@ -75,10 +77,10 @@ export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
         style={s.soundBtn}
         onPress={() => {
           const enabled = naviVoice.toggle();
-          if (enabled) naviVoice.speak('Le son est activé !');
+          if (enabled) naviVoice.speak(t('welcome.sound.on'));
         }}
         accessibilityRole="button"
-        accessibilityLabel={naviVoice.isEnabled ? 'Couper le son' : 'Activer le son'}
+        accessibilityLabel={naviVoice.isEnabled ? t('welcome.sound.mute') : t('welcome.sound.unmute')}
       >
         <Ionicons
           name={naviVoice.isEnabled ? 'volume-high' : 'volume-mute'}
@@ -98,18 +100,14 @@ export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
       <Animated.View style={[s.content, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
         <NaviOrb size={188} mode="idle" />
 
-        <Text style={s.title}>Salut, moi c&apos;est Navi !</Text>
-        <Text style={s.subtitle}>
-          Je ne vais pas te demander de choisir un handicap, ni de fouiller dans un menu de
-          réglages. Je regarde simplement comment tu aimes te servir des choses — et je réorganise
-          le web autour de ça.
-        </Text>
+        <Text style={s.title}>{t('welcome.title')}</Text>
+        <Text style={s.subtitle}>{t('welcome.subtitle')}</Text>
 
         <View style={s.features}>
           {[
-            { icon: 'globe-outline', text: 'Adapte les sites web' },
-            { icon: 'color-palette-outline', text: "Personnalise l'affichage" },
-            { icon: 'mic-outline', text: 'Guidage vocal' },
+            { icon: 'globe-outline', text: t('welcome.feature.sites') },
+            { icon: 'color-palette-outline', text: t('welcome.feature.display') },
+            { icon: 'mic-outline', text: t('welcome.feature.voice') },
           ].map((f) => (
             <View key={f.text} style={s.featureRow}>
               <Ionicons name={f.icon} size={17} color={colors.accent} />
@@ -121,7 +119,7 @@ export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
 
       <Animated.View style={[s.bottomSection, { opacity: btnAnim }]}>
         <GradientButton
-          label="C'est parti !"
+          label={t('welcome.cta')}
           onPress={handleGetStarted}
           accessibilityHint="Commence les quatre mini-jeux, environ deux minutes"
         />
@@ -135,10 +133,10 @@ export default function NaviWelcomeScreen({ onGetStarted, onSkipToAuth }) {
             accessibilityRole="button"
             accessibilityLabel="Aller à la connexion"
           >
-            <Text style={s.skipText}>Déjà un compte ? Connexion</Text>
+            <Text style={s.skipText}>{t('welcome.haveAccount')}</Text>
           </TouchableOpacity>
         ) : null}
-        <Text style={s.terms}>Dis « Hey Navi » ou appuie pour continuer</Text>
+        <Text style={s.terms}>{t('welcome.hint')}</Text>
       </Animated.View>
     </View>
   );

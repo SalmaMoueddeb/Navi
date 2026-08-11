@@ -20,6 +20,7 @@ const {
   evaluateActionQuality,
   evaluateActionResult,
   detectChanges,
+  extractResultCount,
 } = require('../calculations/actionEvaluation');
 
 let checks = 0;
@@ -47,7 +48,7 @@ check('identical refs across snapshots are NOT read as the same element', () => 
 
   const changes = detectChanges(before, after);
   assert.deepStrictEqual(Object.keys(changes).sort(), [
-    'elementDelta', 'errors', 'filledDelta', 'scrolled', 'title', 'url',
+    'elementDelta', 'errors', 'filledDelta', 'resultCountChanged', 'scrolled', 'title', 'url',
   ]);
   assert.strictEqual(changes.elementDelta, 0, 'counts are comparable; identities are not');
 });
@@ -210,6 +211,177 @@ check('garbage input never throws', () => {
     const evaluated = evaluateActionQuality(bad, { snapshot: snap() });
     assert.ok(evaluated && typeof evaluated.score === 'number', JSON.stringify(bad));
   }
+});
+
+// --- "the page changed" is not "we got closer" ------------------------------
+//
+// THE LINE IN THE fnac LOG THAT MADE TWO WRONG CLICKS LOOK LIKE A SUCCESS:
+//
+//     effect: "no_effect",  changed: false,  impact: "major"
+//
+// The executor had already classified the click as having done nothing. The
+// snapshot diff then saw a different URL and overruled it, because `changes.url`
+// was tested first and won outright. Both wrong clicks — "Trouver mon magasin"
+// instead of the search box, and a product card instead of the sort control —
+// were billed as goal progress. Four of six budget steps went on a detour, the
+// sub-goals were marked done, and Navi announced « j'ai terminé ce que vous avez
+// demandé » from the store locator.
+//
+// A navigation the action did not cause is still a navigation. It is just not
+// this action's achievement, and it must not be scored as one.
+
+const clicked = { type: 'click', ref: '8' };
+
+check('THE REGRESSION: no_effect with a URL change is not major progress', () => {
+  const before = snap({ url: 'https://www.fnac.com/' });
+  const after = snap({ url: 'https://www.fnac.com/localiser-magasin-fnac/w-4' });
+
+  const evaluated = evaluateActionResult(
+    clicked,
+    { ok: true, changed: false, effect: 'no_effect' },
+    before,
+    after
+  );
+
+  assert.notStrictEqual(evaluated.impact, 'major', 'a silent click cannot be major');
+});
+
+check('and it still asks for a recovery strategy', () => {
+  // The agent has to know the click missed, or it plans its next step as though
+  // the last one worked.
+  const evaluated = evaluateActionResult(
+    clicked,
+    { ok: true, changed: false, effect: 'no_effect' },
+    snap({ url: 'https://www.fnac.com/' }),
+    snap({ url: 'https://www.fnac.com/localiser-magasin-fnac/w-4' })
+  );
+  assert.ok(evaluated.recovery?.needsStrategy, JSON.stringify(evaluated));
+});
+
+check('a real navigation is still major', () => {
+  // The case this must not break: the executor saw the click work.
+  const evaluated = evaluateActionResult(
+    clicked,
+    { ok: true, changed: true, effect: 'navigation' },
+    snap({ url: 'https://www.fnac.com/' }),
+    snap({ url: 'https://www.fnac.com/SearchResult/ResultList.aspx?Search=PC+gamer' })
+  );
+  assert.strictEqual(evaluated.impact, 'major');
+  assert.strictEqual(evaluated.recovery, null);
+});
+
+check('a URL change with no executor verdict at all is still major', () => {
+  // Older snapshots carry no `effect`. Absence of an opinion is not a verdict
+  // of "nothing happened", and treating it as one would flatten every action
+  // taken before the ActionOutcome contract existed.
+  const evaluated = evaluateActionResult(
+    clicked,
+    { ok: true, changed: true },
+    snap({ url: 'https://a.test/' }),
+    snap({ url: 'https://a.test/results' })
+  );
+  assert.strictEqual(evaluated.impact, 'major');
+});
+
+check('no_effect with nothing moving at all stays none', () => {
+  // The pre-existing path, unchanged.
+  const evaluated = evaluateActionResult(
+    clicked,
+    { ok: true, changed: false, effect: 'no_effect' },
+    snap(),
+    snap()
+  );
+  assert.strictEqual(evaluated.impact, 'none');
+  assert.strictEqual(evaluated.recovery.reason, 'silent_action');
+});
+
+// --- a facet click that only moves the result counter ----------------------
+//
+// THE BOULANGER LOG. Navi finds BEKO (5) and clicks it. The click really
+// works — the "Afficher les N résultats" button goes from 796 to 5 — but
+// nothing `detectChanges` knew how to compare moved: same URL, same element
+// count, no field got filled. `no_effect` won by default, exactly the shape
+// of bug `THE REGRESSION` above already covers for a URL change; this is the
+// same failure for a facet click that filters in place instead of navigating.
+
+function resultsSnap(count, over = {}) {
+  return snap({
+    elements: [
+      { ref: '1', tag: 'input', label: 'Rechercher' },
+      { ref: '77', tag: 'bl-button', label: `Afficher les ${count} résultats` },
+    ],
+    ...over,
+  });
+}
+
+check('extractResultCount reads the counter out of an element label', () => {
+  assert.strictEqual(extractResultCount(resultsSnap(796)), 796);
+  assert.strictEqual(extractResultCount(resultsSnap(5)), 5);
+});
+
+check('extractResultCount handles English and a thousands separator', () => {
+  assert.strictEqual(extractResultCount(snap({ elements: [{ label: '1 234 results' }] })), 1234);
+  assert.strictEqual(extractResultCount(snap({ elements: [{ label: '12 produits' }] })), 12);
+});
+
+check('extractResultCount is null when no element carries a count', () => {
+  assert.strictEqual(extractResultCount(snap()), null);
+});
+
+check('detectChanges flags a moved result counter', () => {
+  const changes = detectChanges(resultsSnap(796), resultsSnap(5));
+  assert.strictEqual(changes.resultCountChanged, true);
+  assert.strictEqual(changes.url, false);
+  assert.strictEqual(changes.elementDelta, 0);
+});
+
+check('detectChanges does not flag an unchanged counter', () => {
+  const changes = detectChanges(resultsSnap(796), resultsSnap(796));
+  assert.strictEqual(changes.resultCountChanged, false);
+});
+
+check('two pages with no counter at all are not a "change"', () => {
+  // Two unknowns are not a diff — a page with no listing must not look like
+  // one whose count silently vanished.
+  const changes = detectChanges(snap(), snap());
+  assert.strictEqual(changes.resultCountChanged, false);
+});
+
+check('THE BOULANGER REGRESSION: no_effect with a moved counter is not none', () => {
+  const evaluated = evaluateActionResult(
+    { type: 'click', ref: '58', why: 'Choisir la marque « BEKO »' },
+    { ok: true, changed: false, effect: 'no_effect' },
+    resultsSnap(796),
+    resultsSnap(5)
+  );
+  assert.notStrictEqual(evaluated.impact, 'none', 'a filter click that changed the results is not nothing');
+  assert.strictEqual(evaluated.impact, 'significant');
+});
+
+check('THE APPLY-BUTTON CASE: no_effect with a moved counter still asks for a recovery pass', () => {
+  // Matches the URL-change case above: `significant`, not `none` — but the
+  // executor's own "no_effect" verdict still routes through a recovery pass
+  // rather than being trusted outright. The NEXT plan sees the real page.
+  const evaluated = evaluateActionResult(
+    { type: 'click', ref: '93', why: 'Afficher les résultats filtrés' },
+    { ok: true, changed: false, effect: 'no_effect' },
+    resultsSnap(796),
+    resultsSnap(5)
+  );
+  assert.strictEqual(evaluated.impact, 'significant');
+  assert.ok(evaluated.recovery?.needsStrategy);
+});
+
+check('a genuinely unchanged counter with no_effect still stays none', () => {
+  // The pre-existing path, unchanged: a counter that never moved is exactly
+  // what "no_effect" and "nothing happened" both already agree on.
+  const evaluated = evaluateActionResult(
+    { type: 'click', ref: '58' },
+    { ok: true, changed: false, effect: 'no_effect' },
+    resultsSnap(796),
+    resultsSnap(796)
+  );
+  assert.strictEqual(evaluated.impact, 'none');
 });
 
 console.log(`\n${checks} checks passed`);

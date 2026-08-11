@@ -5,6 +5,7 @@
 
 import { naviRequest } from '@/lib/naviApi';
 import { classifyUtterance } from '@/services/voice/phrases';
+import { getVoiceLangCode } from '@/services/voice/voiceLocale';
 
 const cache = new Map();
 const CACHE_MAX = 40;
@@ -46,7 +47,7 @@ export async function correctUtterance(raw, { context = null, timeoutMs = 4000 }
       body: {
         mode: 'utterance',
         raw: text,
-        locale: 'fr',
+        locale: getVoiceLangCode(),
         ...(context ? { context } : {}),
       },
       maxRetries: 0,

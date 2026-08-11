@@ -612,6 +612,12 @@ function deriveAdaptiveTokens({
 
   return {
     scheme,
+    // The UI language. It sat in `preferences` and was read by NOTHING — the
+    // Langue control in Compte wrote a value that no screen ever looked at, so
+    // choosing English changed the radio button and nothing else. Surfacing it
+    // here puts it where `scheme` and `fonts` already are, so a component asks
+    // one object what to draw rather than reaching into preferences itself.
+    language: prefs.language === 'en' ? 'en' : 'fr',
     colors,
     gradients: GRADIENTS[scheme],
     surfaces: SURFACES[scheme],

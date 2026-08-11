@@ -32,3 +32,5 @@ venv/
 .venv/
 env/
 
+.vscode/
+.claude/

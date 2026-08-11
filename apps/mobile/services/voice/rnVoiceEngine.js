@@ -13,8 +13,11 @@ import {
   looksUnfinished,
   shouldTriggerWake,
 } from './phrases';
+import { getVoiceLocale } from '@/services/voice/voiceLocale';
 
-const LANG = 'fr-FR';
+// Follows the app language — see voiceLocale.js. A recogniser pinned to
+// French cannot understand an English speaker reading an English screen.
+const LANG = () => getVoiceLocale();
 /** Max length of one utterance after speech has started. */
 const DICTATION_TIMEOUT_MS = 18000;
 /** Trailing silence after the user has spoken (mid-sentence pauses). */
@@ -189,7 +192,7 @@ class RnVoiceEngine {
     };
 
     try {
-      await Voice.start(LANG);
+      await Voice.start(LANG());
       return true;
     } catch (err) {
       console.warn('[voice] rn-voice wake start failed:', err?.message || err);
@@ -345,7 +348,7 @@ class RnVoiceEngine {
     session.timer = setTimeout(() => settle(session.transcript), hardCap);
 
     try {
-      await Voice.start(LANG);
+      await Voice.start(LANG());
       // Do NOT arm silence here — wait for first speech.
       return true;
     } catch (err) {

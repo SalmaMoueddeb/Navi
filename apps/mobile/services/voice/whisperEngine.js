@@ -6,6 +6,7 @@
  */
 
 import { Platform } from 'react-native';
+import { getVoiceLangCode } from '@/services/voice/voiceLocale';
 
 import {
   commandFromWakeTranscript,
@@ -185,7 +186,7 @@ class WhisperEngine {
           vadPreset: 'sensitive',
           autoSliceOnSpeechEnd: true,
           transcribeOptions: {
-            language: 'fr',
+            language: getVoiceLangCode(),
             maxLen: 64,
           },
         },

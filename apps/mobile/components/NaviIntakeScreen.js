@@ -1,10 +1,12 @@
 import { NaviRadii } from '@/constants/naviDesignSystem';
 import { buildNaviType } from '@/constants/naviFonts';
 import { useNaviTheme } from '@/lib/NaviAdaptationProvider';
-import { submitUserTurn } from '@/services/NaviBrowserConversation';
+import { getSharedBrowserAgent, submitUserTurn } from '@/services/NaviBrowserConversation';
+import { getNaviContextManager } from '@/services/NaviContextManager';
 import { getSharedNaviUserStateAgent } from '@/services/NaviUserStateAgent';
 import { admitTask } from '@/services/calculations/agentGuards';
 import {
+  cancelChatMessage,
   getMessages,
   isSending,
   resetChatSession,
@@ -31,6 +33,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useVoiceStatus } from '@/hooks/useVoiceStatus';
+import { useTranslate } from '@/hooks/useTranslate';
 import NaviMessageBubble from './NaviMessageBubble';
 import naviVoice from './NaviVoice';
 import GlassCard from './ui/GlassCard';
@@ -152,17 +155,18 @@ export default function NaviIntakeScreen() {
   // Voice is live hardware state and wins whenever it is saying anything at
   // all; `idle` on the bus means "the mic has nothing to report", which is
   // where the chat's own reading takes over.
+  const t = useTranslate();
   const voiceStatus = useVoiceStatus();
   const chatMode = isTyping ? 'thinking' : mood === 'happy' ? 'speaking' : mood === 'thinking' ? 'thinking' : 'idle';
   const orbMode = voiceStatus !== 'idle' ? voiceStatus : chatMode;
   const orbStatus =
     voiceStatus === 'listening'
-      ? 'Je t’écoute…'
+      ? t('chat.status.listening')
       : voiceStatus === 'speaking'
-        ? 'Je réponds…'
+        ? t('chat.status.speaking')
         : isTyping
-          ? 'écrit…'
-          : 'Ici, tranquillement';
+          ? t('chat.status.typing')
+          : t('chat.status.idle');
   const canSend = Boolean(inputText.trim() || attachedImage);
 
   /**
@@ -404,6 +408,19 @@ export default function NaviIntakeScreen() {
   const onPickOption = (option) => send(option);
 
   const onReset = () => {
+    // THE AGENT FIRST. `resetChatSession()` only ever touched the chat
+    // stream — if `NaviBrowserAgent` was mid-task, its own loop kept calling
+    // `/api/v1/browser/plan` every step, oblivious to the chat looking
+    // "reset". Stopping it before clearing anything else means no request
+    // is still in flight by the time the reset finishes, and stopping it
+    // is itself cheap/idempotent when nothing is running (`getSharedBrowserAgent`
+    // returns null, `?.stop` is a no-op).
+    getSharedBrowserAgent()?.stop('Conversation réinitialisée.');
+    // Product/session context (last search results, applied filters) is
+    // conversational state exactly like the chat history it sits beside —
+    // carrying it into a "reset" conversation would let a follow-up like
+    // "lis-moi le premier" answer from a search that no longer exists.
+    getNaviContextManager().reset();
     resetChatSession();
     setMood('idle');
     setAttachedImage(null);
@@ -539,8 +556,11 @@ export default function NaviIntakeScreen() {
         {messages.length === 0 && (
           <Animated.View style={[s.hero, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}>
             <NaviOrb size={160} mode={orbMode} />
-            <Text style={s.heroTitle}>Discute avec Navi</Text>
-            <Text style={s.heroSub}>Pose-moi n&apos;importe quelle question{'\n'}ou envoie-moi une photo !</Text>
+            <Text style={s.heroTitle}>{t('chat.hero.title')}</Text>
+            {/* The hard-coded newline went with the translation: where this
+                sentence should wrap differs by language and by the text size
+                this app scales to. It wraps on its own now. */}
+            <Text style={s.heroSub}>{t('chat.hero.sub')}</Text>
           </Animated.View>
         )}
 
@@ -548,6 +568,18 @@ export default function NaviIntakeScreen() {
             are replaced in place by the first token rather than the bubble
             appearing separately underneath them and shifting the layout. */}
         {messages.map(renderMsg)}
+
+        {/* THE DISCLAIMER, AT THE END OF THE CONVERSATION AND NOT AT THE START.
+            Navi is an assistant for people who may take what it says at face
+            value, so the caveat has to be somewhere they will actually meet it —
+            and that is under the answer they just read, not in an onboarding
+            screen they saw once. It appears only once there is a conversation:
+            on an empty thread it would be a warning about nothing. */}
+        {messages.length > 0 ? (
+          <Text style={s.aiDisclaimer} accessibilityRole="text">
+            {t('chat.disclaimer')}
+          </Text>
+        ) : null}
       </ScrollView>
 
       {/* The bottom stack: suggestion chips, then the composer, floating clear
@@ -584,8 +616,8 @@ export default function NaviIntakeScreen() {
             {SUGGESTIONS.map((c, i) => (
               <NaviChip
                 key={i}
-                label={c.label}
-                onPress={() => (c.action === 'photo' ? pickImage() : setInputText(c.label))}
+                label={t(c.key)}
+                onPress={() => (c.action === 'photo' ? pickImage() : setInputText(t(c.key)))}
                 accessibilityHint={
                   c.action === 'photo' ? 'Ouvre la caméra ou la galerie' : 'Place ce texte dans le message'
                 }
@@ -605,7 +637,7 @@ export default function NaviIntakeScreen() {
           </TouchableOpacity>
           <TextInput
             style={s.input}
-            placeholder="Demande-moi ce que tu veux…"
+            placeholder={t('chat.placeholder')}
             placeholderTextColor={colors.textMuted}
             value={inputText}
             onChangeText={setInputText}
@@ -617,13 +649,22 @@ export default function NaviIntakeScreen() {
           {/* The design's one filled control down here: a 42pt gradient disc.
               Dictation is not duplicated into it — `NaviFloatingMic` is mounted
               app-wide and owns the microphone on every screen, so a second mic
-              here would be a second, competing way to start listening. */}
+              here would be a second, competing way to start listening.
+
+              SEND BECOMES STOP WHILE NAVI IS ANSWERING. It used to grey out and
+              do nothing, which left a user who had just realised they asked the
+              wrong question with no way to say so: their only options were to
+              sit through an answer they did not want, or to send again — which
+              aborts the first reply as a side effect and strands half of it in
+              the transcript. The control the eye is already on is the one that
+              should take it back. */}
           <TouchableOpacity
-            onPress={onSend}
-            disabled={!canSend || isTyping}
+            onPress={isTyping ? cancelChatMessage : onSend}
+            disabled={isTyping ? false : !canSend}
             accessibilityRole="button"
-            accessibilityLabel="Envoyer"
-            accessibilityState={{ disabled: !canSend || isTyping }}
+            accessibilityLabel={isTyping ? t('chat.stop') : t('chat.send')}
+            accessibilityHint={isTyping ? t('chat.stop.hint') : undefined}
+            accessibilityState={{ disabled: isTyping ? false : !canSend }}
             style={s.actionDisc}
           >
             <LinearGradient
@@ -631,9 +672,16 @@ export default function NaviIntakeScreen() {
               locations={gradients.actionLocations}
               start={{ x: 0, y: 0 }}
               end={{ x: 1, y: 1 }}
-              style={[s.actionDiscFill, { opacity: canSend && !isTyping ? 1 : 0.45 }]}
+              style={[s.actionDiscFill, { opacity: isTyping || canSend ? 1 : 0.45 }]}
             >
-              <Ionicons name="arrow-up" size={19} color={colors.textOnPrimary} />
+              {/* A square, not an arrow in another colour: the two states have
+                  to be told apart by shape for anyone who cannot rely on the
+                  fill, and the disc keeps its gradient in both. */}
+              <Ionicons
+                name={isTyping ? 'stop' : 'arrow-up'}
+                size={isTyping ? 16 : 19}
+                color={colors.textOnPrimary}
+              />
             </LinearGradient>
           </TouchableOpacity>
         </GlassCard>
@@ -646,10 +694,14 @@ export default function NaviIntakeScreen() {
  * One-tap starting points for the empty state. Only three prompts remain so
  * the dock stays compact and easy to scan.
  */
+// Keys, not labels: a module constant is evaluated once at import, so a label
+// written here could never change language. It is also what gets typed into the
+// composer when a chip is tapped, so the message sent is in the language being
+// read.
 const SUGGESTIONS = [
-  { label: 'Raconte-moi une blague' },
-  { label: 'Aide-moi à rester concentré' },
-  { label: 'Ouvre YouTube' },
+  { key: 'chat.suggest.joke' },
+  { key: 'chat.suggest.focus' },
+  { key: 'chat.suggest.youtube' },
 ];
 
 /**
@@ -710,6 +762,20 @@ function makeStyles(t) {
     heroSub: {
       ...naviType.body, fontSize: font(15), lineHeight: font(23),
       color: c.textSecondary, textAlign: 'center', marginTop: 8,
+    },
+
+    // Quiet on purpose: `textMuted` still clears 4.5:1 on this ground (see
+    // naviPalette.check.js), so it is legible without competing with the reply
+    // it sits under. A caveat that shouts is a caveat people learn to skip.
+    aiDisclaimer: {
+      ...naviType.body,
+      fontSize: font(11.5),
+      lineHeight: font(16),
+      color: c.textMuted,
+      textAlign: 'center',
+      marginTop: 14,
+      marginBottom: 4,
+      paddingHorizontal: 16,
     },
 
     // `bottom` is supplied by the caller — it is the keyboard-aware anchor.

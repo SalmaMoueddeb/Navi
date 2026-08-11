@@ -37,7 +37,7 @@ class Config:
     nvidia_model: str = "google/diffusiongemma-26b-a4b-it"
     max_agent_steps: int = 6
     default_search_limit: int = 5
-    headless: bool = False
+    headless: bool = os.getenv("BROWSER_HEADLESS", "false").lower() == "true"  # Environment-controlled
     start_url: str = "https://www.google.com"
     user_data_dir: str = os.path.join(os.getcwd(), "browser_profile")
 

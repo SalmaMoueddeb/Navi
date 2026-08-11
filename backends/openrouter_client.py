@@ -248,6 +248,17 @@ def complete_json(
         except httpx.TimeoutException as exc:
             raise RuntimeError(f"openrouter timeout after {_TIMEOUT_S}s") from exc
 
+    if response.status_code == 400 and "reasoning is mandatory" in (response.text or "").lower():
+        # Some models (e.g. gemini-3.5-flash-lite) reject reasoning.enabled=false outright.
+        print(
+            "[openrouter_client] reasoning cannot be disabled for this model; retrying without it"
+        )
+        retry_payload = {k: v for k, v in payload.items() if k != "reasoning"}
+        try:
+            response = _post(retry_payload)
+        except httpx.TimeoutException as exc:
+            raise RuntimeError(f"openrouter timeout after {_TIMEOUT_S}s") from exc
+
     if response.status_code in (401, 403):
         _disable()
         raise RuntimeError(f"openrouter auth failed: HTTP {response.status_code}")
