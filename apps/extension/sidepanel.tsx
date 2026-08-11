@@ -48,14 +48,14 @@ type AgentMode = "dom" | "live"
 const STOP_PHRASE = /^(stop|arrête|arrete|merci|ça suffit|ca suffit)\b/i
 const MAX_TURNS = 40
 
+const INITIAL_GREETING: ChatTurn = {
+  role: "bot",
+  text: "Salut ! Je peux répondre, adapter la page, ou agir dans cet onglet — sans ouvrir un autre navigateur."
+}
+
 function SidePanel() {
   const [tab, setTab] = useState<TabId>("chat")
-  const [turns, setTurns] = useState<ChatTurn[]>([
-    {
-      role: "bot",
-      text: "Salut ! Je peux répondre, adapter la page, ou agir dans cet onglet — sans ouvrir un autre navigateur."
-    }
-  ])
+  const [turns, setTurns] = useState<ChatTurn[]>([INITIAL_GREETING])
   const [input, setInput] = useState("")
   const [busy, setBusy] = useState(false)
   const [streaming, setStreaming] = useState("")
@@ -90,6 +90,8 @@ function SidePanel() {
   const chunksRef = useRef<Blob[]>([])
   const threadRef = useRef<HTMLDivElement | null>(null)
   const holdingRef = useRef(false)
+  const stopRequestedRef = useRef(false)
+  const abortControllerRef = useRef<AbortController | null>(null)
 
   const turnsRef = useRef<ChatTurn[]>(turns)
   useEffect(() => {
@@ -352,6 +354,10 @@ function SidePanel() {
       else setTab("chat")
       appendTurns([{ role: "user", text: trimmed }])
 
+      stopRequestedRef.current = false
+      const controller = new AbortController()
+      abortControllerRef.current = controller
+
       // Agent-safe mode (elements hidden by adaptation stay reachable), the
       // "agent" tab, and its log only activate once the loop actually acts on
       // the page — not pre-emptively for every message, which would flicker
@@ -389,7 +395,9 @@ function SidePanel() {
           adaptationActive: true,
           hiddenSelectors: hidden,
           onStep: (t) => setAgentLog((prev) => [...prev.slice(-40), t]),
-          persistState: (s) => persistAgentSession(s)
+          persistState: (s) => persistAgentSession(s),
+          shouldStop: () => stopRequestedRef.current,
+          signal: controller.signal
         })
         setStreaming("")
         const bots = result.turns.filter((t) => t.role === "bot")
@@ -400,9 +408,13 @@ function SidePanel() {
         setStatusKind("online")
       } catch (e) {
         setStreaming("")
-        appendTurns([{ role: "bot", text: e instanceof Error ? e.message : String(e) }])
+        const stopped = e instanceof DOMException && e.name === "AbortError"
+        appendTurns([
+          { role: "bot", text: stopped ? "Arrêté." : e instanceof Error ? e.message : String(e) }
+        ])
         setStatusKind("online")
       } finally {
+        abortControllerRef.current = null
         if (actedOnPage) {
           await clearAgentSession()
           await tabSetAdaptMode(await getAdaptationModePref())
@@ -413,6 +425,15 @@ function SidePanel() {
     },
     [appendTurns, busy, playTts]
   )
+
+  const stopGenerating = useCallback(() => {
+    stopRequestedRef.current = true
+    abortControllerRef.current?.abort()
+  }, [])
+
+  const clearChat = useCallback(() => {
+    setTurns([INITIAL_GREETING])
+  }, [])
 
   async function ensureConsent(): Promise<boolean> {
     const current = await getVoiceConsent()
@@ -542,6 +563,16 @@ function SidePanel() {
             {statusLabel}
           </div>
         </div>
+        {tab === "chat" && turns.length > 1 && (
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={clearChat}
+            title="Effacer l’historique"
+            aria-label="Effacer l’historique">
+            <TrashIcon />
+          </button>
+        )}
       </header>
 
       <nav className="sp-tabs" aria-label="Modes">
@@ -593,7 +624,13 @@ function SidePanel() {
 
         {tab === "chat" && (
           <>
-            <div className="sp-thread" ref={threadRef}>
+            <div
+              className="sp-thread"
+              ref={threadRef}
+              role="log"
+              aria-live="polite"
+              aria-relevant="additions"
+              aria-label="Conversation avec Navi">
               {turns.map((t, i) => (
                 <div
                   key={i}
@@ -603,7 +640,13 @@ function SidePanel() {
                   {t.text}
                 </div>
               ))}
-              {!!streaming && <div className="msg bot">{streaming}</div>}
+              {/* Not announced live — only the finished message pushed into
+                  `turns` above is (see the matching note in widget.tsx). */}
+              {!!streaming && (
+                <div className="msg bot" aria-hidden="true">
+                  {streaming}
+                </div>
+              )}
               {busy && !streaming && (
                 <div className="typing" aria-hidden>
                   <span />
@@ -854,15 +897,25 @@ function SidePanel() {
             onClick={() => setTab("voice")}>
             <MicIcon />
           </button>
-          <button
-            type="button"
-            className={`icon-btn send${busy ? " busy" : ""}`}
-            title="Envoyer"
-            aria-label="Envoyer"
-            disabled={busy}
-            onClick={() => sendText(input)}>
-            <SendIcon />
-          </button>
+          {busy ? (
+            <button
+              type="button"
+              className="icon-btn send stop"
+              title="Arrêter"
+              aria-label="Arrêter la réponse"
+              onClick={stopGenerating}>
+              <StopIconSmall />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="icon-btn send"
+              title="Envoyer"
+              aria-label="Envoyer"
+              onClick={() => sendText(input)}>
+              <SendIcon />
+            </button>
+          )}
         </div>
       )}
       {showOnboarding && (
@@ -905,6 +958,22 @@ function SendIcon() {
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4">
       <path d="M22 2L11 13" />
       <path d="M22 2l-7 20-4-9-9-4 20-7z" />
+    </svg>
+  )
+}
+
+function TrashIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 6h18M8 6V4a2 2 0 012-2h4a2 2 0 012 2v2m3 0-1 14a2 2 0 01-2 2H7a2 2 0 01-2-2L4 6h16z" />
+    </svg>
+  )
+}
+
+function StopIconSmall() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+      <rect x="6" y="6" width="12" height="12" rx="2" />
     </svg>
   )
 }

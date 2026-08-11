@@ -15,6 +15,7 @@ import {
   snapshotPage,
   type AdaptationMode
 } from "~lib/pageBridge"
+import { buildSelfAdaptCss } from "~lib/selfAdapt"
 import { guessSiteUrlFromMessage } from "~lib/tabBridge"
 import {
   clearManualAdaptation,
@@ -61,6 +62,10 @@ function NaviWidget() {
   const [voiceLoop, setVoiceLoop] = useState(false)
   const [showAdapt, setShowAdapt] = useState(false)
   const [manualAdaptation, setManualAdaptation] = useState<Record<string, unknown>>({})
+  // Mirrors lastAdaptationRef as state — the Adapt panel needs to re-render
+  // when the profile's own adaptation changes, and a ref update alone
+  // wouldn't trigger that.
+  const [serverAdaptation, setServerAdaptation] = useState<Record<string, unknown>>({})
   const [proposal, setProposal] = useState<{
     profile_id: string
     reason?: string
@@ -74,6 +79,10 @@ function NaviWidget() {
   const voiceLoopRef = useRef(false)
   const emptyTurnsRef = useRef(0)
   const panelRef = useRef<PanelMode>("collapsed")
+  const stopRequestedRef = useRef(false)
+  const abortControllerRef = useRef<AbortController | null>(null)
+  const wakeRecognitionRef = useRef<SpeechRecognition | null>(null)
+  const wakePausedRef = useRef(false)
   // Server-proposed adaptation (from the profile) and the user's own manual
   // toggles in this panel are kept separate and merged on every apply — a
   // manual choice always wins on an overlapping key, and neither overwrites
@@ -116,6 +125,7 @@ function NaviWidget() {
       }
       if (profile.adaptation) {
         lastAdaptationRef.current = profile.adaptation
+        setServerAdaptation(profile.adaptation)
         applyCombinedAdaptation()
       }
       const mode = profile.preferences?.adaptationMode || "ask"
@@ -309,6 +319,11 @@ function NaviWidget() {
     setTurns([INITIAL_GREETING])
   }, [])
 
+  const stopGenerating = useCallback(() => {
+    stopRequestedRef.current = true
+    abortControllerRef.current?.abort()
+  }, [])
+
   const setManualAdapt = useCallback(
     (patch: Record<string, unknown>) => {
       const next = { ...manualAdaptationRef.current, ...patch }
@@ -323,8 +338,11 @@ function NaviWidget() {
   )
 
   const toggleManualAdapt = useCallback(
-    (key: string) => {
-      setManualAdapt({ [key]: !manualAdaptationRef.current[key] })
+    (key: string, currentlyOn: boolean) => {
+      // Flips the EFFECTIVE (server + manual) state, not just the manual
+      // override — otherwise a toggle already on via the profile's own
+      // adaptation would visibly do nothing on the first click.
+      setManualAdapt({ [key]: !currentlyOn })
     },
     [setManualAdapt]
   )
@@ -415,6 +433,10 @@ function NaviWidget() {
       setPanel(voice ? "voice" : "open")
       setTurns((prev) => [...prev, { role: "user", text: trimmed }])
 
+      stopRequestedRef.current = false
+      const controller = new AbortController()
+      abortControllerRef.current = controller
+
       // Agent-safe mode (elements hidden by adaptation stay reachable to the
       // agent) turns on only once the loop actually acts on the page — not
       // pre-emptively for every message, which would flicker hidden elements
@@ -441,7 +463,9 @@ function NaviWidget() {
             getSnapshot: () => snapshotPage(),
             conversationHistory: turnsRef.current,
             adaptationActive: true,
-            hiddenSelectors: getHiddenSelectors()
+            hiddenSelectors: getHiddenSelectors(),
+            shouldStop: () => stopRequestedRef.current,
+            signal: controller.signal
           }
         )
         setStreaming("")
@@ -463,14 +487,18 @@ function NaviWidget() {
         }
       } catch (e) {
         setStreaming("")
-        appendBots([{ role: "bot", text: e instanceof Error ? e.message : String(e) }])
+        const stopped = e instanceof DOMException && e.name === "AbortError"
+        appendBots([
+          { role: "bot", text: stopped ? "Arrêté." : e instanceof Error ? e.message : String(e) }
+        ])
         setStatusKind("online")
-        if (voice && voiceLoopRef.current) {
+        if (!stopped && voice && voiceLoopRef.current) {
           setTimeout(() => {
             if (voiceLoopRef.current) void startVoiceRef.current?.(false)
           }, 400)
         }
       } finally {
+        abortControllerRef.current = null
         if (actedOnPage) {
           setAdaptationMode("assist")
           if (lastAdaptationRef.current) applyPageAdaptation(lastAdaptationRef.current)
@@ -600,6 +628,7 @@ function NaviWidget() {
         /* ignore */
       }
       recognition = null
+      wakeRecognitionRef.current = null
       if (!on || !granted) return
       const w = window as unknown as {
         SpeechRecognition?: typeof SpeechRecognition
@@ -609,6 +638,7 @@ function NaviWidget() {
       if (!SR) return
       const rec = new SR()
       recognition = rec
+      wakeRecognitionRef.current = rec
       rec.lang = "fr-FR"
       rec.continuous = true
       rec.interimResults = true
@@ -624,8 +654,15 @@ function NaviWidget() {
           void startVoiceRef.current?.(true)
         }
       }
+      // Auto-restart keeps continuous wake listening alive across the browser's
+      // periodic session timeouts — EXCEPT while `wakePausedRef` is set, which
+      // means a wake word just fired and voice capture (a separate mic stream,
+      // via startVoice's own getUserMedia) is now in progress. Without this
+      // gate, this recognizer kept listening throughout that capture and could
+      // hear the tail of the user's own utterance, re-match the wake phrase,
+      // and re-trigger startVoice on top of the recording already underway.
       rec.onend = () => {
-        if (recognition === rec) {
+        if (recognition === rec && !wakePausedRef.current) {
           try {
             rec.start()
           } catch {
@@ -646,11 +683,36 @@ function NaviWidget() {
       } catch {
         /* ignore */
       }
+      wakeRecognitionRef.current = null
     }
   }, [])
 
+  // Pauses wake-word listening for the duration of an active voice capture
+  // (see the comment on rec.onend above) and resumes it once the hands-free
+  // session ends, whichever way it ends — silence timeout, STOP_PHRASE, or
+  // the user pressing Stop. Driven by `voiceLoop` state rather than threaded
+  // through every one of those exit paths individually.
+  useEffect(() => {
+    if (voiceLoop) {
+      wakePausedRef.current = true
+      try {
+        wakeRecognitionRef.current?.stop()
+      } catch {
+        /* ignore */
+      }
+    } else {
+      wakePausedRef.current = false
+      try {
+        wakeRecognitionRef.current?.start()
+      } catch {
+        /* already running, or no recognizer active — both fine */
+      }
+    }
+  }, [voiceLoop])
+
   const open = panel !== "collapsed"
   const voice = panel === "voice"
+  const displayAdaptation = { ...serverAdaptation, ...manualAdaptation }
   const statusLabel =
     statusKind === "listening"
       ? "écoute…"
@@ -666,6 +728,7 @@ function NaviWidget() {
 
   return (
     <div className={`navi-anchor ${open ? "open" : ""} ${voice ? "voice" : ""}`}>
+      <style>{buildSelfAdaptCss(".navi-anchor", displayAdaptation)}</style>
       {proposal && (
         <div className="navi-proposal">
           <div className="navi-proposal-title">Adaptation proposée</div>
@@ -691,6 +754,7 @@ function NaviWidget() {
                       : {})
                   }
                   lastAdaptationRef.current = merged
+                  setServerAdaptation(merged)
                   applyCombinedAdaptation()
                 } catch {
                   /* ignore */
@@ -762,25 +826,25 @@ function NaviWidget() {
               <div className="adapt-row">
                 <button
                   type="button"
-                  className={`adapt-btn ${manualAdaptation.fontScale === 0.85 ? "on" : ""}`}
+                  className={`adapt-btn ${displayAdaptation.fontScale === 0.85 ? "on" : ""}`}
                   onClick={() => setFontScale(0.85)}>
                   A-
                 </button>
                 <button
                   type="button"
-                  className={`adapt-btn ${!manualAdaptation.fontScale ? "on" : ""}`}
+                  className={`adapt-btn ${!displayAdaptation.fontScale ? "on" : ""}`}
                   onClick={() => setFontScale(undefined)}>
                   A
                 </button>
                 <button
                   type="button"
-                  className={`adapt-btn ${manualAdaptation.fontScale === 1.25 ? "on" : ""}`}
+                  className={`adapt-btn ${displayAdaptation.fontScale === 1.25 ? "on" : ""}`}
                   onClick={() => setFontScale(1.25)}>
                   A+
                 </button>
                 <button
                   type="button"
-                  className={`adapt-btn ${manualAdaptation.fontScale === 1.5 ? "on" : ""}`}
+                  className={`adapt-btn ${displayAdaptation.fontScale === 1.5 ? "on" : ""}`}
                   onClick={() => setFontScale(1.5)}>
                   A++
                 </button>
@@ -792,19 +856,19 @@ function NaviWidget() {
               <div className="adapt-row">
                 <button
                   type="button"
-                  className={`adapt-btn ${!manualAdaptation.contrastTheme ? "on" : ""}`}
+                  className={`adapt-btn ${!displayAdaptation.contrastTheme ? "on" : ""}`}
                   onClick={() => setContrastTheme(undefined)}>
                   Normal
                 </button>
                 <button
                   type="button"
-                  className={`adapt-btn ${manualAdaptation.contrastTheme === "bw" ? "on" : ""}`}
+                  className={`adapt-btn ${displayAdaptation.contrastTheme === "bw" ? "on" : ""}`}
                   onClick={() => setContrastTheme("bw")}>
                   Noir/blanc
                 </button>
                 <button
                   type="button"
-                  className={`adapt-btn ${manualAdaptation.contrastTheme === "yellow" ? "on" : ""}`}
+                  className={`adapt-btn ${displayAdaptation.contrastTheme === "yellow" ? "on" : ""}`}
                   onClick={() => setContrastTheme("yellow")}>
                   Jaune/noir
                 </button>
@@ -814,32 +878,32 @@ function NaviWidget() {
             <label className="adapt-toggle">
               <input
                 type="checkbox"
-                checked={!!manualAdaptation.dyslexiaFont}
-                onChange={() => toggleManualAdapt("dyslexiaFont")}
+                checked={!!displayAdaptation.dyslexiaFont}
+                onChange={() => toggleManualAdapt("dyslexiaFont", !!displayAdaptation.dyslexiaFont)}
               />
               Police lecture facile (dyslexie)
             </label>
             <label className="adapt-toggle">
               <input
                 type="checkbox"
-                checked={!!manualAdaptation.bigTargets}
-                onChange={() => toggleManualAdapt("bigTargets")}
+                checked={!!displayAdaptation.bigTargets}
+                onChange={() => toggleManualAdapt("bigTargets", !!displayAdaptation.bigTargets)}
               />
               Boutons et liens plus grands
             </label>
             <label className="adapt-toggle">
               <input
                 type="checkbox"
-                checked={!!manualAdaptation.reduceMotion}
-                onChange={() => toggleManualAdapt("reduceMotion")}
+                checked={!!displayAdaptation.reduceMotion}
+                onChange={() => toggleManualAdapt("reduceMotion", !!displayAdaptation.reduceMotion)}
               />
               Désactiver animations et transitions
             </label>
             <label className="adapt-toggle">
               <input
                 type="checkbox"
-                checked={!!manualAdaptation.hideImages}
-                onChange={() => toggleManualAdapt("hideImages")}
+                checked={!!displayAdaptation.hideImages}
+                onChange={() => toggleManualAdapt("hideImages", !!displayAdaptation.hideImages)}
               />
               Masquer les images
             </label>
@@ -857,7 +921,13 @@ function NaviWidget() {
 
         {!voice && !showAdapt && (
           <>
-            <div className="thread" ref={threadRef}>
+            <div
+              className="thread"
+              ref={threadRef}
+              role="log"
+              aria-live="polite"
+              aria-relevant="additions"
+              aria-label="Conversation avec Navi">
               {turns.map((t, i) => (
                 <div
                   key={i}
@@ -867,7 +937,14 @@ function NaviWidget() {
                   {t.text}
                 </div>
               ))}
-              {!!streaming && <div className="msg bot streaming">{streaming}</div>}
+              {/* Not announced live — only the finished message pushed into `turns`
+                  above is, so a screen reader hears one complete sentence instead
+                  of a token-by-token stream. */}
+              {!!streaming && (
+                <div className="msg bot streaming" aria-hidden="true">
+                  {streaming}
+                </div>
+              )}
               {busy && !streaming && (
                 <div className="typing" aria-hidden>
                   <span />
@@ -912,15 +989,25 @@ function NaviWidget() {
                 aria-label="Voix">
                 <MicIcon />
               </button>
-              <button
-                type="button"
-                className={`icon-btn send${busy ? " busy" : ""}`}
-                onClick={() => sendText(input)}
-                disabled={busy}
-                title="Envoyer"
-                aria-label="Envoyer">
-                <SendIcon />
-              </button>
+              {busy ? (
+                <button
+                  type="button"
+                  className="icon-btn send stop"
+                  onClick={stopGenerating}
+                  title="Arrêter"
+                  aria-label="Arrêter la réponse">
+                  <StopIcon />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="icon-btn send"
+                  onClick={() => sendText(input)}
+                  title="Envoyer"
+                  aria-label="Envoyer">
+                  <SendIcon />
+                </button>
+              )}
             </div>
           </>
         )}
@@ -1121,7 +1208,7 @@ const WIDGET_CSS = `
 .adapt-label { font-size: 12.5px; font-weight: 700; color: #334155; }
 .adapt-row { display: flex; gap: 6px; flex-wrap: wrap; }
 .adapt-btn {
-  flex: 1; min-width: 64px; min-height: 38px; border-radius: 10px; cursor: pointer;
+  flex: 1; min-width: 64px; min-height: 44px; border-radius: 10px; cursor: pointer;
   border: 1px solid #cbd5e1; background: #fff; color: #0F172A; font-weight: 600; font-size: 13px;
   transition: all 150ms ease-in-out;
 }
@@ -1132,12 +1219,12 @@ const WIDGET_CSS = `
 .adapt-toggle {
   display: flex; align-items: center; gap: 10px; font-size: 13px; color: #0F172A;
   padding: 10px 12px; border-radius: 12px; background: #fff; border: 1px solid #e2e8f0;
-  cursor: pointer; min-height: 40px;
+  cursor: pointer; min-height: 44px;
 }
-.adapt-toggle input { width: 17px; height: 17px; accent-color: #2563EB; cursor: pointer; }
+.adapt-toggle input { width: 20px; height: 20px; accent-color: #2563EB; cursor: pointer; flex-shrink: 0; }
 .adapt-actions { display: flex; gap: 8px; margin-top: 4px; }
 .adapt-actions button {
-  flex: 1; min-height: 40px; border-radius: 10px; font-weight: 700; cursor: pointer;
+  flex: 1; min-height: 44px; border-radius: 10px; font-weight: 700; cursor: pointer;
   border: 1px solid #cbd5e1; background: #fff; color: #0F172A; transition: all 150ms ease-in-out;
 }
 .adapt-actions button:hover { background: rgba(248, 250, 252, 0.9); }
@@ -1145,7 +1232,12 @@ const WIDGET_CSS = `
   background: linear-gradient(135deg, #2f9a84, #3fb99e); border: none; color: #fff;
 }
 .adapt-actions button.ok:hover { opacity: 0.9; }
-.adapt-hint { font-size: 11.5px; color: #64748b; line-height: 1.5; text-align: center; }
+.adapt-hint { font-size: 12px; color: #64748b; line-height: 1.5; text-align: center; }
+/* Shadow DOM doesn't inherit the page's global :focus-visible rule (design-tokens.css) —
+   without this, keyboard focus inside the widget has no visible indicator at all. */
+button:focus-visible, input:focus-visible, a:focus-visible {
+  outline: 2px solid #2563EB; outline-offset: 2px;
+}
 .thread {
   flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 8px;
   background: rgba(250, 247, 252, 0.9);
@@ -1234,20 +1326,14 @@ const WIDGET_CSS = `
   box-shadow: 0 6px 16px -4px rgba(37, 99, 235, 0.6);
   position: relative;
 }
-.icon-btn.send:hover:not(:disabled) {
+.icon-btn.send:hover {
   opacity: 0.9;
   transform: translateY(-1px);
 }
-.icon-btn.send:disabled {
-  background: linear-gradient(135deg, #94a3b8, #cbd5e1); box-shadow: none; cursor: not-allowed;
+.icon-btn.send.stop {
+  background: linear-gradient(135deg, #ef4444, #f97316);
+  box-shadow: 0 6px 16px -4px rgba(239, 68, 68, 0.6);
 }
-.icon-btn.send:disabled svg { opacity: 0; }
-.icon-btn.send:disabled::after {
-  content: ""; position: absolute; width: 15px; height: 15px; border-radius: 50%;
-  border: 2px solid rgba(255,255,255,.55); border-top-color: #fff;
-  animation: send-spin .7s linear infinite;
-}
-@keyframes send-spin { to { transform: rotate(360deg); } }
 .voice-mode {
   padding: 28px 18px 22px; display: flex; flex-direction: column; align-items: center; gap: 12px;
   background: rgba(250, 247, 252, 0.9);
@@ -1340,7 +1426,7 @@ const WIDGET_CSS = `
   background: rgba(248, 250, 252, 0.9);
 }
 @media (prefers-reduced-motion: reduce) {
-  .bubble .ring, .orb-wave, .typing span, .voice-bars span, .icon-btn.send:disabled::after { animation: none !important; }
+  .bubble .ring, .orb-wave, .typing span, .voice-bars span { animation: none !important; }
   .head-btn, .icon-btn, .vbtn, .sugg { transition: none !important; }
 }
 `

@@ -181,6 +181,10 @@ export type AgentLoopOpts = {
   hiddenSelectors?: string[]
   conversationHistory?: ChatTurn[]
   persistState?: (state: AgentSessionState | null) => Promise<void> | void
+  /** Polled between steps — the "Stop" button sets this true mid-run. */
+  shouldStop?: () => boolean
+  /** Cancels the initial chat reply (before any agent step exists to stop). */
+  signal?: AbortSignal
 }
 
 export type AgentSessionState = {
@@ -240,6 +244,12 @@ async function runAgentLoop(
   })
 
   for (let step = 0; step < MAX_STEPS; step++) {
+    if (opts.shouldStop?.()) {
+      turns.push({ role: "bot", text: "Arrêté." })
+      await opts.persistState?.(null)
+      return { turns, done: true, phase: "done" }
+    }
+
     try {
       current = await resnap()
     } catch {
@@ -454,7 +464,8 @@ export async function runUserMessage(
       role: t.role === "bot" ? "assistant" : "user",
       content: t.text
     })),
-    onToken: opts.onToken
+    onToken: opts.onToken,
+    signal: opts.signal
   })
 
   const reply =

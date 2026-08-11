@@ -125,6 +125,8 @@ export async function chatMessage(
     page_context?: unknown
     conversation_history?: Array<{ role: string; content: string }>
     onToken?: (accumulated: string) => void
+    /** Lets the caller cancel an in-flight reply (the "Stop" button). */
+    signal?: AbortSignal
   } = {}
 ): Promise<ChatResult> {
   const body = JSON.stringify({
@@ -135,7 +137,7 @@ export async function chatMessage(
   })
 
   const postChat = async (headers: Record<string, string>) =>
-    fetch(`${API_URL}/api/v1/chat`, { method: "POST", headers, body })
+    fetch(`${API_URL}/api/v1/chat`, { method: "POST", headers, body, signal: opts.signal })
 
   let headers = await authHeaders(false)
   headers["Content-Type"] = "application/json"
