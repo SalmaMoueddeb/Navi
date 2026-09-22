@@ -4,6 +4,7 @@
 </h1>
 
 > *Adaptive accessibility powered by AI — across web and mobile.*
+AI accessibility assistant — technology adapts to people, not the other way around.  
 
 <p>
   <img src="https://img.shields.io/badge/Expo-54-000020?logo=expo&logoColor=white" alt="Expo" />
