@@ -1,5 +1,5 @@
 <h1 style="display: flex; align-items: center; gap: 0em; margin: 0;">
-  <img src="apps/mobile/assets/images/icon.png" alt="NAVI logo" width="50" height="50" style="display: block;" />
+  <img src="apps/mobile/assets/images/icon.png" alt="NAVI logo" width="150" height="150" style="display: block;" />
   <span>NAVI</span>
 </h1>
 
