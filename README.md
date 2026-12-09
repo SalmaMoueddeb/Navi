@@ -25,110 +25,102 @@ NAVI is being developed for both web and mobile applications. On the web, it als
 
 We design and operate NAVI in line with the [EU AI Act](https://digital-strategy.ec.europa.eu/en/policies/regulatory-framework-ai): human oversight, transparency about AI assistance, privacy-minded data handling (for example redacting sensitive page content before it leaves the device), and accessibility as a core product goal rather than an afterthought.
 
-## 🌐 Landing Page Preview
+## Landing Page Preview
 
 [NAVI Landing Page preview](https://navi-dun-mu.vercel.app/)
 
 ---
 
-## 💡 Why NAVI?
+## Why NAVI?
 
 Digital accessibility is often static: users must know which settings they need, find them, and configure them manually on every product or website.
 
 NAVI explores a more adaptive approach:
-
-
-|     |                                                    |
-| --- | -------------------------------------------------- |
-| 👁️ | **Observe** interaction context                    |
-| 🎯  | **Detect** possible user difficulties              |
-| 📊  | **Build** and update a user profile                |
-| 🎛️ | **Adapt** the interface or experience              |
-| 🤝  | **Assist** through an autonomous agent when needed |
+1. **Observe** interaction context                    
+2. **Detect** possible user difficulties             
+3. **Build** and update a user profile                
+4. **Adapt** the interface or experience              
+5. **Assist** through an autonomous agent when needed 
 
 
 The goal is to reduce friction and make accessibility more proactive, personalized, and portable across digital experiences.
 
 ---
 
-## ✨ Core Features
+## Core Features
 
-### 🔍 1. Difficulty Detection
+### 1. Difficulty Detection
 
 NAVI analyzes user interaction signals to identify potential difficulties during navigation or use of an interface.
 
 Examples may include:
 
-- 🔁 Repeated or unsuccessful interaction attempts
-- 🖱️ Difficulty locating or activating interface elements
-- 🚧 Navigation friction
-- 📉 Interaction patterns that suggest the current interface is not well adapted to the user
+-  Repeated or unsuccessful interaction attempts
+- Difficulty locating or activating interface elements
+- Navigation friction
+- Interaction patterns that suggest the current interface is not well adapted to the user
 
-> ⚕️ The purpose is **early detection**, not medical diagnosis.
+> The purpose is **early detection**, not medical diagnosis.
 
-### 👤 2. Adaptive User Profile
+### 2. Adaptive User Profile
 
 NAVI maintains a profile representing the user's accessibility needs and interaction preferences.
 
 This profile can be used to determine which adaptations may improve the experience for that user.
 
-### 🎨 3. Dynamic Interface Adaptation
+### 3. Dynamic Interface Adaptation
 
 Based on the user profile and current context, NAVI can adapt the digital experience to make it easier to understand and operate.
 
 The long-term vision is for these adaptations to **follow the user** instead of requiring them to reconfigure accessibility preferences on every website or application.
 
-### 🤖 4. Autonomous Web Agent
+### 4. Autonomous Web Agent
 
 NAVI is more than an interface adaptation layer.
 
 Its web experience includes an AI agent capable of:
 
-- 🌐 Understanding the current webpage context
-- 🧭 Navigating websites
-- 🎛️ Identifying relevant controls and information
-- ✋ Performing actions on behalf of the user
-- 📋 Helping complete multi-step web tasks
+- Understanding the current webpage context
+- Navigating websites
+- Identifying relevant controls and information
+- Performing actions on behalf of the user
+- Helping complete multi-step web tasks
 
 The agent is intended to reduce the amount of manual interaction required from users who may struggle with complex digital interfaces.
 
-### 📱 5. Web + Mobile
+### 5. Web + Mobile
 
 NAVI is designed as a cross-platform accessibility solution:
-
-
-| Platform | Description                                          |
-| -------- | ---------------------------------------------------- |
-| 🧩       | Browser extension for websites                       |
-| 📲       | Mobile application support                           |
-| 🔄       | Shared user accessibility profile across experiences |
+• Browser extension for websites                       
+• Mobile application support                           
+• Shared user accessibility profile across experiences 
 
 
 ---
 
-## 🏗️ Architecture & Agents
+## Architecture & Agents
 
 NAVI Architecture & Agents
 
 The diagram above shows how **detection → profiling → adapted app/extension** feed into the web search journey. The table below maps each agent to its role in the codebase.
 
 
-|     | Agent       | Role                                     | Code location                                  |
-| --- | ----------- | ---------------------------------------- | ---------------------------------------------- |
-| 👁️ | **Agent 1** | Auto detection (gestures, tremors, zoom) | Mobile interaction observers / `parsers/`      |
-| 🎮  | **Agent 2** | Gamified questionnaire at onboarding     | Mini-games in `apps/mobile`                    |
-| 💬  | **Agent 3** | Chat-based preference analysis           | `backends/Agent3/`                             |
-| 🧠  | **Agent 4** | Profile building & preset selection      | `profiling.py`, `adaptation.py`, `database.py` |
-| 🎯  | **Agent 5** | Need understanding & feasibility         | `backends/Agent5/`, `routers/chat.py`          |
-| 🔎  | **Agent 6** | Web search & page analysis               | `Agent6/`, `routers/web.py`                    |
-| 🎨  | **Agent 7** | Site/page adaptation                     | `page_adapter.py`, `adaptation.py`             |
-| ⚡   | **Agent 8** | Browser automation                       | `browser_planner.py`, `routers/browser.py`     |
-| 🗄️ | —           | Profile storage (no dedicated agent)     | Supabase via `database.py`                     |
+| Agent       | Role                                     | Code location                                  |
+| ----------- | ---------------------------------------- | ---------------------------------------------- |
+| **Agent 1** | Auto detection (gestures, tremors, zoom) | Mobile interaction observers / `parsers/`      |
+| **Agent 2** | Gamified questionnaire at onboarding     | Mini-games in `apps/mobile`                    |
+| **Agent 3** | Chat-based preference analysis           | `backends/Agent3/`                             |
+| **Agent 4** | Profile building & preset selection      | `profiling.py`, `adaptation.py`, `database.py` |
+| **Agent 5** | Need understanding & feasibility         | `backends/Agent5/`, `routers/chat.py`          |
+| **Agent 6** | Web search & page analysis               | `Agent6/`, `routers/web.py`                    |
+| **Agent 7** | Site/page adaptation                     | `page_adapter.py`, `adaptation.py`             |
+| **Agent 8** | Browser automation                       | `browser_planner.py`, `routers/browser.py`     |
+| —           | Profile storage (no dedicated agent)     | Supabase via `database.py`                     |
 
 
 ---
 
-## 🔬 Research — Choice of mini-games
+## Research — Choice of mini-games
 
 NAVI’s onboarding uses short **serious games** (Agent 2) instead of a long questionnaire. The goal is to observe interaction signals in a low-stress setting and map them to **capability observations** (motor precision, steadiness, reading comfort, visual attention) — never to a medical diagnosis.
 
@@ -172,7 +164,7 @@ Internal design & data contracts (field names, formulas, privacy framing):
 
 ---
 
-## 🔄 How NAVI Works
+## How NAVI Works
 
 ```
 User Interaction
@@ -201,70 +193,70 @@ At a high level, NAVI combines **context understanding**, **personalization**, *
 
 ---
 
-## 📋 Example Use Cases
+## Example Use Cases
 
-### 🌐 Adaptive browsing
+### Adaptive browsing
 
 A user repeatedly struggles with small controls or a visually dense interface. NAVI detects the interaction difficulty and adapts the experience to better match the user's needs.
 
-### 🧭 Easier navigation
+### Easier navigation
 
 Instead of manually navigating several menus, a user can express what they want and let NAVI help identify and reach the relevant part of the website.
 
-### ✅ Action-oriented assistance
+### Action-oriented assistance
 
 A user can ask NAVI to complete a task on a website. The autonomous agent interprets the page, finds the relevant controls, and performs the required steps within the permissions granted by the user.
 
-### 🧳 Portable accessibility preferences
+### Portable accessibility preferences
 
 Rather than configuring accessibility settings independently on every website or application, NAVI aims to let user preferences **travel with the user**.
 
 ---
 
-## ♿ Accessibility First
+## Accessibility First
 
 NAVI is built around the idea that accessibility should not be treated as an afterthought.
 
 
 | From                             | Toward                                                                                |
 | -------------------------------- | ------------------------------------------------------------------------------------- |
-| ⚙️ Static accessibility settings | 🌱 Adaptive experiences that respond to the individual user and their current context |
+| Static accessibility settings | Adaptive experiences that respond to the individual user and their current context |
 
 
 NAVI is intended to **complement** existing accessibility standards and assistive technologies — not replace them.
 
 ---
 
-## 🔒 Privacy, Safety & User Control
+## Privacy, Safety & User Control
 
 Because NAVI can learn from interaction patterns and perform actions on websites, privacy and user control are fundamental to the project.
 
 Important design principles include:
 
-- ✅ Clear user consent
-- 👀 Transparent adaptations
-- 🔑 Explicit control over agent permissions
-- 🔍 Limited and contextual access to webpage information
-- ⚠️ User confirmation for sensitive or consequential actions
-- ⏹️ The ability to inspect, interrupt, or disable autonomous behavior
-- 🛡️ Minimal collection of personal information
+- Clear user consent
+- Transparent adaptations
+- Explicit control over agent permissions
+- Limited and contextual access to webpage information
+- User confirmation for sensitive or consequential actions
+- The ability to inspect, interrupt, or disable autonomous behavior
+- Minimal collection of personal information
 
 > NAVI should **assist** the user without **taking control** away from them.
 
 ---
 
-## 📁 Repository structure
+## Repository structure
 
 
 | App                       | Path                               | API                                                  |
 | ------------------------- | ---------------------------------- | ---------------------------------------------------- |
-| 📲 Mobile (Expo)          | `[apps/mobile](apps/mobile)`       | `[backends](backends)` → `:8000`                     |
-| 🧩 Web extension (Plasmo) | `[apps/extension](apps/extension)` | `[backends-extension](backends-extension)` → `:8001` |
+| Mobile (Expo)          | `[apps/mobile](apps/mobile)`       | `[backends](backends)` → `:8000`                     |
+| Web extension (Plasmo) | `[apps/extension](apps/extension)` | `[backends-extension](backends-extension)` → `:8001` |
 
 
 Each client has its **own backend process and LLM keys** so quotas do not collide.
 
-## 🚀 Quick start
+## Quick start
 
 ```bash
 # Mobile API
@@ -280,17 +272,17 @@ cd apps/mobile && npx expo start
 cd apps/extension && npm run dev
 ```
 
-## 📚 Documentation
+## Documentation
 
 
-|     | Doc                                                            | Description        |
-| --- | -------------------------------------------------------------- | ------------------ |
-| 📲  | `[apps/mobile/README.md](apps/mobile/README.md)`               | Mobile file map    |
-| 🧩  | `[apps/extension/README.md](apps/extension/README.md)`         | Extension file map |
-| ⚙️  | `[backends/README.md](backends/README.md)`                     | Mobile API         |
-| 🔌  | `[backends-extension/README.md](backends-extension/README.md)` | Extension API      |
-| 🎮  | `[mini-games data collection](apps/mobile/mascot_mini_games_docs/mini-games-data-collection-doc.md)` | Onboarding games & signals |
-| 🔬  | [Research — Choice of mini-games](#-research--choice-of-mini-games) | Papers & design rationale |
+| Doc                                                            | Description        |
+| -------------------------------------------------------------- | ------------------ |
+| `[apps/mobile/README.md](apps/mobile/README.md)`               | Mobile file map    |
+| `[apps/extension/README.md](apps/extension/README.md)`         | Extension file map |
+| `[backends/README.md](backends/README.md)`                     | Mobile API         |
+| `[backends-extension/README.md](backends-extension/README.md)` | Extension API      |
+| `[mini-games data collection](apps/mobile/mascot_mini_games_docs/mini-games-data-collection-doc.md)` | Onboarding games & signals |
+| [Research — Choice of mini-games](#-research--choice-of-mini-games) | Papers & design rationale |
 
 
 ## ⚖️ License
